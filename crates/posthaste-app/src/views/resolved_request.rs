@@ -28,17 +28,22 @@ use super::ui;
 const INSPECTOR_PRIORITY: usize = 108;
 
 /// The inspector dialog, or `None` when the host has no inspector entry.
-pub(crate) fn inspector_modal(state: Entity<AppState>, app: &AppState) -> Option<AnyElement> {
-    let focus = app.inspector_focus()?.clone();
+pub(crate) fn inspector_modal(
+    state: Entity<AppState>,
+    widgets: &crate::shell_widgets::ShellWidgets,
+    shell: Entity<super::AppShell>,
+    app: &AppState,
+) -> Option<AnyElement> {
+    let focus = widgets.inspector_focus.clone()?;
     let result = app.inspector_result().cloned();
     let roles = theme::accent_roles(theme::protocol_accent(
         app.draft_protocol(),
         app.draft_method(),
     ));
 
-    let dismiss_state = state.clone();
+    let dismiss_shell = shell.clone();
     let dismiss = Rc::new(move |window: &mut Window, cx: &mut GpuiApp| {
-        dismiss_state.update(cx, |state, cx| state.close_inspector(window, cx));
+        dismiss_shell.update(cx, |shell, cx| shell.close_inspector(window, cx));
     });
 
     let body: AnyElement = match result.as_ref() {

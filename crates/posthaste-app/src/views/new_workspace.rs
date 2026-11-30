@@ -13,27 +13,34 @@ use gpui::{AnyElement, Entity, div, px};
 use crate::app::AppState;
 use crate::i18n::{self, Key};
 use crate::metrics::{TypeStyle as _, modal, radius, space, type_role};
+use crate::shell_widgets::ShellWidgets;
 use crate::theme;
+use crate::views::AppShell;
 use crate::views::ui::{self, overlay_button, quiet_button};
 
-pub(crate) fn new_workspace_modal(state: Entity<AppState>, app: &AppState) -> Option<AnyElement> {
-    let input = app.new_workspace_name_input()?.clone();
+pub(crate) fn new_workspace_modal(
+    widgets: &ShellWidgets,
+    shell: Entity<AppShell>,
+    app: &AppState,
+) -> Option<AnyElement> {
+    let input = widgets.new_workspace_name_input()?.clone();
     let location = app.new_workspace_location().display().to_string();
     let error = app.new_workspace_error().map(str::to_owned);
 
     let input_new = input.clone();
-    let dismiss_state = state.clone();
+    let dismiss_shell = shell.clone();
     let dismiss: ui::DialogCallback = Rc::new(move |window, cx| {
-        dismiss_state.update(cx, |state, cx| {
-            state.close_new_workspace(cx);
-            state.focus_active_editor(window, cx);
+        dismiss_shell.update(cx, |shell, cx| {
+            shell.close_new_workspace(cx);
+            let state = shell.state.clone();
+            state.update(cx, |state, cx| state.focus_active_editor(window, cx));
         });
     });
     let cancel = dismiss.clone();
 
-    let browse_state = state.clone();
-    let create_state = state.clone();
-    let create_new_state = state;
+    let browse_shell = shell.clone();
+    let create_shell = shell.clone();
+    let create_new_shell = shell;
 
     let mut dialog = ui::modal("new-workspace", modal::STANDARD, move |window, cx| {
         dismiss(window, cx)
@@ -87,7 +94,8 @@ pub(crate) fn new_workspace_modal(state: Entity<AppState>, app: &AppState) -> Op
                             .flex_none()
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
-                                browse_state.update(cx, |state, cx| {
+                                let state = browse_shell.read(cx).state.clone();
+                                state.update(cx, |state, cx| {
                                     state.choose_new_workspace_location(cx)
                                 });
                             }),
@@ -130,8 +138,8 @@ pub(crate) fn new_workspace_modal(state: Entity<AppState>, app: &AppState) -> Op
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             let name = input_new.read(cx).content().to_owned();
-                            create_new_state.update(cx, |state, cx| {
-                                state.create_new_workspace_in_new_window(&name, window, cx);
+                            create_new_shell.update(cx, |shell, cx| {
+                                shell.create_new_workspace_in_new_window(&name, window, cx);
                             });
                         }),
                     )
@@ -142,8 +150,8 @@ pub(crate) fn new_workspace_modal(state: Entity<AppState>, app: &AppState) -> Op
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 let name = input.read(cx).content().to_owned();
-                                create_state.update(cx, |state, cx| {
-                                    state.create_new_workspace(&name, window, cx);
+                                create_shell.update(cx, |shell, cx| {
+                                    shell.create_new_workspace(&name, window, cx);
                                 });
                             }),
                     ),

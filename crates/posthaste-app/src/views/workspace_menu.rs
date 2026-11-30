@@ -10,7 +10,7 @@
 //! static label.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Entity, FocusHandle, SharedString, div, px, svg};
+use gpui::{AnyElement, App, Entity, FocusHandle, SharedString, WeakEntity, div, px, svg};
 use posthaste_core::storage::same_directory;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +18,9 @@ use crate::app::AppState;
 use crate::assets;
 use crate::i18n::{self, Key};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
+use crate::shell_widgets::ShellWidgets;
 use crate::theme;
+use crate::views::AppShell;
 use crate::views::ui::{menu_action, menu_separator};
 
 /// Width of the workspace menu. Wide enough that a deep path and its short name
@@ -32,7 +34,8 @@ const NAME_MAX_WIDTH: f32 = 220.;
 /// The brand row's workspace control, with its menu when the menu is open.
 pub(crate) fn render(
     state: Entity<AppState>,
-    menu_focus: Option<&FocusHandle>,
+    widgets: &ShellWidgets,
+    shell: WeakEntity<AppShell>,
     cx: &App,
 ) -> AnyElement {
     let (name, menu_open, recent, has_workspace) = {
@@ -53,10 +56,10 @@ pub(crate) fn render(
                 (path.clone(), open)
             })
             .collect();
-        (name, app.workspace_menu_open(), recent, has_workspace)
+        (name, widgets.workspace_menu_open(), recent, has_workspace)
     };
 
-    let click_state = state.clone();
+    let click_shell = shell.clone();
     // A compact chip rather than a full-height caption button: the workspace
     // is the window's document, and a chip reads as a selector instead of
     // competing with the window controls on the right.
@@ -77,9 +80,11 @@ pub(crate) fn render(
         .active(|style| style.bg(theme::interaction::pressed_wash()))
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            let focus = click_state.update(cx, |state, cx| state.toggle_workspace_menu(window, cx));
-            if let Some(focus) = focus {
-                window.focus(&focus);
+            if let Some(shell) = click_shell.upgrade() {
+                let focus = shell.update(cx, |shell, cx| shell.toggle_workspace_menu(window, cx));
+                if let Some(focus) = focus {
+                    window.focus(&focus);
+                }
             }
         })
         .child(
@@ -109,7 +114,14 @@ pub(crate) fn render(
         control
     };
 
-    let panel = menu_open.then(|| menu_panel(state, menu_focus, recent, has_workspace));
+    let panel = menu_open.then(|| {
+        menu_panel(
+            widgets.workspace_menu_focus.as_ref(),
+            shell,
+            recent,
+            has_workspace,
+        )
+    });
     control.children(panel).into_any_element()
 }
 
@@ -119,21 +131,21 @@ pub(crate) fn render(
 /// A machine with no recents still shows both commands, so the menu reads as
 /// the entry point rather than as an empty list.
 fn menu_panel(
-    state: Entity<AppState>,
     focus: Option<&FocusHandle>,
+    shell: WeakEntity<AppShell>,
     recent: Vec<(PathBuf, bool)>,
     has_workspace: bool,
 ) -> AnyElement {
     let rows: Vec<AnyElement> = recent
         .into_iter()
         .enumerate()
-        .map(|(index, (path, open))| recent_row(state.clone(), index, path, open))
+        .map(|(index, (path, open))| recent_row(shell.clone(), index, path, open))
         .collect();
 
-    let open_state = state.clone();
-    let new_state = state.clone();
-    let reveal_state = state.clone();
-    let escape_state = state.clone();
+    let open_shell = shell.clone();
+    let new_shell = shell.clone();
+    let reveal_shell = shell.clone();
+    let escape_shell = shell.clone();
     let panel = div()
         .id("workspace-menu-panel")
         .debug_selector(|| "workspace-menu-panel".to_owned())
@@ -157,7 +169,9 @@ fn menu_panel(
         .on_key_down(move |event, _, cx| {
             if event.keystroke.key == "escape" {
                 cx.stop_propagation();
-                escape_state.update(cx, |state, cx| state.close_workspace_menu(cx));
+                if let Some(shell) = escape_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.close_workspace_menu(cx));
+                }
             }
         })
         .children(rows)
@@ -168,7 +182,9 @@ fn menu_panel(
             false,
             move |_, window, cx| {
                 cx.stop_propagation();
-                open_state.update(cx, |state, cx| state.choose_workspace_directory(window, cx));
+                if let Some(shell) = open_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.choose_workspace_directory(window, cx));
+                }
             },
         ))
         .child(menu_action(
@@ -177,7 +193,9 @@ fn menu_panel(
             false,
             move |_, window, cx| {
                 cx.stop_propagation();
-                new_state.update(cx, |state, cx| state.open_new_workspace(window, cx));
+                if let Some(shell) = new_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.open_new_workspace(window, cx));
+                }
             },
         ))
         .children(has_workspace.then(|| {
@@ -187,7 +205,9 @@ fn menu_panel(
                 false,
                 move |_, _, cx| {
                     cx.stop_propagation();
-                    reveal_state.update(cx, |state, cx| state.show_workspace_folder(cx));
+                    if let Some(shell) = reveal_shell.upgrade() {
+                        shell.update(cx, |shell, cx| shell.show_workspace_folder(cx));
+                    }
                 },
             ))
         }));
@@ -200,7 +220,7 @@ fn menu_panel(
 
 /// One recent workspace: its last path segment over the full path, with a dot
 /// marking the workspace already open.
-fn recent_row(state: Entity<AppState>, index: usize, path: PathBuf, open: bool) -> AnyElement {
+fn recent_row(shell: WeakEntity<AppShell>, index: usize, path: PathBuf, open: bool) -> AnyElement {
     let selector = format!("workspace-recent-{index}");
     let click_selector = selector.clone();
     let label = workspace_label(&path);
@@ -260,13 +280,15 @@ fn recent_row(state: Entity<AppState>, index: usize, path: PathBuf, open: bool) 
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             let shift = event.modifiers().shift;
-            state.update(cx, |state, cx| {
-                if shift {
-                    state.choose_workspace_in_new_window(click_path.clone(), window, cx);
-                } else {
-                    state.choose_workspace(click_path.clone(), window, cx);
-                }
-            });
+            if let Some(shell) = shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    if shift {
+                        shell.choose_workspace_in_new_window(click_path.clone(), window, cx);
+                    } else {
+                        shell.choose_workspace(click_path.clone(), window, cx);
+                    }
+                });
+            }
         })
         .into_any_element()
 }

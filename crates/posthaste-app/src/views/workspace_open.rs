@@ -10,22 +10,27 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{AnyElement, Entity, div, px};
 
-use crate::app::AppState;
 use crate::i18n::{self, Key};
 use crate::metrics::{TypeStyle as _, modal, radius, space, type_role};
+use crate::shell_widgets::ShellWidgets;
 use crate::theme;
+use crate::views::AppShell;
 use crate::views::ui::{self, overlay_button};
 
-pub(crate) fn open_choice_modal(state: Entity<AppState>, app: &AppState) -> Option<AnyElement> {
-    let path = app.pending_workspace_open()?;
-    let focus = app.workspace_open_focus().cloned();
+pub(crate) fn open_choice_modal(
+    widgets: &ShellWidgets,
+    shell: Entity<AppShell>,
+) -> Option<AnyElement> {
+    let path = widgets.pending_workspace_open()?;
+    let focus = widgets.workspace_open_focus.clone();
     let display = path.display().to_string();
 
-    let dismiss_state = state.clone();
+    let dismiss_shell = shell.clone();
     let dismiss: ui::DialogCallback = Rc::new(move |window, cx| {
-        dismiss_state.update(cx, |state, cx| {
-            state.cancel_workspace_open(cx);
-            state.focus_active_editor(window, cx);
+        dismiss_shell.update(cx, |shell, cx| {
+            shell.cancel_workspace_open(cx);
+            let state = shell.state.clone();
+            state.update(cx, |state, cx| state.focus_active_editor(window, cx));
         });
     });
     let cancel = dismiss.clone();
@@ -57,8 +62,8 @@ pub(crate) fn open_choice_modal(state: Entity<AppState>, app: &AppState) -> Opti
         dialog = dialog.focus(&focus);
     }
 
-    let here_state = state.clone();
-    let new_state = state;
+    let here_shell = shell.clone();
+    let new_shell = shell;
     Some(
         dialog
             .actions(
@@ -80,8 +85,8 @@ pub(crate) fn open_choice_modal(state: Entity<AppState>, app: &AppState) -> Opti
                             .debug_selector(|| "workspace-open-new".to_owned())
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
-                                new_state.update(cx, |state, cx| {
-                                    state.open_pending_workspace_in_new_window(window, cx)
+                                new_shell.update(cx, |shell, cx| {
+                                    shell.open_pending_workspace_in_new_window(window, cx)
                                 });
                             }),
                     )
@@ -91,8 +96,8 @@ pub(crate) fn open_choice_modal(state: Entity<AppState>, app: &AppState) -> Opti
                             .text_color(theme::accent::base())
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
-                                here_state.update(cx, |state, cx| {
-                                    state.open_pending_workspace_here(window, cx)
+                                here_shell.update(cx, |shell, cx| {
+                                    shell.open_pending_workspace_here(window, cx)
                                 });
                             }),
                     ),

@@ -58,10 +58,11 @@ use crate::draft::DraftChange;
 use crate::history::{HistoryState, unix_millis_now};
 use crate::i18n::{self, Key, MessageKey, counted};
 use crate::metrics;
-use crate::overlay::{OverlayHost, OverlayKind};
+use crate::overlay::OverlayKind;
 use crate::persistence::{Document, DocumentPayload, FlushOutcome, Persistence, WriteReport};
+use crate::shell_widgets::ShellWidgets;
 use crate::theme::{self, Mode};
-use crate::views::environment_panel::EnvironmentPanel;
+use crate::views::AppShell;
 use crate::views::navigation::NavigationModel;
 use crate::views::request_editor::RequestEditor;
 use crate::views::response_pane::preview_stored_body;
@@ -1116,8 +1117,9 @@ fn build_tab(
         editor.set_on_overlay_change(move |cx| {
             if let Some(state) = overlay_state.upgrade() {
                 cx.defer(move |cx| {
-                    state.update(cx, |state, cx| {
-                        state.sync_editor_overlays(cx);
+                    state.update(cx, |_state, cx| {
+                        // The shell mirrors the editor's overlays into the host
+                        // after this update ends; the notification is the cue.
                         cx.notify();
                     });
                 });
@@ -1143,7 +1145,8 @@ fn build_tab(
             if let Some(state) = script_state.upgrade() {
                 cx.defer(move |cx| {
                     state.update(cx, |state, cx| {
-                        state.sync_editor_overlays(cx);
+                        // The shell mirrors the editor's overlays after this
+                        // update ends; the preview itself is rebuilt here.
                         state.refresh_script_preview(id, cx);
                     });
                 });
@@ -1517,33 +1520,37 @@ pub(crate) struct SettingsNumbers {
 }
 
 impl SettingsNumbers {
-    fn new(preferences: &Preferences, accent: Rgba, cx: &mut Context<AppState>) -> Self {
-        let weak = cx.weak_entity();
+    pub(crate) fn new(
+        preferences: &Preferences,
+        accent: Rgba,
+        shell: WeakEntity<AppShell>,
+        cx: &mut gpui::App,
+    ) -> Self {
         Self {
             timeout: number_input(
                 NumberSetting::Timeout,
-                weak.clone(),
+                shell.clone(),
                 preferences,
                 accent,
                 cx,
             ),
             redirects: number_input(
                 NumberSetting::Redirects,
-                weak.clone(),
+                shell.clone(),
                 preferences,
                 accent,
                 cx,
             ),
-            body: number_input(NumberSetting::Body, weak.clone(), preferences, accent, cx),
-            font: number_input(NumberSetting::Font, weak.clone(), preferences, accent, cx),
-            history: number_input(NumberSetting::History, weak, preferences, accent, cx),
+            body: number_input(NumberSetting::Body, shell.clone(), preferences, accent, cx),
+            font: number_input(NumberSetting::Font, shell.clone(), preferences, accent, cx),
+            history: number_input(NumberSetting::History, shell, preferences, accent, cx),
         }
     }
 
     /// Repaints the fields in the active request's color family, like the
     /// request and environment fields, so a focused number reads as part of the
     /// same surface rather than as the one default-blue control in it.
-    fn set_accent(&self, accent: Rgba, cx: &mut Context<AppState>) {
+    pub(crate) fn set_accent(&self, accent: Rgba, cx: &mut gpui::App) {
         for setting in NumberSetting::ALL {
             let input = self.get(setting).clone();
             input.update(cx, |input, cx| input.set_accent(accent, cx));
@@ -1563,44 +1570,44 @@ impl SettingsNumbers {
 
 fn number_input(
     setting: NumberSetting,
-    weak: WeakEntity<AppState>,
+    shell: WeakEntity<AppShell>,
     preferences: &Preferences,
     accent: Rgba,
-    cx: &mut Context<AppState>,
+    cx: &mut gpui::App,
 ) -> Entity<TextInput> {
     let value = setting.read(preferences).to_string();
-    let change_weak = weak.clone();
-    let submit_weak = weak.clone();
+    let change_shell = shell.clone();
+    let submit_shell = shell.clone();
     // The field owns Escape while it is focused, so closing the dialog from
     // here keeps the shortcut working with the caret in a number.
-    let cancel_weak = weak.clone();
-    let blur_weak = weak;
+    let cancel_shell = shell.clone();
+    let blur_shell = shell;
     cx.new(move |cx| {
         TextInput::new(value, "0", cx)
             .with_accent(accent)
             .on_change(move |text, window, cx| {
-                if let Some(state) = change_weak.upgrade() {
-                    state.update(cx, |state, cx| {
-                        state.settings_number_typed(setting, text, window, cx);
+                if let Some(shell) = change_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.settings_number_typed(setting, text, window, cx);
                     });
                 }
             })
             .on_submit(move |text, window, cx| {
-                if let Some(state) = submit_weak.upgrade() {
-                    state.update(cx, |state, cx| {
-                        state.settings_number_committed(setting, text, window, cx);
+                if let Some(shell) = submit_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.settings_number_committed(setting, text, window, cx);
                     });
                 }
             })
             .on_cancel(move |window, cx| {
-                if let Some(state) = cancel_weak.upgrade() {
-                    state.update(cx, |state, cx| state.close_settings(window, cx));
+                if let Some(shell) = cancel_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.close_settings(window, cx));
                 }
             })
             .on_blur(move |text, window, cx| {
-                if let Some(state) = blur_weak.upgrade() {
-                    state.update(cx, |state, cx| {
-                        state.settings_number_committed(setting, text, window, cx);
+                if let Some(shell) = blur_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.settings_number_committed(setting, text, window, cx);
                     });
                 }
             })
@@ -1870,21 +1877,13 @@ pub struct AppState {
     /// Runs whose tab closed before their result arrived. Their response is
     /// dropped, but the history entry is still recorded.
     detached_flights: Vec<InFlight>,
-    /// The key/value rows for the global variables, always shown.
-    global_panel: Entity<EnvironmentPanel>,
-    /// The key/value rows for the active environment, shown while one is
-    /// selected. An environment that is not active keeps its rows on disk only.
-    environment_panel: Entity<EnvironmentPanel>,
-    /// The environment loaded into [`AppState::environment_panel`], so a
-    /// selection change knows when to reload it.
+    /// The environment loaded into the environment panel, so a selection
+    /// change knows when to reload it.
     environment_panel_slug: Option<String>,
-    /// Every menu, popover, and dialog that floats over the shell, and the
-    /// only owner of whether one is open. It holds kinds and layers only;
-    /// focus handles and widget entities stay in the fields below.
-    overlays: OverlayHost,
-    /// Focus for the open settings dialog. Created when it opens, so `Escape`
-    /// reaches the panel while an editor field would otherwise own the key.
-    settings_focus: Option<FocusHandle>,
+    /// Incremented whenever the variable panels' rows or markers must be
+    /// rebuilt from state. Panel-originated edits do not bump it, so an edit
+    /// in progress is never replaced under the caret.
+    panels_revision: u64,
     /// The settings dialog's scroll position, kept across renders so its bar
     /// reads and writes the region the wheel moves.
     settings_scroll: ScrollHandle,
@@ -1896,17 +1895,9 @@ pub struct AppState {
     /// The welcome panel's scroll position, kept across renders so its bar
     /// reads and writes the region the wheel moves.
     welcome_scroll: ScrollHandle,
-    /// Focus for the open inspector, created when it first opens, so `Escape`
-    /// reaches the panel while an editor field would otherwise own the key.
-    inspector_focus: Option<FocusHandle>,
     /// Incremented on every inspection start, close, and dismissal, so a
     /// background result from an earlier open is dropped.
     inspector_generation: u64,
-    /// The dialog's editable number fields, kept alive with the shell so the
-    /// dialog can render them without creating entities during paint.
-    settings_numbers: SettingsNumbers,
-    /// The name editor inside the save dialog, created when it opens.
-    save_picker_name: Option<Entity<TextInput>>,
     /// The collection root or folder selected in the save dialog.
     save_picker_destination: Option<SaveDestination>,
     /// Why the last save attempt from the dialog was rejected.
@@ -1914,28 +1905,9 @@ pub struct AppState {
     /// The chip the pointer is over, if any. Only that chip's close control
     /// reacts to clicks, so a concealed control cannot close its tab.
     hovered_tab: Option<TabId>,
-    /// Focus for the open tab menu, so `Escape` reaches the panel while an
-    /// editor field would otherwise own the key.
-    tab_menu_focus: Option<FocusHandle>,
-    /// Focus for the open sidebar row menu, so `Escape` reaches the panel while
-    /// an editor field would otherwise own the key. Created lazily on the first
-    /// menu open and reused afterwards.
-    row_menu_focus: Option<FocusHandle>,
-    /// Focus for the open move picker, so `Escape` reaches the panel. Created
-    /// lazily on the first picker open and reused afterwards.
-    move_picker_focus: Option<FocusHandle>,
-    /// Focus for the open collections menu, so `Escape` reaches it while an
-    /// editor field would otherwise own the key.
-    collections_menu_focus: Option<FocusHandle>,
     /// Set while a chosen import file is being read and materialized, so the
     /// header control ignores further clicks.
     importing: bool,
-    /// The collection name editor inside the cURL panel, created when it first
-    /// opens and kept afterwards so a cancelled draft survives.
-    curl_import_name: Option<Entity<TextInput>>,
-    /// The request name editor inside the cURL panel. The name applies when a
-    /// single command is pasted; a batch keeps each command's inferred name.
-    curl_import_request_name: Option<Entity<TextInput>>,
     /// The collection the pasted commands go into. `None` creates a new one
     /// named from the panel's collection field.
     curl_import_target: Option<String>,
@@ -1943,8 +1915,6 @@ pub struct AppState {
     /// inside the panel rather than a peer overlay, so it stays with the panel's
     /// own content.
     curl_import_target_menu_open: bool,
-    /// The command editor inside the cURL panel, kept like the name editor.
-    curl_import_text: Option<Entity<TextArea>>,
     /// The command editor's text, mirrored here so the panel and import do not
     /// have to borrow a private editor field.
     curl_import_draft: String,
@@ -1953,8 +1923,6 @@ pub struct AppState {
     curl_import_has_text: bool,
     /// The format the open export confirmation will write.
     export_format: ExportFormat,
-    /// Focus for the export confirmation panel.
-    export_focus: Option<FocusHandle>,
     /// The last import or export result, shown as a floating notice until it
     /// expires or is dismissed.
     transfer_notice: Option<TransferNotice>,
@@ -1989,17 +1957,6 @@ pub struct AppState {
     /// timer from clearing a newer message.
     workspace_notice: Option<String>,
     workspace_notice_generation: u64,
-    /// Focus for the open workspace menu, so `Escape` reaches it while an
-    /// editor field would otherwise own the key. Only Windows draws the title
-    /// bar that owns this menu.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    workspace_menu_focus: Option<FocusHandle>,
-    /// Focus for the initialize-directory confirmation.
-    workspace_init_focus: Option<FocusHandle>,
-    /// Focus for the where-to-open choice.
-    workspace_open_focus: Option<FocusHandle>,
-    /// The name field inside the new-workspace dialog, created when it opens.
-    new_workspace_name: Option<Entity<TextInput>>,
     /// The parent directory the new-workspace dialog will create in.
     new_workspace_location: PathBuf,
     /// Why the last create attempt was rejected.
@@ -2023,11 +1980,6 @@ pub struct AppState {
     prefs_write_attempts: usize,
     /// The missing-variable message from the most recent rejected Send.
     variable_error: Option<String>,
-    /// The inline rename editor, kept alive across renders while a rename is
-    /// open. Replaced on every [`AppState::begin_rename`].
-    rename_input: Option<Entity<TextInput>>,
-    /// The sidebar search field.
-    sidebar_search: Entity<TextInput>,
     /// The sidebar filter text; empty shows everything.
     sidebar_filter: String,
     /// Whether the Collections tree is collapsed.
@@ -2343,77 +2295,7 @@ impl AppState {
                 (vec![tab], 0, content)
             }
         };
-        let initial_draft = tabs[active].shell.draft();
-        let initial_accent =
-            crate::theme::protocol_accent(initial_draft.protocol, initial_draft.method);
-
-        let initial_globals = workspace.workspace.vars.clone();
-        let initial_global_keys: BTreeSet<String> = initial_globals.keys().cloned().collect();
-        let weak_state = cx.weak_entity();
-        let global_panel = cx.new(move |cx| {
-            let mut panel = EnvironmentPanel::new(cx);
-            panel.set_accent(initial_accent, cx);
-            panel.load(&initial_globals, cx);
-            panel.set_on_change(move |vars, _window, cx| {
-                if let Some(state) = weak_state.upgrade() {
-                    state.update(cx, |state, cx| {
-                        state.apply_variable_change(VariableTarget::Defaults, vars, cx);
-                    });
-                }
-            });
-            panel
-        });
-
         let environment_panel_slug = active_environment.clone();
-        let initial_environment_vars = environment_panel_slug
-            .as_deref()
-            .and_then(|slug| workspace.environment(slug))
-            .map(|loaded| loaded.environment.vars.clone())
-            .unwrap_or_default();
-        let weak_state = cx.weak_entity();
-        let environment_panel = cx.new(move |cx| {
-            let mut panel = EnvironmentPanel::new(cx);
-            panel.set_accent(initial_accent, cx);
-            panel.load(&initial_environment_vars, cx);
-            // Environment rows whose keys also exist in the global set shadow
-            // those values at send time and are marked in the list.
-            panel.set_global_keys(initial_global_keys, cx);
-            panel.set_on_change(move |vars, _window, cx| {
-                if let Some(state) = weak_state.upgrade() {
-                    state.update(cx, |state, cx| {
-                        // The panel only exists while an environment is loaded;
-                        // an edit that lands after it was cleared is ignored.
-                        let Some(slug) = state.environment_panel_slug.clone() else {
-                            return;
-                        };
-                        state.apply_variable_change(VariableTarget::Environment { slug }, vars, cx);
-                    });
-                }
-            });
-            panel
-        });
-
-        let weak_state = cx.weak_entity();
-        let sidebar_search = cx.new(move |cx| {
-            TextInput::new("", i18n::t(Key::PlaceholderSearch), cx).on_change(
-                move |text, _window, cx| {
-                    if let Some(state) = weak_state.upgrade() {
-                        state.update(cx, |state, cx| {
-                            state.sidebar_filter = text;
-                            // A reveal lasts only while the query stays the same.
-                            state.reveal = None;
-                            cx.notify();
-                        });
-                    }
-                },
-            )
-        });
-
-        let initial_accent = crate::theme::protocol_accent(
-            tabs[active].shell.draft().protocol,
-            tabs[active].shell.draft().method,
-        );
-        let settings_numbers = SettingsNumbers::new(&preferences, initial_accent, cx);
 
         let next_tab_id = tabs.len() as TabId;
         let mut state = Self {
@@ -2430,36 +2312,22 @@ impl AppState {
             session_failure_generation: None,
             active_environment,
             detached_flights: Vec::new(),
-            global_panel,
-            environment_panel,
             environment_panel_slug,
-            overlays: OverlayHost::new(),
-            settings_focus: None,
+            panels_revision: 0,
             settings_scroll: ScrollHandle::new(),
-            settings_numbers,
             inspector: None,
             inspector_scroll: ScrollHandle::new(),
             welcome_scroll: ScrollHandle::new(),
-            inspector_focus: None,
             inspector_generation: 0,
-            save_picker_name: None,
             save_picker_destination: None,
             save_picker_error: None,
             hovered_tab: None,
-            tab_menu_focus: None,
-            row_menu_focus: None,
-            move_picker_focus: None,
-            collections_menu_focus: None,
             importing: false,
-            curl_import_name: None,
-            curl_import_request_name: None,
             curl_import_target: None,
             curl_import_target_menu_open: false,
-            curl_import_text: None,
             curl_import_draft: String::new(),
             curl_import_has_text: false,
             export_format: ExportFormat::default(),
-            export_focus: None,
             transfer_notice: None,
             transfer_notice_generation: 0,
             pending_variables: BTreeSet::new(),
@@ -2471,10 +2339,6 @@ impl AppState {
             recents_store,
             workspace_notice: notice,
             workspace_notice_generation: 0,
-            workspace_menu_focus: None,
-            workspace_init_focus: None,
-            workspace_open_focus: None,
-            new_workspace_name: None,
             new_workspace_location: new_workspace_default_location(),
             new_workspace_error: None,
             launch_workspace,
@@ -2484,8 +2348,6 @@ impl AppState {
             #[cfg(test)]
             prefs_write_attempts: 0,
             variable_error: None,
-            rename_input: None,
-            sidebar_search,
             sidebar_filter: String::new(),
             collections_collapsed: false,
             // Collections start collapsed so the sidebar shows one row per
@@ -2620,33 +2482,6 @@ impl AppState {
         .detach();
     }
 
-    /// Whether the title bar's workspace menu is open.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn workspace_menu_open(&self) -> bool {
-        self.overlays.contains(&OverlayKind::WorkspaceMenu)
-    }
-
-    /// The directory waiting for initialization confirmation, if any.
-    pub fn pending_workspace_init(&self) -> Option<&Path> {
-        self.overlays.workspace_init()
-    }
-
-    /// The initialized directory waiting for a where-to-open choice, if any.
-    pub fn pending_workspace_open(&self) -> Option<&Path> {
-        self.overlays.workspace_open()
-    }
-
-    /// The focus handle for the where-to-open choice, once opened.
-    pub fn workspace_open_focus(&self) -> Option<&FocusHandle> {
-        self.workspace_open_focus.as_ref()
-    }
-
-    /// Whether the new-workspace dialog is open.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn new_workspace_open(&self) -> bool {
-        self.overlays.contains(&OverlayKind::NewWorkspace)
-    }
-
     /// The parent directory the new-workspace dialog will create in.
     pub fn new_workspace_location(&self) -> &Path {
         &self.new_workspace_location
@@ -2660,16 +2495,6 @@ impl AppState {
     /// The most recent preferences write failure, if one stands.
     pub fn prefs_error(&self) -> Option<&str> {
         self.prefs_error.as_deref()
-    }
-
-    /// Whether the settings dialog is open.
-    pub fn settings_open(&self) -> bool {
-        self.overlays.contains(&OverlayKind::Settings)
-    }
-
-    /// Focus for the open settings dialog.
-    pub fn settings_focus(&self) -> Option<&FocusHandle> {
-        self.settings_focus.as_ref()
     }
 
     /// The settings dialog's scroll handle, shared with its bar.
@@ -2687,43 +2512,23 @@ impl AppState {
         &self.welcome_scroll
     }
 
-    /// The dialog's editable number fields.
-    pub(crate) fn settings_numbers(&self) -> &SettingsNumbers {
-        &self.settings_numbers
-    }
-
-    /// Shows the live value in every number field. The fields are created once
-    /// with the shell, so a value changed elsewhere (a step click, a restored
-    /// preference) must be written back before the dialog shows them.
-    fn sync_settings_numbers(&mut self, cx: &mut Context<Self>) {
-        for setting in NumberSetting::ALL {
-            let text = setting.read(&self.preferences).to_string();
-            let input = self.settings_numbers.get(setting).clone();
-            if input.read(cx).content() != text.as_str() {
-                input.update(cx, |input, cx| {
-                    input.set_content_from_view(text, cx);
-                    cx.notify();
-                });
-            }
-        }
-    }
-
     /// Applies a typed number while it is inside the setting's range.
     ///
     /// The edit is cut at its first non-digit, so the field cannot hold a
     /// sign, a decimal, or a unit. An out-of-range number is left in the field
     /// and settled at Enter or blur instead of being clamped mid-typing, which
     /// would fight the keystrokes still arriving.
-    fn settings_number_typed(
+    pub(crate) fn settings_number_typed(
         &mut self,
         setting: NumberSetting,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &ShellWidgets,
     ) {
         let digits = leading_digits(&text);
         if digits != text {
-            self.rewrite_number(setting, text, digits.clone(), window, cx);
+            self.rewrite_number(setting, text, digits.clone(), window, cx, widgets);
         }
         if let Ok(value) = digits.parse::<u32>()
             && (setting.min()..=setting.max()).contains(&value)
@@ -2736,12 +2541,13 @@ impl AppState {
     ///
     /// A blank field returns to the live value, an out-of-range number is
     /// clamped, and the field then shows what was actually applied.
-    fn settings_number_committed(
+    pub(crate) fn settings_number_committed(
         &mut self,
         setting: NumberSetting,
         text: String,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &ShellWidgets,
     ) {
         let digits = leading_digits(&text);
         let current = setting.read(&self.preferences);
@@ -2754,7 +2560,7 @@ impl AppState {
         if value != current {
             self.update_preferences(cx, |preferences| setting.write(preferences, value));
         }
-        self.rewrite_number(setting, text, value.to_string(), window, cx);
+        self.rewrite_number(setting, text, value.to_string(), window, cx, widgets);
     }
 
     /// Moves `setting` by one step, clamped to its range, and shows the applied
@@ -2764,6 +2570,7 @@ impl AppState {
         setting: NumberSetting,
         increase: bool,
         cx: &mut Context<Self>,
+        widgets: &ShellWidgets,
     ) {
         let current = setting.read(&self.preferences);
         let step = setting.step();
@@ -2775,7 +2582,7 @@ impl AppState {
         if value != current {
             self.update_preferences(cx, |preferences| setting.write(preferences, value));
         }
-        let input = self.settings_numbers.get(setting).clone();
+        let input = widgets.settings_numbers.get(setting).clone();
         let text = value.to_string();
         if input.read(cx).content() != text.as_str() {
             input.update(cx, |input, cx| {
@@ -2799,9 +2606,12 @@ impl AppState {
         replacement: String,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &ShellWidgets,
     ) {
-        cx.defer_in(window, move |state, _window, cx| {
-            let input = state.settings_numbers.get(setting).clone();
+        // The field entity is cloned before the defer, because the closure
+        // runs without the widget bundle.
+        let input = widgets.settings_numbers.get(setting).clone();
+        cx.defer_in(window, move |_state, _window, cx| {
             if input.read(cx).content() != expected.as_str() {
                 return;
             }
@@ -2814,27 +2624,37 @@ impl AppState {
 
     /// Opens the settings dialog and gives it the keyboard. Opening it changes
     /// no tab, draft, or workspace document.
-    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_open() {
+    pub fn open_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        if widgets.settings_open() {
             return;
         }
         // Settings captures input, so the host dismisses every other capturing
         // surface: the row menu, the move picker, and an open save dialog.
-        self.open_overlay(OverlayKind::Settings, cx);
-        let focus = self
+        widgets.open_overlay(self, OverlayKind::Settings, cx);
+        let focus = widgets
             .settings_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
         window.focus(&focus);
         self.settings_scroll.set_offset(point(px(0.), px(0.)));
-        self.sync_settings_numbers(cx);
+        widgets.sync_settings_numbers(&self.preferences, cx);
         cx.notify();
     }
 
     /// Closes the settings dialog, keeping every change already applied, and
     /// returns the keyboard to the active request.
-    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.overlays.close(&OverlayKind::Settings) {
+    pub fn close_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        if !widgets.overlays.close(&OverlayKind::Settings) {
             return;
         }
         self.focus_active_editor(window, cx);
@@ -2844,7 +2664,12 @@ impl AppState {
     /// Opens the resolved-request inspector for the active tab and gives it the
     /// keyboard. Opening it changes no draft, sends nothing, and writes no
     /// cookie; the description is built from a snapshot off the UI thread.
-    pub fn open_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_inspector(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         // The welcome screen has no draft and no command bar.
         if self.content == ContentView::Welcome {
             return;
@@ -2852,8 +2677,8 @@ impl AppState {
         let tab_id = self.active_tab().id;
         // The inspector captures input, so the host dismisses every other
         // capturing surface.
-        self.open_overlay(OverlayKind::Inspector(tab_id), cx);
-        let focus = self
+        widgets.open_overlay(self, OverlayKind::Inspector(tab_id), cx);
+        let focus = widgets
             .inspector_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
@@ -2863,8 +2688,13 @@ impl AppState {
     }
 
     /// Closes the inspector and returns the keyboard to the active request.
-    pub fn close_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let closed = self
+    pub fn close_inspector(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        let closed = widgets
             .overlays
             .close_where(|kind| matches!(kind, OverlayKind::Inspector(_)));
         self.forget_inspection();
@@ -2875,12 +2705,6 @@ impl AppState {
         cx.notify();
     }
 
-    /// The tab the open inspector describes.
-    #[cfg(test)]
-    pub(crate) fn inspector_tab(&self) -> Option<TabId> {
-        self.overlays.inspector_tab()
-    }
-
     /// The inspector's built description; `None` while it is still building.
     pub(crate) fn inspector_result(&self) -> Option<&Inspection> {
         self.inspector
@@ -2888,14 +2712,9 @@ impl AppState {
             .and_then(|inspector| inspector.result.as_ref())
     }
 
-    /// The focus handle the open inspector tracks, once one has been opened.
-    pub fn inspector_focus(&self) -> Option<&FocusHandle> {
-        self.inspector_focus.as_ref()
-    }
-
     /// Drops an inspection's result and invalidates its background job without
     /// touching focus or the overlay host.
-    fn forget_inspection(&mut self) {
+    pub(crate) fn forget_inspection(&mut self) {
         self.inspector = None;
         self.inspector_generation = self.inspector_generation.wrapping_add(1);
     }
@@ -2958,12 +2777,6 @@ impl AppState {
         if inspector_tab != tab_id {
             return;
         }
-        if !self.overlays.contains(&OverlayKind::Inspector(tab_id)) {
-            // The dialog was dismissed while the build ran; nothing will read
-            // the result.
-            self.forget_inspection();
-            return;
-        }
         if self.cookies.revision() != jar_revision {
             // A cookie write raced the build, so the snapshot no longer
             // describes the jar. Build again from the current one.
@@ -3018,9 +2831,10 @@ impl AppState {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) -> FocusHandle {
-        self.open_overlay(OverlayKind::WorkspaceMenu, cx);
-        let focus = self
+        widgets.open_overlay(self, OverlayKind::WorkspaceMenu, cx);
+        let focus = widgets
             .workspace_menu_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
@@ -3036,26 +2850,21 @@ impl AppState {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) -> Option<FocusHandle> {
-        if self.workspace_menu_open() {
-            self.close_workspace_menu(cx);
+        if widgets.workspace_menu_open() {
+            self.close_workspace_menu(cx, widgets);
             None
         } else {
-            Some(self.open_workspace_menu(window, cx))
+            Some(self.open_workspace_menu(window, cx, widgets))
         }
     }
 
     /// Closes an open workspace menu. Escape and clicks outside it use this.
-    pub fn close_workspace_menu(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.close(&OverlayKind::WorkspaceMenu) {
+    pub fn close_workspace_menu(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.overlays.close(&OverlayKind::WorkspaceMenu) {
             cx.notify();
         }
-    }
-
-    /// The focus handle the open workspace menu tracks, once opened.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn workspace_menu_focus(&self) -> Option<&FocusHandle> {
-        self.workspace_menu_focus.as_ref()
     }
 
     /// Shows the open workspace's directory in the system file manager.
@@ -3063,8 +2872,8 @@ impl AppState {
     /// A launcher that cannot start is reported in the sidebar notice; the
     /// workspace itself is never changed.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn show_workspace_folder(&mut self, cx: &mut Context<Self>) {
-        self.close_workspace_menu(cx);
+    pub fn show_workspace_folder(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        self.close_workspace_menu(cx, widgets);
         let Some(root) = self.workspace_root().map(Path::to_path_buf) else {
             return;
         };
@@ -3084,8 +2893,13 @@ impl AppState {
     ///
     /// The test platform has no directory dialog; integration tests drive
     /// [`Self::choose_workspace_path`] directly instead.
-    pub fn choose_workspace_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_workspace_menu(cx);
+    pub fn choose_workspace_directory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        self.close_workspace_menu(cx, widgets);
         if cfg!(test) {
             cx.notify();
             return;
@@ -3096,6 +2910,9 @@ impl AppState {
             multiple: false,
             prompt: Some(i18n::t(Key::PromptOpenWorkspace).into()),
         });
+        // The widget bundle belongs to the shell, so the pending choice opens
+        // through it once the picker returns.
+        let shell = widgets.shell.clone();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
@@ -3103,8 +2920,13 @@ impl AppState {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            this.update_in(cx, |state, window, cx| {
-                state.choose_workspace_path(path, window, cx)
+            let Some(shell) = shell.upgrade() else {
+                return;
+            };
+            this.update_in(cx, |_state, window, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.choose_workspace_path(path, window, cx);
+                });
             })
             .ok();
         })
@@ -3120,22 +2942,23 @@ impl AppState {
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) {
-        self.close_workspace_menu(cx);
+        self.close_workspace_menu(cx, widgets);
         let Some(directory) = self.validate_workspace_path(&path, cx) else {
             cx.notify();
             return;
         };
         if has_workspace_document(&directory) {
-            self.open_overlay(OverlayKind::WorkspaceOpen(directory), cx);
-            let focus = self
+            widgets.open_overlay(self, OverlayKind::WorkspaceOpen(directory), cx);
+            let focus = widgets
                 .workspace_open_focus
                 .get_or_insert_with(|| cx.focus_handle())
                 .clone();
             window.focus(&focus);
         } else {
-            self.open_overlay(OverlayKind::WorkspaceInit(directory), cx);
-            let focus = self
+            widgets.open_overlay(self, OverlayKind::WorkspaceInit(directory), cx);
+            let focus = widgets
                 .workspace_init_focus
                 .get_or_insert_with(|| cx.focus_handle())
                 .clone();
@@ -3151,8 +2974,14 @@ impl AppState {
     /// missing directory is reported and forgotten, and an unreadable one is
     /// reported without changing anything.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn choose_workspace(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.choose_workspace_path(path, window, cx);
+    pub fn choose_workspace(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        self.choose_workspace_path(path, window, cx, widgets);
     }
 
     /// Opens `path` in a second instance without asking, for a Shift-click on
@@ -3163,8 +2992,9 @@ impl AppState {
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) {
-        self.close_workspace_menu(cx);
+        self.close_workspace_menu(cx, widgets);
         let Some(directory) = self.validate_workspace_path(&path, cx) else {
             cx.notify();
             return;
@@ -3172,8 +3002,8 @@ impl AppState {
         if has_workspace_document(&directory) {
             self.open_workspace(&directory, WorkspaceOpenMode::NewWindow, window, cx);
         } else {
-            self.open_overlay(OverlayKind::WorkspaceInit(directory), cx);
-            let focus = self
+            widgets.open_overlay(self, OverlayKind::WorkspaceInit(directory), cx);
+            let focus = widgets
                 .workspace_init_focus
                 .get_or_insert_with(|| cx.focus_handle())
                 .clone();
@@ -3230,18 +3060,18 @@ impl AppState {
         }
     }
 
-    /// The focus handle for the initialize-directory confirmation, once opened.
-    pub fn workspace_init_focus(&self) -> Option<&FocusHandle> {
-        self.workspace_init_focus.as_ref()
-    }
-
     /// Creates the workspace layout in the chosen directory and opens it here,
     /// replacing this window.
     ///
     /// Only the workspace files are written: the directory may hold unrelated
     /// files, and the confirmation named it.
-    pub fn confirm_workspace_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm_workspace_init_with_mode(WorkspaceOpenMode::Replace, window, cx);
+    pub fn confirm_workspace_init(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        self.confirm_workspace_init_with_mode(WorkspaceOpenMode::Replace, window, cx, widgets);
     }
 
     /// Creates the workspace layout in the chosen directory and opens it in a
@@ -3250,8 +3080,9 @@ impl AppState {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) {
-        self.confirm_workspace_init_with_mode(WorkspaceOpenMode::NewWindow, window, cx);
+        self.confirm_workspace_init_with_mode(WorkspaceOpenMode::NewWindow, window, cx, widgets);
     }
 
     fn confirm_workspace_init_with_mode(
@@ -3259,8 +3090,9 @@ impl AppState {
         mode: WorkspaceOpenMode,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) {
-        let Some(directory) = self.overlays.take_workspace_init() else {
+        let Some(directory) = widgets.overlays.take_workspace_init() else {
             return;
         };
         let store = WorkspaceStore::at(&directory);
@@ -3282,8 +3114,8 @@ impl AppState {
 
     /// Dismisses the initialize-directory confirmation, leaving the directory
     /// untouched.
-    pub fn cancel_workspace_init(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.take_workspace_init().is_some() {
+    pub fn cancel_workspace_init(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.overlays.take_workspace_init().is_some() {
             cx.notify();
         }
     }
@@ -3320,8 +3152,13 @@ impl AppState {
     }
 
     /// Opens the chosen, initialized directory here, replacing this window.
-    pub fn open_pending_workspace_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_pending_workspace(WorkspaceOpenMode::Replace, window, cx);
+    pub fn open_pending_workspace_here(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        self.open_pending_workspace(WorkspaceOpenMode::Replace, window, cx, widgets);
     }
 
     /// Opens the chosen, initialized directory in a new window.
@@ -3329,8 +3166,9 @@ impl AppState {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) {
-        self.open_pending_workspace(WorkspaceOpenMode::NewWindow, window, cx);
+        self.open_pending_workspace(WorkspaceOpenMode::NewWindow, window, cx, widgets);
     }
 
     fn open_pending_workspace(
@@ -3338,61 +3176,62 @@ impl AppState {
         mode: WorkspaceOpenMode,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) {
-        let Some(directory) = self.overlays.take_workspace_open() else {
+        let Some(directory) = widgets.overlays.take_workspace_open() else {
             return;
         };
         self.open_workspace(&directory, mode, window, cx);
     }
 
     /// Dismisses the where-to-open choice without opening anything.
-    pub fn cancel_workspace_open(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.take_workspace_open().is_some() {
+    pub fn cancel_workspace_open(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.overlays.take_workspace_open().is_some() {
             cx.notify();
         }
     }
 
     /// Opens the new-workspace dialog and focuses its name field.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn open_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_overlay(OverlayKind::NewWorkspace, cx);
+    pub fn open_new_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        widgets.open_overlay(self, OverlayKind::NewWorkspace, cx);
         self.new_workspace_error = None;
         self.new_workspace_location = new_workspace_default_location();
-        let weak_submit = cx.weak_entity();
-        let weak_cancel = weak_submit.clone();
+        let weak_submit = widgets.shell.clone();
+        let weak_cancel = widgets.shell.clone();
         let input = cx.new(|cx| {
             TextInput::new("", i18n::t(Key::PlaceholderWorkspaceName), cx)
                 .on_submit(move |text, window, cx| {
-                    if let Some(state) = weak_submit.upgrade() {
-                        state.update(cx, |state, cx| {
-                            state.create_new_workspace(&text, window, cx);
+                    if let Some(shell) = weak_submit.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            shell.create_new_workspace(&text, window, cx);
                         });
                     }
                 })
                 .on_cancel(move |_window, cx| {
-                    if let Some(state) = weak_cancel.upgrade() {
-                        state.update(cx, |state, cx| state.close_new_workspace(cx));
+                    if let Some(shell) = weak_cancel.upgrade() {
+                        shell.update(cx, |shell, cx| shell.close_new_workspace(cx));
                     }
                 })
         });
         let input_focus = input.read(cx).focus_handle().clone();
-        self.new_workspace_name = Some(input);
+        widgets.new_workspace_name = Some(input);
         window.focus(&input_focus);
         cx.notify();
     }
 
     /// Closes the new-workspace dialog without creating anything.
-    pub fn close_new_workspace(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.close(&OverlayKind::NewWorkspace) {
-            self.new_workspace_name = None;
+    pub fn close_new_workspace(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.overlays.close(&OverlayKind::NewWorkspace) {
+            widgets.new_workspace_name = None;
             self.new_workspace_error = None;
             cx.notify();
         }
-    }
-
-    /// The name field inside the open new-workspace dialog.
-    pub fn new_workspace_name_input(&self) -> Option<&Entity<TextInput>> {
-        self.new_workspace_name.as_ref()
     }
 
     /// Points the dialog at another parent directory, standing in for the
@@ -3445,8 +3284,9 @@ impl AppState {
         name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) {
-        self.create_new_workspace_with_mode(name, WorkspaceOpenMode::Replace, window, cx);
+        self.create_new_workspace_with_mode(name, WorkspaceOpenMode::Replace, window, cx, widgets);
     }
 
     /// Creates `<location>/<name>` and opens it in a new window.
@@ -3455,8 +3295,15 @@ impl AppState {
         name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) {
-        self.create_new_workspace_with_mode(name, WorkspaceOpenMode::NewWindow, window, cx);
+        self.create_new_workspace_with_mode(
+            name,
+            WorkspaceOpenMode::NewWindow,
+            window,
+            cx,
+            widgets,
+        );
     }
 
     fn create_new_workspace_with_mode(
@@ -3465,14 +3312,15 @@ impl AppState {
         mode: WorkspaceOpenMode,
         window: &mut Window,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) {
         let location = self.new_workspace_location.clone();
         match create_workspace(&location, name) {
             Ok(store) => {
                 let root = store.root().to_path_buf();
-                self.overlays.close(&OverlayKind::NewWorkspace);
-                self.overlays.close(&OverlayKind::WorkspaceMenu);
-                self.new_workspace_name = None;
+                widgets.overlays.close(&OverlayKind::NewWorkspace);
+                widgets.overlays.close(&OverlayKind::WorkspaceMenu);
+                widgets.new_workspace_name = None;
                 self.new_workspace_error = None;
                 self.open_workspace(&root, mode, window, cx);
             }
@@ -4014,6 +3862,17 @@ impl AppState {
         self.content
     }
 
+    /// Whether the welcome screen stands in place of the editor and the
+    /// response pane.
+    pub(crate) fn shows_welcome(&self) -> bool {
+        self.content == ContentView::Welcome
+    }
+
+    /// Whether an inline rename is open.
+    pub(crate) fn rename_open(&self) -> bool {
+        self.workspace.rename_target.is_some()
+    }
+
     /// Saved requests opened this session, newest first, with any that no
     /// longer resolve omitted. Session state: it is rebuilt on each launch and
     /// never written to a workspace file.
@@ -4105,32 +3964,28 @@ impl AppState {
 
     /// The assisted field's floating card for the active request, mounted by
     /// the shell after the panes so overflow clipping cannot hide it.
-    /// The key/value rows for the selected variable target.
-    /// The rows for the global variables, shown whenever the popover is open.
-    pub fn global_panel(&self) -> &Entity<EnvironmentPanel> {
-        &self.global_panel
-    }
-
-    /// The rows for the active environment, or an empty panel while none is
-    /// active.
-    pub fn environment_panel(&self) -> &Entity<EnvironmentPanel> {
-        &self.environment_panel
-    }
-
     /// The environment whose rows are loaded into the environment panel.
-    #[cfg(test)]
-    pub fn environment_panel_slug(&self) -> Option<&str> {
+    pub(crate) fn environment_panel_slug(&self) -> Option<&str> {
         self.environment_panel_slug.as_deref()
     }
 
-    /// The inline rename editor, when one is open.
-    pub fn rename_input(&self) -> Option<&Entity<TextInput>> {
-        self.rename_input.as_ref()
+    /// How many times the variable panels must reload their rows.
+    pub(crate) fn panels_revision(&self) -> u64 {
+        self.panels_revision
     }
 
-    /// The sidebar's search field.
-    pub fn sidebar_search(&self) -> &Entity<TextInput> {
-        &self.sidebar_search
+    /// Marks both variable panels for a reload from state. Panel-originated
+    /// edits do not call this; quick assignment and environment actions do.
+    pub(crate) fn bump_panels(&mut self) {
+        self.panels_revision = self.panels_revision.wrapping_add(1);
+    }
+
+    /// Records a sidebar query and clears a reveal that the query no longer
+    /// matches. The field owns the filter; the tree rebuilds on the next paint.
+    pub(crate) fn set_sidebar_filter(&mut self, text: String, cx: &mut Context<Self>) {
+        self.sidebar_filter = text;
+        self.reveal = None;
+        cx.notify();
     }
 
     /// The current sidebar filter, exactly as typed.
@@ -4269,8 +4124,13 @@ impl AppState {
         self.expanded_collections.insert(slug.to_owned());
     }
 
-    pub fn toggle_collection_expanded(&mut self, slug: String, cx: &mut Context<Self>) {
-        self.dismiss_row_menu();
+    pub fn toggle_collection_expanded(
+        &mut self,
+        slug: String,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        widgets.dismiss_row_menu();
         if !self.expanded_collections.remove(&slug) {
             self.expanded_collections.insert(slug);
         }
@@ -4304,8 +4164,13 @@ impl AppState {
 
     /// Toggles a folder from its sidebar row. A folder has no selection, so the
     /// selected request and the request pane are untouched.
-    pub fn toggle_folder_expanded(&mut self, id: FolderId, cx: &mut Context<Self>) {
-        self.dismiss_row_menu();
+    pub fn toggle_folder_expanded(
+        &mut self,
+        id: FolderId,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        widgets.dismiss_row_menu();
         if !self.expanded_folders.remove(&id) {
             self.expanded_folders.insert(id);
         }
@@ -4336,12 +4201,17 @@ impl AppState {
     /// Opens the destination picker for a request or folder and returns the
     /// picker's focus handle so the caller can focus it and let `Escape` reach
     /// the panel.
-    pub fn open_move_picker(&mut self, target: MoveTarget, cx: &mut Context<Self>) -> FocusHandle {
+    pub fn open_move_picker(
+        &mut self,
+        target: MoveTarget,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
         self.flush_edits(cx);
         // The picker captures input, so opening it dismisses the row menu and
         // every other capturing overlay.
-        self.open_overlay(OverlayKind::MovePicker(target), cx);
-        let focus = self
+        widgets.open_overlay(self, OverlayKind::MovePicker(target), cx);
+        let focus = widgets
             .move_picker_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
@@ -4349,19 +4219,9 @@ impl AppState {
         focus
     }
 
-    /// The item whose move destination is being chosen, if any.
-    pub fn move_picker(&self) -> Option<&MoveTarget> {
-        self.overlays.move_picker()
-    }
-
-    /// The focus handle the open move picker tracks, once one has been opened.
-    pub fn move_picker_focus(&self) -> Option<&FocusHandle> {
-        self.move_picker_focus.as_ref()
-    }
-
     /// Closes the destination picker without moving anything.
-    pub fn close_move_picker(&mut self, cx: &mut Context<Self>) {
-        if self
+    pub fn close_move_picker(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets
             .overlays
             .close_where(|kind| matches!(kind, OverlayKind::MovePicker(_)))
         {
@@ -4376,22 +4236,27 @@ impl AppState {
     /// real move expands the destination and every ancestor, keeps the current
     /// selection, and reveals the moved row until the filter changes. Tabs
     /// that had the moved request open follow it to its new collection.
-    pub fn confirm_move(&mut self, destination: MoveDestination, cx: &mut Context<Self>) -> bool {
-        let Some(target) = self.overlays.move_picker().cloned() else {
+    pub fn confirm_move(
+        &mut self,
+        destination: MoveDestination,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> bool {
+        let Some(target) = widgets.overlays.move_picker().cloned() else {
             return false;
         };
-        let close_picker = |state: &mut Self| {
-            state
+        let close_picker = |widgets: &mut ShellWidgets| {
+            widgets
                 .overlays
                 .close_where(|kind| matches!(kind, OverlayKind::MovePicker(_)));
         };
         let Some(current_parent) = self.move_target_parent(&target) else {
-            close_picker(self);
+            close_picker(widgets);
             cx.notify();
             return false;
         };
         if target.slug() == destination.slug && current_parent == destination.folder {
-            close_picker(self);
+            close_picker(widgets);
             cx.notify();
             return false;
         }
@@ -4419,7 +4284,7 @@ impl AppState {
             MoveTarget::Request { id, .. } => Reveal::request(slug.clone(), *id),
             MoveTarget::Folder { id, .. } => Reveal::folder(slug.clone(), *id),
         });
-        close_picker(self);
+        close_picker(widgets);
         self.schedule_session_write(cx);
         cx.notify();
         true
@@ -4501,11 +4366,6 @@ impl AppState {
         self.history_collapsed
     }
 
-    /// Whether the Variables popover launched from the environment chip is open.
-    pub fn variables_popover_open(&self) -> bool {
-        self.overlays.contains(&OverlayKind::Variables)
-    }
-
     pub fn toggle_collections_collapsed(&mut self, cx: &mut Context<Self>) {
         self.collections_collapsed = !self.collections_collapsed;
         cx.notify();
@@ -4516,17 +4376,17 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn toggle_variables_popover(&mut self, cx: &mut Context<Self>) {
-        if self.variables_popover_open() {
-            self.overlays.close(&OverlayKind::Variables);
+    pub fn toggle_variables_popover(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.variables_popover_open() {
+            widgets.overlays.close(&OverlayKind::Variables);
         } else {
-            self.open_overlay(OverlayKind::Variables, cx);
+            widgets.open_overlay(self, OverlayKind::Variables, cx);
         }
         cx.notify();
     }
 
-    pub fn close_variables_popover(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.close(&OverlayKind::Variables) {
+    pub fn close_variables_popover(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.overlays.close(&OverlayKind::Variables) {
             cx.notify();
         }
     }
@@ -4540,14 +4400,16 @@ impl AppState {
         &mut self,
         target: RowMenuTarget,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) -> Option<FocusHandle> {
-        if self.overlays.row_menu() == Some(&target) {
-            self.overlays
+        if widgets.overlays.row_menu() == Some(&target) {
+            widgets
+                .overlays
                 .close_where(|kind| matches!(kind, OverlayKind::RowMenu(_)));
             cx.notify();
             None
         } else {
-            Some(self.open_row_menu(target, cx))
+            Some(self.open_row_menu(target, cx, widgets))
         }
     }
 
@@ -4558,11 +4420,16 @@ impl AppState {
     /// is already open keeps it open. Opening a row menu closes an open tab
     /// menu and the collections menu: at most one context menu is visible at a
     /// time.
-    pub fn open_row_menu(&mut self, target: RowMenuTarget, cx: &mut Context<Self>) -> FocusHandle {
+    pub fn open_row_menu(
+        &mut self,
+        target: RowMenuTarget,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
         // A row menu captures input, so it dismisses every other capturing
         // overlay: another row menu, the move picker, a tab menu, or a dialog.
-        self.open_overlay(OverlayKind::RowMenu(target), cx);
-        let focus = self
+        widgets.open_overlay(self, OverlayKind::RowMenu(target), cx);
+        let focus = widgets
             .row_menu_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
@@ -4570,19 +4437,9 @@ impl AppState {
         focus
     }
 
-    /// The row whose action menu is open, if any.
-    pub fn row_menu(&self) -> Option<&RowMenuTarget> {
-        self.overlays.row_menu()
-    }
-
-    /// The focus handle the open row menu tracks, once one has been opened.
-    pub fn row_menu_focus(&self) -> Option<&FocusHandle> {
-        self.row_menu_focus.as_ref()
-    }
-
     /// Closes an open row menu. Clicks outside the menu use this.
-    pub fn close_row_menu(&mut self, cx: &mut Context<Self>) {
-        if self
+    pub fn close_row_menu(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets
             .overlays
             .close_where(|kind| matches!(kind, OverlayKind::RowMenu(_)))
         {
@@ -4594,20 +4451,28 @@ impl AppState {
     ///
     /// Returns the menu's focus handle when it opened so the caller can focus
     /// it; `None` when the toggle closed it.
-    pub fn toggle_collections_menu(&mut self, cx: &mut Context<Self>) -> Option<FocusHandle> {
-        if self.collections_menu_open() {
-            self.overlays.close(&OverlayKind::CollectionsMenu);
+    pub fn toggle_collections_menu(
+        &mut self,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> Option<FocusHandle> {
+        if widgets.collections_menu_open() {
+            widgets.overlays.close(&OverlayKind::CollectionsMenu);
             cx.notify();
             None
         } else {
-            Some(self.open_collections_menu(cx))
+            Some(self.open_collections_menu(cx, widgets))
         }
     }
 
     /// Opens the collections menu, closing every other context menu.
-    pub fn open_collections_menu(&mut self, cx: &mut Context<Self>) -> FocusHandle {
-        self.open_overlay(OverlayKind::CollectionsMenu, cx);
-        let focus = self
+    pub fn open_collections_menu(
+        &mut self,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
+        widgets.open_overlay(self, OverlayKind::CollectionsMenu, cx);
+        let focus = widgets
             .collections_menu_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
@@ -4615,20 +4480,10 @@ impl AppState {
         focus
     }
 
-    pub fn collections_menu_open(&self) -> bool {
-        self.overlays.contains(&OverlayKind::CollectionsMenu)
-    }
-
-    /// The focus handle the open collections menu tracks, once one has been
-    /// opened.
-    pub fn collections_menu_focus(&self) -> Option<&FocusHandle> {
-        self.collections_menu_focus.as_ref()
-    }
-
     /// Closes an open collections menu. Clicks outside the menu and Escape use
     /// this.
-    pub fn close_collections_menu(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.close(&OverlayKind::CollectionsMenu) {
+    pub fn close_collections_menu(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.overlays.close(&OverlayKind::CollectionsMenu) {
             cx.notify();
         }
     }
@@ -4636,21 +4491,6 @@ impl AppState {
     /// Whether an import is in flight, which disables the header control.
     pub fn importing(&self) -> bool {
         self.importing
-    }
-
-    /// Whether the cURL text panel is open.
-    pub fn curl_import_open(&self) -> bool {
-        self.overlays.contains(&OverlayKind::CurlImport)
-    }
-
-    /// The name editor inside the cURL panel, once it has been opened.
-    pub fn curl_import_name(&self) -> Option<&Entity<TextInput>> {
-        self.curl_import_name.as_ref()
-    }
-
-    /// The request name editor inside the cURL panel, once it has been opened.
-    pub fn curl_import_request_name(&self) -> Option<&Entity<TextInput>> {
-        self.curl_import_request_name.as_ref()
     }
 
     /// The collection the pasted commands go into; `None` creates a new one.
@@ -4685,11 +4525,6 @@ impl AppState {
         }
     }
 
-    /// The command editor inside the cURL panel, once it has been opened.
-    pub fn curl_import_text(&self) -> Option<&Entity<TextArea>> {
-        self.curl_import_text.as_ref()
-    }
-
     /// Whether the cURL command editor holds non-whitespace text.
     pub fn curl_import_has_text(&self) -> bool {
         self.curl_import_has_text
@@ -4700,10 +4535,14 @@ impl AppState {
     /// The editors are created on first use and then kept, so closing the
     /// panel without importing preserves the draft for the next open. A target
     /// collection that has since disappeared falls back to creating a new one.
-    pub fn open_curl_import(&mut self, cx: &mut Context<Self>) -> FocusHandle {
+    pub fn open_curl_import(
+        &mut self,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
         // The panel captures input, so the host dismisses every other menu and
         // dialog. Its collection picker is a control inside the panel.
-        self.open_overlay(OverlayKind::CurlImport, cx);
+        widgets.open_overlay(self, OverlayKind::CurlImport, cx);
         self.curl_import_target_menu_open = false;
         if self
             .curl_import_target
@@ -4713,42 +4552,40 @@ impl AppState {
             self.curl_import_target = None;
         }
 
-        if self.curl_import_name.is_none() {
-            let state = cx.weak_entity();
-            self.curl_import_name = Some(cx.new(move |cx| {
+        if widgets.curl_import_name.is_none() {
+            let shell = widgets.shell.clone();
+            widgets.curl_import_name = Some(cx.new(move |cx| {
                 TextInput::new(
                     CURL_IMPORT_DEFAULT_NAME,
                     i18n::t(Key::PlaceholderCollectionName),
                     cx,
                 )
                 .on_cancel(move |window, cx| {
-                    if let Some(state) = state.upgrade() {
-                        state.update(cx, |state, cx| {
-                            state.close_curl_import(cx);
-                            state.focus_active_editor(window, cx);
+                    if let Some(shell) = shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            shell.close_curl_import_and_focus_editor(window, cx);
                         });
                     }
                 })
             }));
         }
-        if self.curl_import_request_name.is_none() {
-            let state = cx.weak_entity();
-            self.curl_import_request_name = Some(cx.new(move |cx| {
+        if widgets.curl_import_request_name.is_none() {
+            let shell = widgets.shell.clone();
+            widgets.curl_import_request_name = Some(cx.new(move |cx| {
                 TextInput::new("", i18n::t(Key::PlaceholderCurlRequestName), cx).on_cancel(
                     move |window, cx| {
-                        if let Some(state) = state.upgrade() {
-                            state.update(cx, |state, cx| {
-                                state.close_curl_import(cx);
-                                state.focus_active_editor(window, cx);
+                        if let Some(shell) = shell.upgrade() {
+                            shell.update(cx, |shell, cx| {
+                                shell.close_curl_import_and_focus_editor(window, cx);
                             });
                         }
                     },
                 )
             }));
         }
-        if self.curl_import_text.is_none() {
+        if widgets.curl_import_text.is_none() {
             let state = cx.weak_entity();
-            self.curl_import_text = Some(cx.new(move |cx| {
+            widgets.curl_import_text = Some(cx.new(move |cx| {
                 TextArea::new("", i18n::t(Key::PlaceholderCurlCommands), cx).on_change(
                     move |text, _window, cx| {
                         let Some(state) = state.upgrade() else {
@@ -4767,7 +4604,7 @@ impl AppState {
             }));
         }
 
-        let focus = self
+        let focus = widgets
             .curl_import_text
             .as_ref()
             .expect("the panel creates its command editor")
@@ -4779,8 +4616,8 @@ impl AppState {
     }
 
     /// Closes the cURL panel without importing. The draft is kept.
-    pub fn close_curl_import(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.close(&OverlayKind::CurlImport) {
+    pub fn close_curl_import(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.overlays.close(&OverlayKind::CurlImport) {
             self.curl_import_target_menu_open = false;
             cx.notify();
         }
@@ -4790,11 +4627,15 @@ impl AppState {
     /// import path, in the chosen collection or in a new one. A successful
     /// import closes the panel and clears its editors; a refused document
     /// leaves both in place so it can be edited.
-    pub fn import_curl_text(&mut self, cx: &mut Context<Self>) -> ImportOutcome {
+    pub fn import_curl_text(
+        &mut self,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> ImportOutcome {
         let (Some(name_input), Some(request_input), Some(text_area)) = (
-            self.curl_import_name.clone(),
-            self.curl_import_request_name.clone(),
-            self.curl_import_text.clone(),
+            widgets.curl_import_name.clone(),
+            widgets.curl_import_request_name.clone(),
+            widgets.curl_import_text.clone(),
         ) else {
             return ImportOutcome::default();
         };
@@ -4875,7 +4716,7 @@ impl AppState {
             }
         };
 
-        self.overlays.close(&OverlayKind::CurlImport);
+        widgets.overlays.close(&OverlayKind::CurlImport);
         self.curl_import_target_menu_open = false;
         text_area.update(cx, |area, cx| area.replace_content_quiet("", cx));
         request_input.update(cx, |input, _cx| input.set_content_quiet(""));
@@ -4891,19 +4732,9 @@ impl AppState {
         cx.notify();
     }
 
-    /// The collection whose export confirmation panel is open, if any.
-    pub fn export_target(&self) -> Option<&str> {
-        self.overlays.export_target()
-    }
-
     /// The format the open export confirmation will write.
     pub fn export_format(&self) -> ExportFormat {
         self.export_format
-    }
-
-    /// The focus handle the open export panel tracks.
-    pub fn export_focus(&self) -> Option<&FocusHandle> {
-        self.export_focus.as_ref()
     }
 
     /// Opens the export confirmation for `slug` in `format`.
@@ -4916,10 +4747,11 @@ impl AppState {
         slug: String,
         format: ExportFormat,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) -> FocusHandle {
-        self.open_overlay(OverlayKind::ExportConfirm(slug), cx);
+        widgets.open_overlay(self, OverlayKind::ExportConfirm(slug), cx);
         self.export_format = format;
-        let focus = self
+        let focus = widgets
             .export_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
@@ -4928,8 +4760,8 @@ impl AppState {
     }
 
     /// Closes the export confirmation without writing anything.
-    pub fn cancel_export(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.take_export_target().is_some() {
+    pub fn cancel_export(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.overlays.take_export_target().is_some() {
             cx.notify();
         }
     }
@@ -4968,9 +4800,9 @@ impl AppState {
     }
 
     /// Opens the platform open-file dialog and imports the chosen document.
-    pub fn choose_import_file(&mut self, cx: &mut Context<Self>) {
-        self.overlays.close(&OverlayKind::CollectionsMenu);
-        self.overlays.close(&OverlayKind::CurlImport);
+    pub fn choose_import_file(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        widgets.overlays.close(&OverlayKind::CollectionsMenu);
+        widgets.overlays.close(&OverlayKind::CurlImport);
         // The test platform has no open-file dialog; integration tests drive
         // [`Self::import_path`] and [`Self::import_bytes`] instead of the
         // platform call.
@@ -5089,8 +4921,8 @@ impl AppState {
     }
 
     /// Opens the platform save dialog for the collection awaiting export.
-    pub fn choose_export_path(&mut self, cx: &mut Context<Self>) {
-        let Some(slug) = self.overlays.take_export_target() else {
+    pub fn choose_export_path(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        let Some(slug) = widgets.overlays.take_export_target() else {
             return;
         };
         let Some(entry) = self.workspace.collection(&slug) else {
@@ -5179,89 +5011,6 @@ impl AppState {
         self.set_transfer_notice(notice, cx);
     }
 
-    /// The open overlays, in paint order.
-    pub fn overlays(&self) -> &OverlayHost {
-        &self.overlays
-    }
-
-    /// Opens a docked overlay, respecting the one-capturing-surface rule.
-    ///
-    /// The method menu and the jar dialog leave inside the editor because they
-    /// render its draft, so the host cannot dismiss them by itself. Closing
-    /// them here keeps the rule true whichever surface opens next. The script
-    /// preview does not capture input, so it stays visible.
-    fn open_overlay(&mut self, kind: OverlayKind, cx: &mut Context<Self>) {
-        // Any other surface replaces the inspector, whose build then has no
-        // reader.
-        if !matches!(kind, OverlayKind::Inspector(_)) {
-            self.forget_inspection();
-        }
-        if kind.captures_input() {
-            let editor = self.request_editor().clone();
-            editor.update(cx, |editor, cx| {
-                editor.close_method_menu(cx);
-                editor.close_cookies(cx);
-            });
-        }
-        self.overlays.open(kind);
-    }
-
-    /// Closes every anchored overlay: the menus, popovers, and the cURL panel.
-    ///
-    /// A click that reaches the shell lands outside all of them, so this is the
-    /// one dismissal the shared click handler needs. Dialogs dismiss through
-    /// their own backdrop.
-    pub fn close_anchored_overlays(&mut self, cx: &mut Context<Self>) {
-        let closed = self.overlays.close_layer(crate::overlay::Layer::Anchored);
-        let editor = self.request_editor().clone();
-        editor.update(cx, |editor, cx| editor.close_method_menu(cx));
-        if closed {
-            cx.notify();
-        }
-    }
-
-    /// Mirrors the active editor's own overlays into the host.
-    ///
-    /// The method menu, the script preview, and the Cookies dialog live inside
-    /// the editor because they render its draft. The host still needs to know
-    /// about them: they take part in mutual exclusion, and the preview is the
-    /// one non-capturing surface. This reads the active editor after its update
-    /// ends, so the host never disagrees with what is painted.
-    pub(crate) fn sync_editor_overlays(&mut self, cx: &Context<Self>) {
-        if self.content == ContentView::Welcome {
-            return;
-        }
-        let editor = self.request_editor().clone();
-        let view = editor.read(cx);
-        let method_open = view.method_menu_open();
-        let cookies_open = view.cookies_open();
-        let preview_open = view.script_preview_format().is_some();
-        if method_open {
-            self.overlays.open(OverlayKind::MethodMenu);
-        } else {
-            self.overlays.close(&OverlayKind::MethodMenu);
-        }
-        if cookies_open {
-            self.overlays.open(OverlayKind::Cookies);
-        } else {
-            self.overlays.close(&OverlayKind::Cookies);
-        }
-        if preview_open {
-            self.overlays.open(OverlayKind::ScriptPreview);
-        } else {
-            self.overlays.close(&OverlayKind::ScriptPreview);
-        }
-    }
-
-    /// Closes the row menu and the move picker without notifying, for callers
-    /// that notify anyway. Both are sidebar overlays that any selection change
-    /// makes stale.
-    fn dismiss_row_menu(&mut self) {
-        self.overlays.close_where(|kind| {
-            matches!(kind, OverlayKind::RowMenu(_) | OverlayKind::MovePicker(_))
-        });
-    }
-
     /// The completed-response viewer shown below the request pane.
     pub fn response_viewer(&self) -> &Entity<ResponseViewer> {
         &self.tabs[self.active].response
@@ -5284,9 +5033,14 @@ impl AppState {
 
     /// Makes the tab at `index` the one the views present. The leaving tab's
     /// pending edits are committed first so its draft stays current.
-    pub(crate) fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.overlays.close_tab_menu();
-        self.dismiss_row_menu();
+    pub(crate) fn activate_tab(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        widgets.overlays.close_tab_menu();
+        widgets.dismiss_row_menu();
         if index >= self.tabs.len() || index == self.active {
             return;
         }
@@ -5296,53 +5050,54 @@ impl AppState {
         // request the same way.
         let leaving = self.tabs[self.active].editor.clone();
         leaving.update(cx, |editor, cx| editor.close_cookies(cx));
-        self.close_inspector_for_tab_switch();
+        self.close_inspector_for_tab_switch(widgets);
         self.active = index;
         // The cached revert answer describes the tab that is now shown.
         self.refresh_revert_available();
         // The method menu, preview, and jar dialog belong to the editor that
         // owns them, so the host follows the newly active tab.
-        self.sync_editor_overlays(cx);
+        widgets.sync_editor_overlays(self, cx);
         self.schedule_session_write(cx);
         cx.notify();
     }
 
     /// Closes the inspector when the presented tab changes. The caller
     /// notifies, and the new tab's editor takes focus on its next render.
-    fn close_inspector_for_tab_switch(&mut self) {
+    fn close_inspector_for_tab_switch(&mut self, widgets: &mut ShellWidgets) {
         if self.inspector.is_none() {
             return;
         }
-        self.overlays
+        widgets
+            .overlays
             .close_where(|kind| matches!(kind, OverlayKind::Inspector(_)));
         self.forget_inspection();
     }
 
     /// Makes the tab with `id` active. A missing tab is ignored.
-    pub(crate) fn activate_tab_id(&mut self, id: TabId, cx: &mut Context<Self>) {
+    pub(crate) fn activate_tab_id(
+        &mut self,
+        id: TabId,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
-            self.activate_tab(index, cx);
+            self.activate_tab(index, cx, widgets);
         }
-    }
-
-    /// The tab whose context menu is open, if any.
-    pub fn tab_menu(&self) -> Option<TabId> {
-        self.overlays.tab_menu()
-    }
-
-    /// The focus handle the open tab menu tracks, once one has been opened.
-    pub fn tab_menu_focus(&self) -> Option<&FocusHandle> {
-        self.tab_menu_focus.as_ref()
     }
 
     /// Opens `id`'s context menu, activating it first so every action in the
     /// menu is scoped to the tab the user right-clicked. Returns the menu's
     /// focus handle so the caller can focus it and let `Escape` reach it.
-    pub(crate) fn open_tab_menu(&mut self, id: TabId, cx: &mut Context<Self>) -> FocusHandle {
-        self.activate_tab_id(id, cx);
+    pub(crate) fn open_tab_menu(
+        &mut self,
+        id: TabId,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
+        self.activate_tab_id(id, cx, widgets);
         // The tab menu captures input, so the host dismisses the other menus.
-        self.open_overlay(OverlayKind::TabMenu(id), cx);
-        let focus = self
+        widgets.open_overlay(self, OverlayKind::TabMenu(id), cx);
+        let focus = widgets
             .tab_menu_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
@@ -5351,37 +5106,42 @@ impl AppState {
     }
 
     /// Closes the tab menu without changing any tab.
-    pub(crate) fn close_tab_menu(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.close_tab_menu() {
+    pub(crate) fn close_tab_menu(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.overlays.close_tab_menu() {
             cx.notify();
         }
     }
 
     /// Activates the tab `step` positions from the active one, wrapping at
     /// either end so a shortcut can cycle through every open tab.
-    pub(crate) fn cycle_tab(&mut self, step: isize, cx: &mut Context<Self>) {
+    pub(crate) fn cycle_tab(
+        &mut self,
+        step: isize,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         // The parked draft is not visible, so cycling would activate a tab the
         // user cannot see.
         if self.content == ContentView::Welcome {
             return;
         }
-        self.overlays.close_tab_menu();
+        widgets.overlays.close_tab_menu();
         let count = self.tabs.len();
         if count < 2 {
             return;
         }
         let next = (self.active as isize + step).rem_euclid(count as isize) as usize;
-        self.activate_tab(next, cx);
+        self.activate_tab(next, cx, widgets);
     }
 
     /// Closes the active tab through the normal close transition.
-    pub fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+    pub fn close_active_tab(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
         // The parked draft is not visible, so the close shortcut would only
         // replace it with another blank draft.
         if self.content == ContentView::Welcome {
             return;
         }
-        self.close_tab(self.active_tab().id, cx);
+        self.close_tab(self.active_tab().id, cx, widgets);
     }
 
     /// Gives focus to the active tab's URL field, so typing after a tab change
@@ -5401,31 +5161,9 @@ impl AppState {
         window.focus(&handle);
     }
 
-    /// The single tab whose close is waiting for confirmation, if any.
-    pub fn pending_close(&self) -> Option<TabId> {
-        match self.overlays.close_confirmation() {
-            Some(PendingClose::Tab(id)) => Some(*id),
-            _ => None,
-        }
-    }
-
-    /// The range awaiting confirmation: how many tabs it holds and how many of
-    /// them would lose unsaved drafts.
-    pub fn pending_close_range(&self) -> Option<(usize, usize)> {
-        match self.overlays.close_confirmation() {
-            Some(PendingClose::Range { ids, discards }) => Some((ids.len(), discards.len())),
-            _ => None,
-        }
-    }
-
-    /// Whether any close is awaiting confirmation.
-    pub fn has_pending_close(&self) -> bool {
-        self.overlays.close_confirmation().is_some()
-    }
-
     /// The title of the tab awaiting close confirmation, for the dialog copy.
-    pub fn pending_close_title(&self) -> Option<String> {
-        let id = self.pending_close()?;
+    pub fn pending_close_title(&self, widgets: &ShellWidgets) -> Option<String> {
+        let id = widgets.pending_close()?;
         self.tabs
             .iter()
             .find(|tab| tab.id == id)
@@ -5437,18 +5175,18 @@ impl AppState {
     /// An unsaved draft with content is kept open until the user confirms.
     /// Otherwise the tab is removed and its neighbour is activated; the last
     /// tab is replaced in place by a blank one.
-    pub fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
-        self.overlays.close_tab_menu();
+    pub fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        widgets.overlays.close_tab_menu();
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
         self.flush_tab_edits(index, cx);
         if self.close_needs_confirmation(index) {
-            self.open_overlay(OverlayKind::CloseConfirm(PendingClose::Tab(id)), cx);
+            widgets.open_overlay(self, OverlayKind::CloseConfirm(PendingClose::Tab(id)), cx);
             cx.notify();
             return;
         }
-        self.finish_close(index, cx);
+        self.finish_close(index, cx, widgets);
     }
 
     /// Closes every tab except `keep`.
@@ -5456,39 +5194,54 @@ impl AppState {
     /// Pending edits are flushed first, as a single close does. When the range
     /// contains unsaved drafts, one confirmation covers the whole range;
     /// otherwise the tabs close immediately. An empty range changes nothing.
-    pub fn close_other_tabs(&mut self, keep: TabId, cx: &mut Context<Self>) {
+    pub fn close_other_tabs(
+        &mut self,
+        keep: TabId,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         let ids = self
             .tabs
             .iter()
             .filter(|tab| tab.id != keep)
             .map(|tab| tab.id)
             .collect();
-        self.close_range(ids, cx);
+        self.close_range(ids, cx, widgets);
     }
 
     /// Closes every tab to the left of `keep`, with the same confirmation and
     /// ordering rules as [`Self::close_other_tabs`].
-    pub fn close_tabs_to_the_left(&mut self, keep: TabId, cx: &mut Context<Self>) {
+    pub fn close_tabs_to_the_left(
+        &mut self,
+        keep: TabId,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == keep) else {
             return;
         };
         let ids = self.tabs[..index].iter().map(|tab| tab.id).collect();
-        self.close_range(ids, cx);
+        self.close_range(ids, cx, widgets);
     }
 
     /// Closes every tab to the right of `keep`, with the same confirmation and
     /// ordering rules as [`Self::close_other_tabs`].
-    pub fn close_tabs_to_the_right(&mut self, keep: TabId, cx: &mut Context<Self>) {
+    pub fn close_tabs_to_the_right(
+        &mut self,
+        keep: TabId,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == keep) else {
             return;
         };
         let ids = self.tabs[index + 1..].iter().map(|tab| tab.id).collect();
-        self.close_range(ids, cx);
+        self.close_range(ids, cx, widgets);
     }
 
     /// Flushes the range and either closes it or records one confirmation.
-    fn close_range(&mut self, ids: Vec<TabId>, cx: &mut Context<Self>) {
-        self.overlays.close_tab_menu();
+    fn close_range(&mut self, ids: Vec<TabId>, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        widgets.overlays.close_tab_menu();
         let mut remaining = Vec::new();
         let mut discards = Vec::new();
         for id in ids {
@@ -5506,7 +5259,8 @@ impl AppState {
             return;
         }
         if !discards.is_empty() {
-            self.open_overlay(
+            widgets.open_overlay(
+                self,
                 OverlayKind::CloseConfirm(PendingClose::Range {
                     ids: remaining,
                     discards,
@@ -5516,43 +5270,48 @@ impl AppState {
             cx.notify();
             return;
         }
-        self.remove_tabs_by_id(remaining, cx);
+        self.remove_tabs_by_id(remaining, cx, widgets);
     }
 
     /// Removes a range of tabs in descending index order, so earlier removals
     /// do not shift the indices still to remove.
-    fn remove_tabs_by_id(&mut self, ids: Vec<TabId>, cx: &mut Context<Self>) {
+    fn remove_tabs_by_id(
+        &mut self,
+        ids: Vec<TabId>,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         let mut indices: Vec<usize> = ids
             .iter()
             .filter_map(|id| self.tabs.iter().position(|tab| tab.id == *id))
             .collect();
         indices.sort_unstable_by(|first, second| second.cmp(first));
         for index in indices {
-            self.finish_close(index, cx);
+            self.finish_close(index, cx, widgets);
         }
         cx.notify();
     }
 
     /// Closes what the pending confirmation covers.
-    pub fn confirm_close(&mut self, cx: &mut Context<Self>) {
-        match self.overlays.take_close_confirmation() {
+    pub fn confirm_close(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        match widgets.overlays.take_close_confirmation() {
             Some(PendingClose::Tab(id)) => {
                 let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
                     cx.notify();
                     return;
                 };
-                self.finish_close(index, cx);
+                self.finish_close(index, cx, widgets);
             }
             Some(PendingClose::Range { ids, .. }) => {
-                self.remove_tabs_by_id(ids, cx);
+                self.remove_tabs_by_id(ids, cx, widgets);
             }
             None => {}
         }
     }
 
     /// Leaves the tab whose close is awaiting confirmation open and unchanged.
-    pub fn cancel_close(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.take_close_confirmation().is_some() {
+    pub fn cancel_close(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.overlays.take_close_confirmation().is_some() {
             cx.notify();
         }
     }
@@ -5571,11 +5330,12 @@ impl AppState {
     }
 
     /// Removes the tab at `index`, keeping at least one blank tab open.
-    fn finish_close(&mut self, index: usize, cx: &mut Context<Self>) {
-        let tab = self.remove_tab(index);
-        self.close_save_picker_for_tab(tab.id);
-        if self.overlays.close_confirmation() == Some(&PendingClose::Tab(tab.id)) {
-            self.overlays
+    fn finish_close(&mut self, index: usize, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        let tab = self.remove_tab(index, widgets);
+        self.close_save_picker_for_tab(tab.id, widgets);
+        if widgets.overlays.close_confirmation() == Some(&PendingClose::Tab(tab.id)) {
+            widgets
+                .overlays
                 .close(&OverlayKind::CloseConfirm(PendingClose::Tab(tab.id)));
         }
         if self.tabs.is_empty() {
@@ -5620,13 +5380,13 @@ impl AppState {
     ///
     /// A run still in flight is detached so its result is recorded in history
     /// when it arrives; the response itself is dropped.
-    fn remove_tab(&mut self, index: usize) -> RequestTab {
+    fn remove_tab(&mut self, index: usize, widgets: &mut ShellWidgets) -> RequestTab {
         let mut tab = self.tabs.remove(index);
         if self.hovered_tab == Some(tab.id) {
             self.hovered_tab = None;
         }
-        if self.overlays.tab_menu() == Some(tab.id) {
-            self.overlays.close_tab_menu();
+        if widgets.overlays.tab_menu() == Some(tab.id) {
+            widgets.overlays.close_tab_menu();
         }
         // The inspector would describe a tab that no longer exists.
         if self
@@ -5634,7 +5394,8 @@ impl AppState {
             .as_ref()
             .is_some_and(|inspector| inspector.tab == tab.id)
         {
-            self.overlays
+            widgets
+                .overlays
                 .close_where(|kind| matches!(kind, OverlayKind::Inspector(_)));
             self.forget_inspection();
         }
@@ -5817,16 +5578,6 @@ impl AppState {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether the save dialog for an untargeted draft is open.
-    pub fn save_picker_open(&self) -> bool {
-        self.overlays.contains(&OverlayKind::SavePicker(0))
-    }
-
-    /// The name editor inside the save dialog, when one is open.
-    pub fn save_picker_name(&self) -> Option<&Entity<TextInput>> {
-        self.save_picker_name.as_ref()
-    }
-
     /// The destination selected in the save dialog.
     pub fn save_picker_destination(&self) -> Option<&SaveDestination> {
         self.save_picker_destination.as_ref()
@@ -5897,10 +5648,15 @@ impl AppState {
             || draft.auth != baseline.auth
     }
 
-    pub fn select_collection(&mut self, cx: &mut Context<Self>, id: Option<String>) {
+    pub fn select_collection(
+        &mut self,
+        cx: &mut Context<Self>,
+        id: Option<String>,
+        widgets: &mut ShellWidgets,
+    ) {
         self.flush_edits(cx);
-        self.dismiss_row_menu();
-        self.dismiss_save_picker();
+        widgets.dismiss_row_menu();
+        self.dismiss_save_picker(widgets);
         self.active_tab_mut().presented_run = None;
         if let Some(id) = &id {
             self.expand_collection(id);
@@ -5913,9 +5669,14 @@ impl AppState {
     /// Toggles a collection from its sidebar row. Clicking the row flips its
     /// expansion and selects the collection; the chevron keeps the toggle-only
     /// path so the two controls stay independent.
-    pub fn toggle_collection_row(&mut self, cx: &mut Context<Self>, slug: String) {
-        self.dismiss_row_menu();
-        self.dismiss_save_picker();
+    pub fn toggle_collection_row(
+        &mut self,
+        cx: &mut Context<Self>,
+        slug: String,
+        widgets: &mut ShellWidgets,
+    ) {
+        widgets.dismiss_row_menu();
+        self.dismiss_save_picker(widgets);
         if self.expanded_collections.remove(&slug) {
             // Collapsing: select the collection without re-expanding it.
             self.flush_edits(cx);
@@ -5924,13 +5685,18 @@ impl AppState {
             self.schedule_session_write(cx);
             cx.notify();
         } else {
-            self.select_collection(cx, Some(slug));
+            self.select_collection(cx, Some(slug), widgets);
         }
     }
 
     /// Selects a saved request, loading its spec into the read-only draft, or
     /// clears the selection and draft when `id` is missing or unknown.
-    pub fn select_request(&mut self, cx: &mut Context<Self>, id: Option<RequestId>) {
+    pub fn select_request(
+        &mut self,
+        cx: &mut Context<Self>,
+        id: Option<RequestId>,
+        widgets: &mut ShellWidgets,
+    ) {
         self.flush_edits(cx);
         // Switching away must not lose text typed since the last debounce.
         if self.autosave_enabled {
@@ -5939,9 +5705,9 @@ impl AppState {
         // Opening anything leaves the welcome screen; this is the shared leaf
         // of the sidebar and recent-list open paths.
         self.content = ContentView::Tabs;
-        self.overlays.close_tab_menu();
-        self.dismiss_row_menu();
-        self.dismiss_save_picker();
+        widgets.overlays.close_tab_menu();
+        widgets.dismiss_row_menu();
+        self.dismiss_save_picker(widgets);
         self.active_tab_mut().revert_confirmation_open = false;
         self.active_tab_mut().edited_since_open = false;
         // Opening another request replaces what the pane presented, so the
@@ -5990,7 +5756,12 @@ impl AppState {
     /// an untouched blank active tab is reused; otherwise the request opens in
     /// a new tab, so the active tab's work is never replaced. Nothing is sent
     /// and no other tab's document changes.
-    pub fn open_saved_request(&mut self, id: RequestId, cx: &mut Context<Self>) {
+    pub fn open_saved_request(
+        &mut self,
+        id: RequestId,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         self.record_recent_request(id);
         if let Some(index) = self
             .tabs
@@ -5998,7 +5769,7 @@ impl AppState {
             .position(|tab| tab.opened_request() == Some(id))
         {
             self.content = ContentView::Tabs;
-            self.activate_tab(index, cx);
+            self.activate_tab(index, cx, widgets);
             return;
         }
         let reusable = {
@@ -6009,15 +5780,15 @@ impl AppState {
             self.flush_edits(cx);
             self.push_blank_tab(cx);
         }
-        self.select_request(cx, Some(id));
+        self.select_request(cx, Some(id), widgets);
     }
 
     /// Opens a new tab holding a blank unsaved draft with a fresh identifier.
     ///
     /// Nothing is sent and no workspace file is created or changed; the
     /// previously active tab keeps its draft and save state.
-    pub fn new_tab(&mut self, cx: &mut Context<Self>) {
-        self.overlays.close_tab_menu();
+    pub fn new_tab(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        widgets.overlays.close_tab_menu();
         self.flush_edits(cx);
         // The draft parked behind the welcome screen becomes the new tab, so
         // leaving the screen shows one tab rather than two.
@@ -6070,22 +5841,8 @@ impl AppState {
         self.request_editor().update(cx, |editor, cx| {
             editor.set_resolved_url(Some(resolved.url), cx)
         });
-        self.sync_variable_accents(cx);
-    }
-
-    /// Keeps the variables popover and the settings fields in the open
-    /// request's color family, like the request fields themselves. The protocol
-    /// decides the family, so a handshake draft tints them with the WebSocket
-    /// hue rather than GET's.
-    fn sync_variable_accents(&mut self, cx: &mut Context<Self>) {
-        let accent = crate::theme::protocol_accent(self.draft_protocol(), self.draft_method());
-        self.global_panel
-            .update(cx, |panel, cx| panel.set_accent(accent, cx));
-        if self.environment_panel_slug.is_some() {
-            self.environment_panel
-                .update(cx, |panel, cx| panel.set_accent(accent, cx));
-        }
-        self.settings_numbers.set_accent(accent, cx);
+        // The settings number fields take the request's color family from the
+        // shell's sync, which reads the same draft on the next notification.
     }
 
     /// Shows the two-step Clear confirmation for history.
@@ -6181,10 +5938,15 @@ impl AppState {
     /// Presents a stored history entry: selects the saved request it came from
     /// when it can be linked, otherwise replays its request snapshot as an
     /// unsaved draft. Either way the stored response is shown in the viewer.
-    pub fn select_history(&mut self, id: HistoryId, cx: &mut Context<Self>) {
+    pub fn select_history(
+        &mut self,
+        id: HistoryId,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         self.flush_edits(cx);
-        self.dismiss_row_menu();
-        self.dismiss_save_picker();
+        widgets.dismiss_row_menu();
+        self.dismiss_save_picker(widgets);
         let Some(entry) = self
             .history
             .entries
@@ -6197,7 +5959,7 @@ impl AppState {
         self.content = ContentView::Tabs;
 
         if let Some(source) = self.linked_request(&entry) {
-            self.open_saved_request(source, cx);
+            self.open_saved_request(source, cx, widgets);
             // The open transition clears the history presentation; the clicked
             // entry stays marked as the run being viewed.
             self.active_tab_mut().presented_run = Some(PresentedRun::Selected(id));
@@ -6248,20 +6010,17 @@ impl AppState {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
-        let active = index == self.active;
         // The id is one of the fields an edit never changes, so it can answer
         // this before the change is applied.
         let selected = self.tabs[index].opened_request() == Some(self.tabs[index].shell.draft().id);
         // The accent a request-scoped surface shows is resolved from the pair,
-        // so a protocol change recolors it just as a method change does.
-        let accent_changed = self.tabs[index].shell.apply_draft_change(change);
+        // so a protocol change recolors it just as a method change does. The
+        // shell's sync recolors the widget it owns on the next notification.
+        self.tabs[index].shell.apply_draft_change(change);
         self.refresh_tab_revert_available(index);
         // An edit that restores every default value makes the tab blank again,
         // where its old number may already belong to another tab.
         self.ensure_blank_number_unique(index);
-        if active && accent_changed {
-            self.sync_variable_accents(cx);
-        }
         let autosave = self.autosave_enabled;
         let schedule = {
             let tab = &mut self.tabs[index];
@@ -6342,15 +6101,7 @@ impl AppState {
         vars: BTreeMap<String, String>,
         cx: &mut Context<Self>,
     ) {
-        // A global edit changes which environment rows are overriding, so the
-        // environment panel's markers are refreshed in the same step.
-        let global_keys = matches!(&target, VariableTarget::Defaults)
-            .then(|| vars.keys().cloned().collect::<BTreeSet<_>>());
         self.workspace.set_variables(&target, vars);
-        if let Some(keys) = global_keys {
-            self.environment_panel
-                .update(cx, |panel, cx| panel.set_global_keys(keys, cx));
-        }
         self.pending_variables.insert(target);
         self.variable_generation = self.variable_generation.wrapping_add(1);
         self.variable_error = None;
@@ -6410,28 +6161,10 @@ impl AppState {
                 .unwrap_or_default(),
         };
         vars.insert(name, value);
-        let panel_target = target.clone();
         self.apply_variable_change(target, vars, cx);
-
-        match &panel_target {
-            VariableTarget::Defaults if self.environment_panel_slug.is_none() => {
-                let vars = self.workspace.workspace.vars.clone();
-                self.global_panel
-                    .update(cx, |panel, cx| panel.load(&vars, cx));
-            }
-            VariableTarget::Environment { slug }
-                if self.environment_panel_slug.as_deref() == Some(slug) =>
-            {
-                let vars = self
-                    .workspace
-                    .environment(slug)
-                    .map(|loaded| loaded.environment.vars.clone())
-                    .unwrap_or_default();
-                self.environment_panel
-                    .update(cx, |panel, cx| panel.load(&vars, cx));
-            }
-            _ => {}
-        }
+        // The assignment came from the editor, not from a panel, so the open
+        // popover's rows are stale until the shell reloads them.
+        self.bump_panels();
         cx.notify();
     }
 
@@ -6506,15 +6239,21 @@ impl AppState {
     /// path reads the active tab's draft and opens the destination dialog for
     /// it, so the menu writes the tab it belongs to even when another tab was
     /// focused when the menu opened.
-    pub fn save_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
-        self.overlays.close_tab_menu();
+    pub fn save_tab(
+        &mut self,
+        id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        widgets.overlays.close_tab_menu();
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
         if index != self.active {
-            self.activate_tab(index, cx);
+            self.activate_tab(index, cx, widgets);
         }
-        self.save_now(cx);
+        self.save_now(window, cx, widgets);
     }
 
     /// Persists the current draft immediately, bypassing the autosave delay.
@@ -6522,22 +6261,27 @@ impl AppState {
     /// With no saved request selected, opens the save dialog instead of
     /// writing. While that dialog is open the shortcut confirms it, so a
     /// second press saves into the selected destination.
-    pub fn save_now(&mut self, cx: &mut Context<Self>) {
+    pub fn save_now(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         // The parked draft is not visible and has nothing to write, so the
         // save shortcut must not open a dialog over the welcome screen.
         if self.content == ContentView::Welcome {
             return;
         }
-        self.overlays.close_tab_menu();
-        if self.save_picker_open() {
-            self.submit_save_picker(cx);
+        widgets.overlays.close_tab_menu();
+        if widgets.save_picker_open() {
+            self.submit_save_picker(cx, widgets);
             return;
         }
         let has_target = self
             .opened_request()
             .is_some_and(|id| self.workspace.find_request(id).is_some());
         if !has_target {
-            self.open_save_picker(cx);
+            self.open_save_picker(window, cx, widgets);
             return;
         }
 
@@ -6559,12 +6303,17 @@ impl AppState {
     /// The name field starts from the draft's name with its text selected, and
     /// the first collection root is preselected so confirming needs no prior
     /// click.
-    pub fn open_save_picker(&mut self, cx: &mut Context<Self>) {
-        if self.save_picker_open() {
+    pub fn open_save_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        if widgets.save_picker_open() {
             return;
         }
         let tab_id = self.active_tab().id;
-        self.open_overlay(OverlayKind::SavePicker(tab_id), cx);
+        widgets.open_overlay(self, OverlayKind::SavePicker(tab_id), cx);
         self.save_picker_error = None;
         self.save_picker_destination =
             self.workspace
@@ -6576,49 +6325,52 @@ impl AppState {
                 });
 
         let name = self.shell_mut().draft().name.clone();
-        let weak_submit = cx.weak_entity();
-        let weak_cancel = weak_submit.clone();
+        let shell = widgets.shell.clone();
         let accent = crate::theme::protocol_accent(self.draft_protocol(), self.draft_method());
         let input = cx.new(|cx| {
+            let submit_shell = shell.clone();
+            let cancel_shell = shell.clone();
             TextInput::new(name, i18n::t(Key::PlaceholderRequestName), cx)
                 .with_accent(accent)
                 // The input already hands us its text. Re-reading the entity
                 // from inside its own update would panic.
                 .on_submit(move |text, _window, cx| {
-                    if let Some(state) = weak_submit.upgrade() {
-                        state.update(cx, |state, cx| state.confirm_save_picker(cx, text));
+                    if let Some(shell) = submit_shell.upgrade() {
+                        shell.update(cx, |shell, cx| shell.confirm_save_picker(cx, text));
                     }
                 })
                 .on_cancel(move |_window, cx| {
-                    if let Some(state) = weak_cancel.upgrade() {
-                        state.update(cx, |state, cx| state.close_save_picker(cx));
+                    if let Some(shell) = cancel_shell.upgrade() {
+                        shell.update(cx, |shell, cx| shell.close_save_picker(cx));
                     }
                 })
         });
-        self.save_picker_name = Some(input);
+        let focus = input.read(cx).focus_handle();
+        window.focus(focus);
+        widgets.save_picker_name = Some(input);
         cx.notify();
     }
 
     /// Closes the save dialog without saving anything.
-    pub fn close_save_picker(&mut self, cx: &mut Context<Self>) {
-        if self.save_picker_open() {
-            self.dismiss_save_picker();
+    pub fn close_save_picker(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.save_picker_open() {
+            self.dismiss_save_picker(widgets);
             cx.notify();
         }
     }
 
     /// Closes the save dialog when the tab it targets is closing, so a later
     /// confirmation cannot write the closed tab's draft.
-    fn close_save_picker_for_tab(&mut self, tab_id: TabId) {
-        if self.overlays.save_picker_tab() == Some(tab_id) {
-            self.dismiss_save_picker();
+    fn close_save_picker_for_tab(&mut self, tab_id: TabId, widgets: &mut ShellWidgets) {
+        if widgets.overlays.save_picker_tab() == Some(tab_id) {
+            self.dismiss_save_picker(widgets);
         }
     }
 
     /// Closes the dialog without notifying, for callers that notify anyway.
-    fn dismiss_save_picker(&mut self) {
-        self.overlays.close(&OverlayKind::SavePicker(0));
-        self.save_picker_name = None;
+    fn dismiss_save_picker(&mut self, widgets: &mut ShellWidgets) {
+        widgets.overlays.close(&OverlayKind::SavePicker(0));
+        widgets.save_picker_name = None;
         self.save_picker_destination = None;
         self.save_picker_error = None;
     }
@@ -6641,30 +6393,42 @@ impl AppState {
     /// Confirms the open save dialog: reads the name field, requires a
     /// destination, and saves. Save, Enter, and a repeated Ctrl+S all land
     /// here, so they cannot disagree about what confirmation does.
-    pub fn submit_save_picker(&mut self, cx: &mut Context<Self>) {
-        let name = self
+    pub fn submit_save_picker(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        let name = widgets
             .save_picker_name
             .as_ref()
             .map(|input| input.read(cx).content().to_owned())
             .unwrap_or_default();
-        self.confirm_save_picker(cx, name);
+        self.confirm_save_picker(cx, name, widgets);
     }
 
     /// Confirms with a name already read from the field, for callers running
     /// inside the field's own update.
-    fn confirm_save_picker(&mut self, cx: &mut Context<Self>, name: String) {
+    pub(crate) fn confirm_save_picker(
+        &mut self,
+        cx: &mut Context<Self>,
+        name: String,
+        widgets: &mut ShellWidgets,
+    ) {
         let Some(destination) = self.save_picker_destination.clone() else {
             self.save_picker_error = Some(i18n::t(Key::SavePickerChooseDestination).to_owned());
             cx.notify();
             return;
         };
-        let Some(tab_id) = self.overlays.save_picker_tab() else {
+        let Some(tab_id) = widgets.overlays.save_picker_tab() else {
             // A dialog without a target cannot write anything.
-            self.dismiss_save_picker();
+            self.dismiss_save_picker(widgets);
             cx.notify();
             return;
         };
-        self.save_tab_draft_to(cx, tab_id, &destination.slug, destination.folder_id, &name);
+        self.save_tab_draft_to(
+            cx,
+            tab_id,
+            &destination.slug,
+            destination.folder_id,
+            &name,
+            widgets,
+        );
     }
 
     /// Saves the active tab's untargeted draft into `slug`, at its root or
@@ -6679,9 +6443,10 @@ impl AppState {
         slug: &str,
         folder_id: Option<FolderId>,
         name: &str,
+        widgets: &mut ShellWidgets,
     ) -> bool {
         let tab_id = self.active_tab().id;
-        self.save_tab_draft_to(cx, tab_id, slug, folder_id, name)
+        self.save_tab_draft_to(cx, tab_id, slug, folder_id, name, widgets)
     }
 
     /// Saves `tab_id`'s untargeted draft into `slug`, at its root or inside
@@ -6699,6 +6464,7 @@ impl AppState {
         slug: &str,
         folder_id: Option<FolderId>,
         name: &str,
+        widgets: &mut ShellWidgets,
     ) -> bool {
         let name = name.trim();
         if name.is_empty() {
@@ -6707,7 +6473,7 @@ impl AppState {
             return false;
         }
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
-            self.dismiss_save_picker();
+            self.dismiss_save_picker(widgets);
             cx.notify();
             return false;
         };
@@ -6728,13 +6494,13 @@ impl AppState {
             return false;
         }
 
-        self.dismiss_save_picker();
+        self.dismiss_save_picker(widgets);
         self.collections_collapsed = false;
         self.expand_collection(slug);
         if let Some(folder_id) = folder_id {
             self.expand_folder_chain(slug, folder_id);
         }
-        self.load_saved_draft_into_tab(index, slug, draft.clone(), cx);
+        self.load_saved_draft_into_tab(index, slug, draft.clone(), cx, widgets);
         self.reveal = Some(Reveal::request(slug.to_owned(), draft.id));
         cx.notify();
         true
@@ -6752,9 +6518,10 @@ impl AppState {
         slug: &str,
         draft: RequestSpec,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) {
         if index == self.active {
-            self.select_request(cx, Some(draft.id));
+            self.select_request(cx, Some(draft.id), widgets);
             return;
         }
         let mut draft = draft;
@@ -6785,9 +6552,9 @@ impl AppState {
     /// strip's add control is the UI path for a blank draft; this transition
     /// remains for callers that also clear the running request.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn open_new_request(&mut self, cx: &mut Context<Self>) {
-        self.select_request(cx, None);
-        self.dismiss_save_picker();
+    pub fn open_new_request(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        self.select_request(cx, None, widgets);
+        self.dismiss_save_picker(widgets);
         self.shell_mut().reset_execution();
         self.schedule_session_write(cx);
         cx.notify();
@@ -7096,10 +6863,12 @@ impl AppState {
     /// inline rename. The selected request is untouched.
     pub fn create_folder(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
         slug: &str,
         parent_id: Option<FolderId>,
         name: &str,
+        widgets: &mut ShellWidgets,
     ) -> Option<Folder> {
         let folder = self.workspace.create_folder(slug, parent_id, name)?;
         self.collections_collapsed = false;
@@ -7112,7 +6881,9 @@ impl AppState {
                 slug: slug.to_owned(),
                 id: folder.id,
             },
+            window,
             cx,
+            widgets,
         );
         cx.notify();
         Some(folder)
@@ -7123,10 +6894,12 @@ impl AppState {
     /// inline rename.
     pub fn create_request_in(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
         slug: &str,
         folder_id: Option<FolderId>,
         name: &str,
+        widgets: &mut ShellWidgets,
     ) -> Option<RequestSpec> {
         let request = self
             .workspace
@@ -7136,13 +6909,15 @@ impl AppState {
         if let Some(folder_id) = folder_id {
             self.expand_folder_chain(slug, folder_id);
         }
-        self.open_saved_request(request.id, cx);
+        self.open_saved_request(request.id, cx, widgets);
         self.begin_rename(
             RenameTarget::Request {
                 slug: slug.to_owned(),
                 id: request.id,
             },
+            window,
             cx,
+            widgets,
         );
         Some(request)
     }
@@ -7158,8 +6933,9 @@ impl AppState {
         slug: &str,
         id: RequestId,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) -> Option<RequestSpec> {
-        self.dismiss_row_menu();
+        widgets.dismiss_row_menu();
         let ids = HashSet::from([id]);
         let drafts = self.flush_duplication_edits(&ids);
         let copy = if drafts.is_empty() {
@@ -7175,7 +6951,7 @@ impl AppState {
                 self.expand_folder_chain(slug, folder_id);
             }
             self.reveal = Some(Reveal::request(slug.to_owned(), copy.id));
-            self.open_saved_request(copy.id, cx);
+            self.open_saved_request(copy.id, cx, widgets);
         }
         cx.notify();
         copy
@@ -7192,8 +6968,9 @@ impl AppState {
         slug: &str,
         id: FolderId,
         cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
     ) -> Option<Folder> {
-        self.dismiss_row_menu();
+        widgets.dismiss_row_menu();
         let ids: HashSet<RequestId> = self
             .workspace
             .collection(slug)
@@ -7242,7 +7019,7 @@ impl AppState {
         self.activate_environment(Some(environment.slug.clone()), cx);
         // A new environment has no variables yet; its empty panel is what the
         // table shows once the rows are loaded.
-        self.load_environment_panel(cx);
+        self.load_environment_panel();
         self.refresh_variable_catalog(cx);
         cx.notify();
         Some(environment)
@@ -7253,7 +7030,6 @@ impl AppState {
     /// active environment's rows are loaded into the panel below the list.
     pub fn select_environment(&mut self, slug: Option<String>, cx: &mut Context<Self>) {
         self.flush_edits(cx);
-        self.dismiss_row_menu();
         if let Some(active) = slug.as_deref()
             && self.workspace.environment(active).is_none()
         {
@@ -7261,7 +7037,7 @@ impl AppState {
             return;
         }
         self.activate_environment(slug, cx);
-        self.load_environment_panel(cx);
+        self.load_environment_panel();
         self.refresh_variable_catalog(cx);
         cx.notify();
     }
@@ -7287,64 +7063,29 @@ impl AppState {
         true
     }
 
-    /// Moves focus between the variable editors in the visible scope. The
-    /// popover's Tab actions land here because the panels are separate
-    /// entities; only the one on screen takes part, so Tab never lands in a
-    /// hidden set.
-    pub fn advance_variables_focus(
-        &mut self,
-        delta: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // The table shows the active environment when there is one and the
-        // workspace defaults otherwise, so that is the set Tab may land in.
-        let handles = if self.active_environment.is_some() {
-            self.environment_panel.read(cx).focus_handles(cx)
-        } else {
-            self.global_panel.read(cx).focus_handles(cx)
-        };
-        if handles.is_empty() {
-            return;
-        }
-        let Some(current) = handles.iter().position(|handle| handle.is_focused(window)) else {
-            // Focus was in the other scope before the switch; start at the
-            // first field of the one now shown.
-            window.focus(&handles[0]);
-            cx.notify();
-            return;
-        };
-        let target = current
-            .saturating_add_signed(delta)
-            .clamp(0, handles.len() - 1);
-        window.focus(&handles[target]);
-        cx.notify();
-    }
-
-    /// Loads the active environment's variables into the panel. A reload only
-    /// happens when the selection actually changed, so in-progress rows are
-    /// never replaced by a no-op selection.
-    fn load_environment_panel(&mut self, cx: &mut Context<Self>) {
+    /// Points the environment panel at the active environment. A selection
+    /// that did not change keeps the rows exactly as they are, so a no-op
+    /// selection never replaces an edit in progress. The shell reloads the
+    /// rows from state on its next sync.
+    fn load_environment_panel(&mut self) {
         let active = self.active_environment.clone();
         if active == self.environment_panel_slug {
             return;
         }
-        self.environment_panel_slug = active.clone();
-        let vars = active
-            .as_deref()
-            .and_then(|slug| self.workspace.environment(slug))
-            .map(|loaded| loaded.environment.vars.clone())
-            .unwrap_or_default();
-        self.environment_panel
-            .update(cx, |panel, cx| panel.load(&vars, cx));
-        self.sync_variable_accents(cx);
+        self.environment_panel_slug = active;
+        self.bump_panels();
     }
 
-    /// Opens the inline rename input for `target`. The sidebar focuses it when
-    /// rendering.
-    pub fn begin_rename(&mut self, target: RenameTarget, cx: &mut Context<Self>) {
+    /// Opens the inline rename input for `target` and focuses it.
+    pub fn begin_rename(
+        &mut self,
+        target: RenameTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         self.flush_edits(cx);
-        self.dismiss_row_menu();
+        widgets.dismiss_row_menu();
         let current_name = match &target {
             RenameTarget::Collection { slug } => self
                 .workspace
@@ -7365,40 +7106,47 @@ impl AppState {
         }
         .unwrap_or_default();
 
-        let weak_submit = cx.weak_entity();
-        let weak_cancel = weak_submit.clone();
-        let weak_blur = weak_submit.clone();
+        let shell = widgets.shell.clone();
         let input = cx.new(|cx| {
+            let submit_shell = shell.clone();
+            let cancel_shell = shell.clone();
+            let blur_shell = shell.clone();
             TextInput::new(current_name, i18n::t(Key::PlaceholderName), cx)
-                .on_submit(move |text, _window, cx| {
-                    if let Some(state) = weak_submit.upgrade() {
-                        state.update(cx, |state, cx| {
-                            state.commit_rename(&text, cx);
+                .on_submit(move |text, window, cx| {
+                    if let Some(shell) = submit_shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            shell.commit_rename(&text, window, cx);
                         });
                     }
                 })
                 .on_cancel(move |_window, cx| {
-                    if let Some(state) = weak_cancel.upgrade() {
-                        state.update(cx, |state, cx| state.cancel_rename(cx));
+                    if let Some(shell) = cancel_shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            let state = shell.state.clone();
+                            state.update(cx, |state, cx| state.cancel_rename(cx));
+                        });
                     }
                 })
                 // Clicking elsewhere commits the name, matching the hint. A
                 // previous submit or cancel already closed the rename, so the
                 // blur that follows must not commit a stale value.
-                .on_blur(move |text, _window, cx| {
-                    if let Some(state) = weak_blur.upgrade() {
-                        state.update(cx, |state, cx| {
-                            if state.workspace.rename_target.is_some() {
-                                state.commit_rename(&text, cx);
+                .on_blur(move |text, window, cx| {
+                    if let Some(shell) = blur_shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            if shell.state.read(cx).rename_open() {
+                                shell.commit_rename(&text, window, cx);
                             }
                         });
                     }
                 })
         });
 
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus);
         self.workspace.rename_target = Some(target);
         self.workspace.rename_error = None;
-        self.rename_input = Some(input);
+        widgets.rename_focus = Some(focus);
+        widgets.rename_input = Some(input);
         cx.notify();
     }
 
@@ -7410,8 +7158,15 @@ impl AppState {
     }
 
     /// Applies the inline rename. Returns `false` for a blank name or a
-    /// missing target; a blank name leaves the input open with an error.
-    pub fn commit_rename(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+    /// missing target; a blank name leaves the input open with an error and
+    /// gives the field its focus back.
+    pub fn commit_rename(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> bool {
         let Some(target) = self.workspace.rename_target.clone() else {
             return false;
         };
@@ -7438,6 +7193,13 @@ impl AppState {
             if let RenameTarget::Request { id, .. } = &target {
                 self.sync_draft_after_rename(*id);
             }
+        } else if let Some(focus) = widgets.rename_focus.clone() {
+            // The rename stayed open with its error, so the field keeps the
+            // keyboard rather than dropping it to whatever was under it. The
+            // handle is a copy: the commit runs inside the field's own submit
+            // or blur handler, so reading the entity here would be a double
+            // lease.
+            window.focus(&focus);
         }
         cx.notify();
         renamed
@@ -7477,7 +7239,7 @@ impl AppState {
         if self.active_environment.as_deref() == Some(old) {
             self.active_environment = Some(new.to_owned());
             self.schedule_session_write(cx);
-            self.load_environment_panel(cx);
+            self.load_environment_panel();
             self.refresh_variable_catalog(cx);
         }
     }
@@ -7517,9 +7279,14 @@ impl AppState {
     }
 
     /// Opens the inline delete confirmation for `target`.
-    pub fn request_delete(&mut self, target: DeleteTarget, cx: &mut Context<Self>) {
+    pub fn request_delete(
+        &mut self,
+        target: DeleteTarget,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
         self.flush_edits(cx);
-        self.dismiss_row_menu();
+        widgets.dismiss_row_menu();
         self.workspace.delete_target = Some(target);
         cx.notify();
     }
@@ -7604,7 +7371,7 @@ impl AppState {
                     self.variable_error = None;
                     // The panel's environment no longer exists; the table
                     // falls back to the workspace defaults.
-                    self.load_environment_panel(cx);
+                    self.load_environment_panel();
                 }
                 deleted
             }
@@ -8871,6 +8638,25 @@ mod tests {
     };
     use std::time::Duration;
 
+    /// Builds the widget bundle a test drives the state handlers with. The
+    /// bundle belongs to the shell in the running app; a handler test builds
+    /// its own and passes it explicitly.
+    trait TestWidgets {
+        fn test_widgets(&mut self, state: &Entity<AppState>) -> ShellWidgets;
+    }
+
+    impl TestWidgets for gpui::TestAppContext {
+        fn test_widgets(&mut self, state: &Entity<AppState>) -> ShellWidgets {
+            self.update(|app| ShellWidgets::new_for_test(state, app))
+        }
+    }
+
+    impl TestWidgets for gpui::VisualTestContext {
+        fn test_widgets(&mut self, state: &Entity<AppState>) -> ShellWidgets {
+            self.cx.update(|app| ShellWidgets::new_for_test(state, app))
+        }
+    }
+
     impl AppState {
         /// Applies an edit as the active tab's editor would, for tests that
         /// exercise reducers without a focused editor entity.
@@ -9226,6 +9012,17 @@ mod tests {
         }
     }
 
+    /// Opens a host window so a handler that focuses a widget can run. The
+    /// returned context yields a `Window` and an `App` together.
+    fn test_window_cx(
+        state: &Entity<AppState>,
+        cx: &mut gpui::TestAppContext,
+    ) -> gpui::VisualTestContext {
+        let host = state.clone();
+        let handle = cx.add_window(move |_, _| WorkspaceHost { state: host });
+        gpui::VisualTestContext::from_window(handle.into(), cx)
+    }
+
     /// Boots `startup` inside a test window.
     fn workspace_window(
         cx: &mut gpui::TestAppContext,
@@ -9398,17 +9195,18 @@ mod tests {
             RecentWorkspaces::default(),
             RecentsStore::at(recents_dir.path()),
         );
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.choose_workspace(root.clone(), window, cx);
+                state.choose_workspace(root.clone(), window, cx, &mut widgets);
             });
         });
 
         assert!(launches.lock().expect("launcher").is_empty());
         assert!(
             cx.cx
-                .update(|app| state.read(app).pending_workspace_init().is_none())
+                .update(|_app| widgets.pending_workspace_init().is_none())
         );
         assert!(
             cx.cx
@@ -9426,22 +9224,21 @@ mod tests {
             RecentWorkspaces::default(),
             RecentsStore::at(recents_dir.path()),
         );
+        let mut widgets = cx.test_widgets(&state);
         let chosen = tempfile::tempdir().expect("temp directory");
         let note = chosen.path().join("notes.txt");
         std::fs::write(&note, "keep me").expect("write a file");
 
         cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.choose_workspace(chosen.path().to_path_buf(), window, cx);
+                state.choose_workspace(chosen.path().to_path_buf(), window, cx, &mut widgets);
             });
         });
 
         assert!(launches.lock().expect("launcher").is_empty());
         assert_eq!(
-            cx.cx.update(|app| state
-                .read(app)
-                .pending_workspace_init()
-                .map(Path::to_path_buf)),
+            cx.cx
+                .update(|_app| widgets.pending_workspace_init().map(Path::to_path_buf)),
             Some(normalize_directory_path(chosen.path())),
             "an existing directory without workspace.json waits for confirmation"
         );
@@ -9454,11 +9251,14 @@ mod tests {
             "keep me"
         );
 
-        cx.cx
-            .update(|app| state.update(app, |state, cx| state.cancel_workspace_init(cx)));
+        cx.cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.cancel_workspace_init(cx, &mut widgets)
+            })
+        });
         assert!(
             cx.cx
-                .update(|app| state.read(app).pending_workspace_init().is_none())
+                .update(|_app| widgets.pending_workspace_init().is_none())
         );
         assert!(!has_workspace_document(chosen.path()));
     }
@@ -9478,10 +9278,11 @@ mod tests {
         let loaded = loader.load().document;
         let (state, launches, cx) =
             recording_window(cx, store, loaded, RecentsStore::at(recents_dir.path()));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.choose_workspace(missing.clone(), window, cx);
+                state.choose_workspace(missing.clone(), window, cx, &mut widgets);
             });
         });
 
@@ -9522,11 +9323,14 @@ mod tests {
             RecentWorkspaces::default(),
             RecentsStore::at(recents_dir.path()),
         );
+        let mut widgets = cx.test_widgets(&state);
         cx.update(|_, app| {
             state.update(app, |state, _| {
                 state.set_directory_opener(|_| Err(std::io::Error::other("no file manager")));
             });
-            state.update(app, |state, cx| state.show_workspace_folder(cx));
+            state.update(app, |state, cx| {
+                state.show_workspace_folder(cx, &mut widgets)
+            });
         });
 
         let notice = cx
@@ -9570,6 +9374,7 @@ mod tests {
             RecentWorkspaces::default(),
             RecentsStore::at(recents_dir.path()),
         );
+        let mut widgets = cx.test_widgets(&state);
 
         // A running request: the switch must cancel it and record that. The
         // send path records the resolved request before any event arrives, and
@@ -9588,12 +9393,12 @@ mod tests {
         });
         cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.choose_workspace(target.clone(), window, cx);
+                state.choose_workspace(target.clone(), window, cx, &mut widgets);
                 assert!(
-                    state.pending_workspace_open().is_some(),
+                    widgets.pending_workspace_open().is_some(),
                     "a chosen recent workspace asks where it opens"
                 );
-                state.open_pending_workspace_here(window, cx);
+                state.open_pending_workspace_here(window, cx, &mut widgets);
             });
         });
 
@@ -9638,6 +9443,7 @@ mod tests {
                 None,
             ),
         );
+        let mut widgets = cx.test_widgets(&state);
         cx.update(|_, app| {
             state.update(app, |state, _| {
                 state.set_workspace_launcher(|_| {
@@ -9652,8 +9458,8 @@ mod tests {
 
         cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.choose_workspace(target.clone(), window, cx);
-                state.open_pending_workspace_here(window, cx);
+                state.choose_workspace(target.clone(), window, cx, &mut widgets);
+                state.open_pending_workspace_here(window, cx, &mut widgets);
             });
         });
 
@@ -9684,15 +9490,16 @@ mod tests {
         let (_workspace, store) = named_workspace("Payments");
         let location = tempfile::tempdir().expect("temp location");
         let (state, cx) = workspace_window(cx, WorkspaceStartup::for_test(store));
+        let mut widgets = cx.test_widgets(&state);
 
         let (empty, separated) = cx.update(|window, app| {
             let empty = state.update(app, |state, cx| {
                 state.new_workspace_location = location.path().to_path_buf();
-                state.create_new_workspace("", window, cx);
+                state.create_new_workspace("", window, cx, &mut widgets);
                 state.new_workspace_error().map(str::to_owned)
             });
             let separated = state.update(app, |state, cx| {
-                state.create_new_workspace("a/b", window, cx);
+                state.create_new_workspace("a/b", window, cx, &mut widgets);
                 state.new_workspace_error().map(str::to_owned)
             });
             (empty, separated)
@@ -9727,11 +9534,12 @@ mod tests {
         let keep = target.join("keep.txt");
         std::fs::write(&keep, "keep me").expect("write a file");
         let (state, cx) = workspace_window(cx, WorkspaceStartup::for_test(store));
+        let mut widgets = cx.test_widgets(&state);
 
         let error = cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.new_workspace_location = location.path().to_path_buf();
-                state.create_new_workspace("Payments", window, cx);
+                state.create_new_workspace("Payments", window, cx, &mut widgets);
                 state.new_workspace_error().map(str::to_owned)
             })
         });
@@ -9763,10 +9571,11 @@ mod tests {
             RecentWorkspaces::default(),
             RecentsStore::at(recents_dir.path()),
         );
+        let mut widgets = cx.test_widgets(&state);
         cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.new_workspace_location = parent.clone();
-                state.create_new_workspace("Invoices", window, cx);
+                state.create_new_workspace("Invoices", window, cx, &mut widgets);
             });
         });
 
@@ -9782,7 +9591,7 @@ mod tests {
             std::slice::from_ref(&target),
             "the new workspace is opened"
         );
-        assert!(!cx.cx.update(|app| state.read(app).new_workspace_open()));
+        assert!(!cx.cx.update(|_app| widgets.new_workspace_open()));
     }
 
     #[gpui::test]
@@ -9800,12 +9609,13 @@ mod tests {
             RecentWorkspaces::default(),
             RecentsStore::at(recents_dir.path()),
         );
+        let mut widgets = cx.test_widgets(&state);
         let normalized = normalize_directory_path(&target);
 
         cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.new_workspace_location = location.path().to_path_buf();
-                state.create_new_workspace("Invoices", window, cx);
+                state.create_new_workspace("Invoices", window, cx, &mut widgets);
             });
         });
 
@@ -9834,6 +9644,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         let first = ShellState::default().draft.url;
         let second_url = "https://second.example".to_owned();
 
@@ -9851,7 +9662,7 @@ mod tests {
         );
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.activate_tab(1, cx));
+            state.update(app, |state, cx| state.activate_tab(1, cx, &mut widgets));
         });
         assert_eq!(
             cx.update(|app| state.read(app).shell().draft().url.clone()),
@@ -9863,7 +9674,7 @@ mod tests {
             state.update(app, |state, _| {
                 state.shell_mut().draft.url = "https://edited".into()
             });
-            state.update(app, |state, cx| state.activate_tab(0, cx));
+            state.update(app, |state, cx| state.activate_tab(0, cx, &mut widgets));
         });
         assert_eq!(
             cx.update(|app| state.read(app).shell().draft().url.clone()),
@@ -9881,9 +9692,10 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
 
         cx.update(|app| {
             let state = state.read(app);
@@ -9922,11 +9734,12 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+        let mut widgets = cx.test_widgets(&state);
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
 
         let middle = cx.update(|app| state.read(app).tabs[1].id);
-        cx.update(|app| state.update(app, |state, cx| state.close_tab(middle, cx)));
+        cx.update(|app| state.update(app, |state, cx| state.close_tab(middle, cx, &mut widgets)));
 
         cx.update(|app| {
             let state = state.read(app);
@@ -9957,10 +9770,15 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
-        cx.update(|app| state.update(app, |state, cx| state.open_saved_request(request.id, cx)));
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.open_saved_request(request.id, cx, &mut widgets)
+            })
+        });
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
 
         cx.update(|app| {
             let state = state.read(app);
@@ -9994,9 +9812,14 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
-        cx.update(|app| state.update(app, |state, cx| state.open_saved_request(request.id, cx)));
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.open_saved_request(request.id, cx, &mut widgets)
+            })
+        });
 
         cx.update(|app| {
             let state = state.read(app);
@@ -10017,18 +9840,19 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+        let mut widgets = cx.test_widgets(&state);
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
         let second = cx.update(|app| state.read(app).tab_summaries()[1].id);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_tab_menu(second, cx);
+                state.open_tab_menu(second, cx, &mut widgets);
             });
         });
 
         cx.update(|app| {
             let state = state.read(app);
-            assert_eq!(state.tab_menu(), Some(second));
+            assert_eq!(widgets.tab_menu(), Some(second));
             assert_eq!(
                 state.active_tab_position().0,
                 second,
@@ -10045,7 +9869,8 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+        let mut widgets = cx.test_widgets(&state);
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
         let (first, second) = cx.update(|app| {
             let state = state.read(app);
             let summaries = state.tab_summaries();
@@ -10054,14 +9879,14 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_tab_menu(second, cx);
-                state.open_tab_menu(first, cx);
+                state.open_tab_menu(second, cx, &mut widgets);
+                state.open_tab_menu(first, cx, &mut widgets);
             });
         });
 
         cx.update(|app| {
             let state = state.read(app);
-            assert_eq!(state.tab_menu(), Some(first));
+            assert_eq!(widgets.tab_menu(), Some(first));
             assert_eq!(state.active_tab_position().0, first);
         });
     }
@@ -10074,18 +9899,19 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+        let mut widgets = cx.test_widgets(&state);
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
         let second = cx.update(|app| state.read(app).tab_summaries()[1].id);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_tab_menu(second, cx);
-                state.activate_tab(0, cx);
-                assert_eq!(state.tab_menu(), None, "switching tabs closes the menu");
+                state.open_tab_menu(second, cx, &mut widgets);
+                state.activate_tab(0, cx, &mut widgets);
+                assert_eq!(widgets.tab_menu(), None, "switching tabs closes the menu");
 
-                state.open_tab_menu(second, cx);
-                state.close_tab(second, cx);
-                assert_eq!(state.tab_menu(), None, "closing tabs closes the menu");
+                state.open_tab_menu(second, cx, &mut widgets);
+                state.close_tab(second, cx, &mut widgets);
+                assert_eq!(widgets.tab_menu(), None, "closing tabs closes the menu");
                 assert!(state.tabs.iter().all(|tab| tab.id != second));
             });
         });
@@ -10099,8 +9925,9 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+        let mut widgets = cx.test_widgets(&state);
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
         let (chosen, ids) = cx.update(|app| {
             let state = state.read(app);
             let ids: Vec<TabId> = state.tab_summaries().into_iter().map(|s| s.id).collect();
@@ -10109,8 +9936,8 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_tab_menu(chosen, cx);
-                state.close_other_tabs(chosen, cx);
+                state.open_tab_menu(chosen, cx, &mut widgets);
+                state.close_other_tabs(chosen, cx, &mut widgets);
             });
         });
 
@@ -10119,9 +9946,9 @@ mod tests {
             assert_eq!(state.tabs.len(), 1, "only the chosen tab is left");
             assert_eq!(state.tabs[0].id, chosen, "the chosen tab keeps its place");
             assert_eq!(state.active_tab_position().0, chosen, "it stays active");
-            assert_eq!(state.tab_menu(), None, "the menu closed with its range");
+            assert_eq!(widgets.tab_menu(), None, "the menu closed with its range");
             assert!(
-                !state.has_pending_close(),
+                !widgets.has_pending_close(),
                 "untouched blanks close without asking"
             );
         });
@@ -10136,8 +9963,9 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         for _ in 0..3 {
-            cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+            cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
         }
         let (chosen, first) = cx.update(|app| {
             let state = state.read(app);
@@ -10147,8 +9975,8 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_tab_menu(chosen, cx);
-                state.close_tabs_to_the_right(chosen, cx);
+                state.open_tab_menu(chosen, cx, &mut widgets);
+                state.close_tabs_to_the_right(chosen, cx, &mut widgets);
             });
         });
 
@@ -10161,7 +9989,7 @@ mod tests {
                 "only the tabs to the right close, in their original order"
             );
             assert_eq!(state.active_tab_position().0, chosen);
-            assert!(!state.has_pending_close());
+            assert!(!widgets.has_pending_close());
         });
     }
 
@@ -10173,8 +10001,9 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         for _ in 0..3 {
-            cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+            cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
         }
         let (chosen, kept, last) = cx.update(|app| {
             let state = state.read(app);
@@ -10184,8 +10013,8 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_tab_menu(chosen, cx);
-                state.close_tabs_to_the_left(chosen, cx);
+                state.open_tab_menu(chosen, cx, &mut widgets);
+                state.close_tabs_to_the_left(chosen, cx, &mut widgets);
             });
         });
 
@@ -10198,7 +10027,7 @@ mod tests {
                 "only the tabs to the left close, in their original order"
             );
             assert_eq!(state.active_tab_position().0, chosen);
-            assert!(!state.has_pending_close());
+            assert!(!widgets.has_pending_close());
         });
     }
 
@@ -10210,6 +10039,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         let (only, summary) = cx.update(|app| {
             let summaries = state.read(app).tab_summaries();
             (summaries[0].id, summaries[0].clone())
@@ -10221,15 +10051,15 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_tab_menu(only, cx);
-                state.close_other_tabs(only, cx);
+                state.open_tab_menu(only, cx, &mut widgets);
+                state.close_other_tabs(only, cx, &mut widgets);
                 assert_eq!(state.tabs.len(), 1, "there is nothing else to close");
-                assert!(!state.has_pending_close());
+                assert!(!widgets.has_pending_close());
 
-                state.open_tab_menu(only, cx);
-                state.close_tabs_to_the_right(only, cx);
+                state.open_tab_menu(only, cx, &mut widgets);
+                state.close_tabs_to_the_right(only, cx, &mut widgets);
                 assert_eq!(state.tabs.len(), 1, "the last tab has nothing right of it");
-                assert!(!state.has_pending_close());
+                assert!(!widgets.has_pending_close());
             });
         });
     }
@@ -10242,23 +10072,24 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         let target = RowMenuTarget::Collection {
             slug: "api".to_owned(),
         };
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_row_menu(target.clone(), cx);
-                state.open_row_menu(target.clone(), cx);
+                state.open_row_menu(target.clone(), cx, &mut widgets);
+                state.open_row_menu(target.clone(), cx, &mut widgets);
                 assert_eq!(
-                    state.row_menu(),
+                    widgets.row_menu(),
                     Some(&target),
                     "right-clicking the open row keeps its menu open"
                 );
 
-                let focus = state.toggle_row_menu(target.clone(), cx);
+                let focus = state.toggle_row_menu(target.clone(), cx, &mut widgets);
                 assert!(focus.is_none(), "toggling the open row closed it");
-                assert_eq!(state.row_menu(), None);
+                assert_eq!(widgets.row_menu(), None);
             });
         });
     }
@@ -10271,6 +10102,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         let tab = cx.update(|app| state.read(app).active_tab_position().0);
         let target = RowMenuTarget::Environment {
             slug: "prod".to_owned(),
@@ -10278,22 +10110,22 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_tab_menu(tab, cx);
-                state.open_row_menu(target.clone(), cx);
-                assert_eq!(state.row_menu(), Some(&target));
+                state.open_tab_menu(tab, cx, &mut widgets);
+                state.open_row_menu(target.clone(), cx, &mut widgets);
+                assert_eq!(widgets.row_menu(), Some(&target));
                 assert_eq!(
-                    state.tab_menu(),
+                    widgets.tab_menu(),
                     None,
                     "opening a row menu closes the tab menu"
                 );
 
-                state.open_tab_menu(tab, cx);
+                state.open_tab_menu(tab, cx, &mut widgets);
                 assert_eq!(
-                    state.row_menu(),
+                    widgets.row_menu(),
                     None,
                     "opening a tab menu closes the row menu"
                 );
-                assert_eq!(state.tab_menu(), Some(tab));
+                assert_eq!(widgets.tab_menu(), Some(tab));
             });
         });
     }
@@ -10310,6 +10142,7 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             let state = state.read(app);
@@ -10330,8 +10163,12 @@ mod tests {
             );
         });
 
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
-        cx.update(|app| state.update(app, |state, cx| state.open_saved_request(request.id, cx)));
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.open_saved_request(request.id, cx, &mut widgets)
+            })
+        });
         cx.update(|app| {
             let summaries = state.read(app).tab_summaries();
             let bound = summaries
@@ -10373,7 +10210,9 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
 
         cx.update(|app| {
             let state = state.read(app);
@@ -10384,10 +10223,14 @@ mod tests {
             );
         });
 
-        cx.update(|app| state.update(app, |state, cx| state.open_save_picker(cx)));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| {
+                state.open_save_picker(window, cx, &mut widgets)
+            })
+        });
         cx.update(|app| {
-            let state = state.read(app);
-            let prefill = state
+            let _state = state.read(app);
+            let prefill = widgets
                 .save_picker_name
                 .as_ref()
                 .expect("the dialog's name field")
@@ -10770,6 +10613,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
@@ -10784,7 +10628,9 @@ mod tests {
         });
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_history(entry_id, cx));
+            state.update(app, |state, cx| {
+                state.select_history(entry_id, cx, &mut widgets)
+            });
         });
 
         let (first_selected, first_response, second_selected, second_response) = cx.update(|app| {
@@ -10802,7 +10648,7 @@ mod tests {
         assert!(!second_response, "the other tab presents nothing");
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.activate_tab(1, cx));
+            state.update(app, |state, cx| state.activate_tab(1, cx, &mut widgets));
         });
         assert_eq!(
             cx.update(|app| state.read(app).selected_history()),
@@ -10812,7 +10658,7 @@ mod tests {
         assert!(!cx.update(|app| state.read(app).response_viewer().read(app).has_response()));
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.activate_tab(0, cx));
+            state.update(app, |state, cx| state.activate_tab(0, cx, &mut widgets));
         });
         assert_eq!(
             cx.update(|app| state.read(app).selected_history()),
@@ -10834,9 +10680,13 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
         cx.update(|app| {
             let summaries = state.read(app).tab_summaries();
@@ -10844,16 +10694,18 @@ mod tests {
             assert_eq!(summaries[0].save_state, RequestSaveState::Clean);
         });
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.begin_rename(
                     RenameTarget::Request {
                         slug: collection.id.clone(),
                         id: request.id,
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(state.commit_rename("Pong", cx));
+                assert!(state.commit_rename("Pong", window, cx, &mut widgets));
             });
         });
         cx.update(|app| {
@@ -10867,7 +10719,7 @@ mod tests {
         let mut edited = request.clone();
         edited.name = "Pong".into();
         edited.url = "https://example.test/ping".into();
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.edit_active_draft(edited, cx);
                 assert_eq!(
@@ -10875,7 +10727,7 @@ mod tests {
                     RequestSaveState::Edited,
                     "an edit marks the tab unsaved"
                 );
-                state.save_now(cx);
+                state.save_now(window, cx, &mut widgets);
             });
         });
         cx.update(|app| {
@@ -10899,10 +10751,13 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         let boot_tab = cx.update(|app| state.read(app).active_tab().id);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.open_saved_request(request.id, cx));
+            state.update(app, |state, cx| {
+                state.open_saved_request(request.id, cx, &mut widgets)
+            });
         });
         cx.update(|app| {
             let state = state.read(app);
@@ -10928,11 +10783,12 @@ mod tests {
             .create_request(&collection.id, "Pong")
             .expect("second request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_saved_request(first.id, cx);
-                state.open_saved_request(second.id, cx);
+                state.open_saved_request(first.id, cx, &mut widgets);
+                state.open_saved_request(second.id, cx, &mut widgets);
             });
         });
         cx.update(|app| {
@@ -10961,12 +10817,13 @@ mod tests {
             .create_request(&collection.id, "Pong")
             .expect("second request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_saved_request(first.id, cx);
-                state.open_saved_request(second.id, cx);
-                state.open_saved_request(first.id, cx);
+                state.open_saved_request(first.id, cx, &mut widgets);
+                state.open_saved_request(second.id, cx, &mut widgets);
+                state.open_saved_request(first.id, cx, &mut widgets);
             });
         });
         cx.update(|app| {
@@ -10993,11 +10850,12 @@ mod tests {
             .save_request(&collection.id, &request)
             .expect("save request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_saved_request(request.id, cx);
-                state.new_tab(cx);
+                state.open_saved_request(request.id, cx, &mut widgets);
+                state.new_tab(cx, &mut widgets);
             });
         });
 
@@ -11040,6 +10898,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         let (first, second, third) = cx.update(|app| {
             state.update(app, |state, cx| {
@@ -11053,8 +10912,8 @@ mod tests {
         // Closing the middle tab activates the tab on its right.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.activate_tab(2, cx);
-                state.close_tab(second, cx);
+                state.activate_tab(2, cx, &mut widgets);
+                state.close_tab(second, cx, &mut widgets);
             });
         });
         cx.update(|app| {
@@ -11067,7 +10926,7 @@ mod tests {
 
         // Closing the active last tab activates the tab on its left.
         cx.update(|app| {
-            state.update(app, |state, cx| state.close_tab(third, cx));
+            state.update(app, |state, cx| state.close_tab(third, cx, &mut widgets));
         });
         cx.update(|app| {
             let state = state.read(app);
@@ -11088,11 +10947,12 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_saved_request(request.id, cx);
-                state.close_tab(state.active_tab().id, cx);
+                state.open_saved_request(request.id, cx, &mut widgets);
+                state.close_tab(state.active_tab().id, cx, &mut widgets);
             });
         });
         cx.update(|app| {
@@ -11111,7 +10971,9 @@ mod tests {
 
         // Opening a saved request afterwards reuses the parked draft.
         cx.update(|app| {
-            state.update(app, |state, cx| state.open_saved_request(request.id, cx));
+            state.update(app, |state, cx| {
+                state.open_saved_request(request.id, cx, &mut widgets)
+            });
         });
         cx.update(|app| {
             let state = state.read(app);
@@ -11127,8 +10989,8 @@ mod tests {
         // Closing it again and taking the new-tab shortcut is still one tab.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.close_tab(state.active_tab().id, cx);
-                state.new_tab(cx);
+                state.close_tab(state.active_tab().id, cx, &mut widgets);
+                state.new_tab(cx, &mut widgets);
             });
         });
         cx.update(|app| {
@@ -11241,11 +11103,12 @@ mod tests {
             })
             .collect();
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
                 for id in &requests {
-                    state.open_saved_request(*id, cx);
+                    state.open_saved_request(*id, cx, &mut widgets);
                 }
             });
         });
@@ -11267,7 +11130,9 @@ mod tests {
         );
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.open_saved_request(requests[3], cx));
+            state.update(app, |state, cx| {
+                state.open_saved_request(requests[3], cx, &mut widgets)
+            });
         });
         let moved = recent(cx);
         assert_eq!(moved.len(), 5, "reopening does not grow the list");
@@ -11306,6 +11171,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         let tab_id = cx.update(|app| state.read(app).active_tab().id);
         let mut draft = RequestSpec::new("Untitled request");
@@ -11313,12 +11179,12 @@ mod tests {
         cx.update(|app| {
             state.update(app, |state, cx| {
                 state.edit_active_draft(draft, cx);
-                state.close_tab(tab_id, cx);
+                state.close_tab(tab_id, cx, &mut widgets);
             });
         });
         cx.update(|app| {
             let state = state.read(app);
-            assert_eq!(state.pending_close(), Some(tab_id));
+            assert_eq!(widgets.pending_close(), Some(tab_id));
             assert_eq!(state.tabs.len(), 1, "the tab stays open");
             assert_eq!(state.shell().draft().url, "https://draft.example");
         });
@@ -11326,11 +11192,11 @@ mod tests {
         // Cancelling keeps it, and a second close can be confirmed.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.cancel_close(cx);
-                assert_eq!(state.pending_close(), None);
+                state.cancel_close(cx, &mut widgets);
+                assert_eq!(widgets.pending_close(), None);
                 assert_eq!(state.tabs.len(), 1);
-                state.close_tab(tab_id, cx);
-                state.confirm_close(cx);
+                state.close_tab(tab_id, cx, &mut widgets);
+                state.confirm_close(cx, &mut widgets);
             });
         });
         cx.update(|app| {
@@ -11353,15 +11219,16 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         let mut edited = request.clone();
         edited.url = "https://example.test/closed".into();
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_saved_request(request.id, cx);
+                state.open_saved_request(request.id, cx, &mut widgets);
                 state.edit_active_draft(edited.clone(), cx);
                 let tab_id = state.active_tab().id;
-                state.close_tab(tab_id, cx);
+                state.close_tab(tab_id, cx, &mut widgets);
             });
         });
         cx.update(|app| {
@@ -11387,14 +11254,16 @@ mod tests {
         let collection = store.create_collection("Demo", 0).expect("collection");
         let slug = collection.id.clone();
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
 
         // The first tab holds a dirty untargeted draft with an open dialog.
         let mut alpha = RequestSpec::new("Alpha");
         alpha.url = "https://example.test/alpha".into();
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.edit_active_draft(alpha.clone(), cx);
-                state.open_save_picker(cx);
+                state.open_save_picker(window, cx, &mut widgets);
             });
         });
 
@@ -11404,14 +11273,14 @@ mod tests {
                 let mut shell = ShellState::default();
                 shell.draft.url = "https://example.test/beta".into();
                 state.push_test_tab(shell, cx);
-                state.activate_tab(1, cx);
+                state.activate_tab(1, cx, &mut widgets);
             });
         });
-        cx.update(|app| state.update(app, |state, cx| state.submit_save_picker(cx)));
+        cx.update(|app| state.update(app, |state, cx| state.submit_save_picker(cx, &mut widgets)));
 
         cx.update(|app| {
             let state = state.read(app);
-            assert!(!state.save_picker_open(), "confirming closes the dialog");
+            assert!(!widgets.save_picker_open(), "confirming closes the dialog");
             assert_eq!(state.tabs[0].opened_request(), Some(alpha.id));
             assert_eq!(
                 state.tabs[0].shell.selected_collection(),
@@ -11434,29 +11303,29 @@ mod tests {
         assert_eq!(requests[0].name(), "Alpha");
 
         // Closing the target tab closes its dialog.
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 let mut beta = state.tabs[1].shell.draft().clone();
                 beta.url = "https://example.test/beta-edited".into();
                 state.edit_active_draft(beta, cx);
-                state.open_save_picker(cx);
-                state.close_save_picker_for_tab(1);
-                assert!(!state.save_picker_open());
+                state.open_save_picker(window, cx, &mut widgets);
+                state.close_save_picker_for_tab(1, &mut widgets);
+                assert!(!widgets.save_picker_open());
             });
         });
 
         // A dialog that outlived its tab refuses to write when confirmed.
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.open_save_picker(cx);
+                state.open_save_picker(window, cx, &mut widgets);
                 state.tabs.pop();
                 state.active = 0;
-                state.submit_save_picker(cx);
+                state.submit_save_picker(cx, &mut widgets);
             });
         });
         cx.update(|app| {
             let state = state.read(app);
-            assert!(!state.save_picker_open(), "the orphaned dialog closes");
+            assert!(!widgets.save_picker_open(), "the orphaned dialog closes");
             assert_eq!(
                 state.tabs[0].opened_request(),
                 Some(alpha.id),
@@ -11484,13 +11353,14 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         // A background tab selects the request and leaves an edit pending.
         let (tab_id, generation) = cx.update(|app| {
             state.update(app, |state, cx| {
                 let tab_id = state.push_test_tab(ShellState::default(), cx);
-                state.activate_tab(1, cx);
-                state.select_request(cx, Some(request.id));
+                state.activate_tab(1, cx, &mut widgets);
+                state.select_request(cx, Some(request.id), &mut widgets);
                 let mut edited = state.shell().draft().clone();
                 edited.url = "https://example.test/late".into();
                 state.edit_active_draft(edited, cx);
@@ -11534,6 +11404,7 @@ mod tests {
         store.load().expect("bootstrap workspace");
         let collection = store.create_collection("Demo", 0).expect("collection");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         assert!(
             !cx.update(|app| state.read(app).collection_expanded(&collection.id)),
@@ -11547,7 +11418,7 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.toggle_collection_expanded(collection.id.clone(), cx);
+                state.toggle_collection_expanded(collection.id.clone(), cx, &mut widgets);
             });
         });
         assert!(!cx.update(|app| state.read(app).collection_expanded(&collection.id)));
@@ -11607,11 +11478,14 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         assert!(!cx.update(|app| state.read(app).collection_expanded(&collection.id)));
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
         assert!(cx.update(|app| state.read(app).collection_expanded(&collection.id)));
 
@@ -11622,6 +11496,7 @@ mod tests {
                         slug: collection.id.clone(),
                     },
                     cx,
+                    &mut widgets,
                 );
                 assert!(state.confirm_delete(cx));
             });
@@ -11827,6 +11702,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         let first = cx.update(|app| state.read(app).shell().draft().id);
         let second = cx.update(|app| {
@@ -11844,7 +11720,7 @@ mod tests {
         });
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.activate_tab(1, cx);
+                state.activate_tab(1, cx, &mut widgets);
                 begin_test_flight(state, second);
             });
         });
@@ -11871,7 +11747,7 @@ mod tests {
         // The surviving request completes in its own tab.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.activate_tab(0, cx);
+                state.activate_tab(0, cx, &mut widgets);
                 state.apply_synthetic_event(first, Ok(response(200, "ok")), cx);
             });
         });
@@ -11903,6 +11779,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         let first = cx.update(|app| state.read(app).shell().draft().id);
 
         let second = cx.update(|app| {
@@ -11911,9 +11788,9 @@ mod tests {
                 shell.draft.url = "https://closed.example".into();
                 let id = shell.draft.id;
                 state.push_test_tab(shell, cx);
-                state.activate_tab(1, cx);
+                state.activate_tab(1, cx, &mut widgets);
                 begin_test_flight(state, id);
-                state.remove_tab(1);
+                state.remove_tab(1, &mut widgets);
                 id
             })
         });
@@ -11957,6 +11834,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         let first = cx.update(|app| state.read(app).shell().draft().id);
 
         // Tab 0 completes one run, then starts another.
@@ -11974,7 +11852,7 @@ mod tests {
         });
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.activate_tab(1, cx));
+            state.update(app, |state, cx| state.activate_tab(1, cx, &mut widgets));
         });
         cx.update(|app| {
             let state = state.read(app);
@@ -11989,7 +11867,7 @@ mod tests {
         });
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.activate_tab(0, cx));
+            state.update(app, |state, cx| state.activate_tab(0, cx, &mut widgets));
         });
         cx.update(|app| {
             let state = state.read(app);
@@ -12012,6 +11890,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         let closed = cx.update(|app| {
             state.update(app, |state, cx| {
@@ -12019,9 +11898,9 @@ mod tests {
                 shell.draft.url = "https://closed.example".into();
                 let id = shell.draft.id;
                 state.push_test_tab(shell, cx);
-                state.activate_tab(1, cx);
+                state.activate_tab(1, cx, &mut widgets);
                 begin_test_flight(state, id);
-                state.remove_tab(1);
+                state.remove_tab(1, &mut widgets);
                 id
             })
         });
@@ -12131,6 +12010,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         let mut spec = RequestSpec::new("snapshot");
         spec.method = HttpMethod::Post;
         spec.url = "https://api.test/items".into();
@@ -12150,7 +12030,9 @@ mod tests {
         let before = file_snapshot(dir.path());
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_history(entry_id, cx));
+            state.update(app, |state, cx| {
+                state.select_history(entry_id, cx, &mut widgets)
+            });
         });
 
         assert_eq!(file_snapshot(dir.path()), before, "replay must not write");
@@ -13427,6 +13309,8 @@ mod tests {
                 )
             })
         });
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let workspace_before = std::fs::read(store.workspace_file()).expect("workspace document");
 
         let dev = cx.update(|app| {
@@ -13474,10 +13358,15 @@ mod tests {
         // new slug.
         let dev_path = store.environment_file("dev").expect("path");
         let development_path = store.environment_file("development").expect("path");
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.begin_rename(RenameTarget::Environment { slug: "dev".into() }, cx);
-                assert!(state.commit_rename("Development", cx));
+                state.begin_rename(
+                    RenameTarget::Environment { slug: "dev".into() },
+                    window,
+                    cx,
+                    &mut widgets,
+                );
+                assert!(state.commit_rename("Development", window, cx, &mut widgets));
                 assert_eq!(state.active_environment(), Some("development"));
             });
         });
@@ -13523,6 +13412,7 @@ mod tests {
                         slug: "prod".into(),
                     },
                     cx,
+                    &mut widgets,
                 );
                 assert!(state.confirm_delete(cx));
                 assert_eq!(state.active_environment(), None);
@@ -13557,6 +13447,8 @@ mod tests {
                 )
             })
         });
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let environment = cx.update(|app| {
             state.update(app, |state, cx| {
                 state.create_environment(cx, "Dev").expect("environment")
@@ -13577,10 +13469,15 @@ mod tests {
             });
         });
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.begin_rename(RenameTarget::Environment { slug: "dev".into() }, cx);
-                assert!(state.commit_rename("Development", cx));
+                state.begin_rename(
+                    RenameTarget::Environment { slug: "dev".into() },
+                    window,
+                    cx,
+                    &mut widgets,
+                );
+                assert!(state.commit_rename("Development", window, cx, &mut widgets));
                 assert_eq!(state.active_environment(), Some("development"));
                 let vars = state.workspace().variables_for(state.active_environment());
                 assert_eq!(vars.get("host"), Some("dev.example.com"));
@@ -13910,6 +13807,7 @@ mod tests {
         )
         .expect("write upload");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, _| {
@@ -13988,7 +13886,9 @@ mod tests {
 
         // Selecting the entry presents the metadata-only response.
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_history(entry.id, cx));
+            state.update(app, |state, cx| {
+                state.select_history(entry.id, cx, &mut widgets)
+            });
         });
         cx.run_until_parked();
         cx.update(|app| {
@@ -14027,6 +13927,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         cx.update(|app| {
             state.update(app, |state, _| state.set_draft_url(server.url()));
             state.update(app, |state, cx| state.toggle_send(cx));
@@ -14052,7 +13953,7 @@ mod tests {
         cx.update(|app| {
             state.update(app, |state, cx| {
                 state.set_draft_url("http://127.0.0.1:1/dead");
-                state.select_history(entry_id, cx);
+                state.select_history(entry_id, cx, &mut widgets);
                 assert_eq!(state.shell().draft().url, server.url());
                 assert_eq!(state.selected_history(), Some(entry_id));
             });
@@ -14104,12 +14005,13 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         let mut edited = request.clone();
         edited.url = server.url();
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 state.edit_active_draft(edited.clone(), cx);
                 state.toggle_send(cx);
             });
@@ -14126,7 +14028,7 @@ mod tests {
         // A draft with no saved request records no source.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, None);
+                state.select_request(cx, None, &mut widgets);
                 state.set_draft_url(server.url());
                 state.toggle_send(cx);
             });
@@ -14180,9 +14082,11 @@ mod tests {
         store.save_request(&collection.id, &saved).expect("save");
 
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let entry_id = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 assert_eq!(state.shell().draft().url, saved.url);
                 assert!(state.shell_mut().begin_request(request.id));
                 state.apply_synthetic_event(request.id, Ok(response(200, r#"{"ok":true}"#)), cx);
@@ -14196,8 +14100,8 @@ mod tests {
         // Leave the request, then open its recorded run.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, None);
-                state.select_history(entry_id, cx);
+                state.select_request(cx, None, &mut widgets);
+                state.select_history(entry_id, cx, &mut widgets);
             });
         });
 
@@ -14225,11 +14129,11 @@ mod tests {
         // Editing the linked run saves the request; no picker opens.
         let mut edited = saved.clone();
         edited.url = "https://example.test/users/2".to_owned();
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.edit_active_draft(edited.clone(), cx);
-                state.save_now(cx);
-                assert!(!state.save_picker_open());
+                state.save_now(window, cx, &mut widgets);
+                assert!(!widgets.save_picker_open());
                 assert_eq!(state.opened_request(), Some(request.id));
             });
         });
@@ -14258,10 +14162,11 @@ mod tests {
         saved.url = "https://example.test/users".to_owned();
         store.save_request(&collection.id, &saved).expect("save");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         let entry_id = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 record_run(state, &saved, Some(request.id))
             })
         });
@@ -14272,7 +14177,7 @@ mod tests {
             state.update(app, |state, cx| {
                 state.edit_active_draft(changed.clone(), cx);
                 state.flush_edits(cx);
-                state.select_history(entry_id, cx);
+                state.select_history(entry_id, cx, &mut widgets);
             });
         });
 
@@ -14325,10 +14230,11 @@ mod tests {
         saved.url = "https://example.test/users".to_owned();
         store.save_request(&collection.id, &saved).expect("save");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         let entry_id = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 record_run(state, &saved, Some(request.id))
             })
         });
@@ -14341,9 +14247,10 @@ mod tests {
                         id: request.id,
                     },
                     cx,
+                    &mut widgets,
                 );
                 assert!(state.confirm_delete(cx));
-                state.select_history(entry_id, cx);
+                state.select_history(entry_id, cx, &mut widgets);
             });
         });
 
@@ -14370,16 +14277,18 @@ mod tests {
         request.url = "https://example.test/ping".into();
         store.save_request(&collection.id, &request).expect("save");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_saved_request(request.id, cx);
+                state.open_saved_request(request.id, cx, &mut widgets);
                 state.request_delete(
                     DeleteTarget::Request {
                         slug: collection.id.clone(),
                         id: request.id,
                     },
                     cx,
+                    &mut widgets,
                 );
                 assert!(state.confirm_delete(cx));
             });
@@ -14406,7 +14315,7 @@ mod tests {
         // The kept draft can be saved into the collection again.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                assert!(state.save_draft_to(cx, &collection.id, None, "Ping copied"));
+                assert!(state.save_draft_to(cx, &collection.id, None, "Ping copied", &mut widgets));
             });
         });
         cx.update(|app| {
@@ -14448,6 +14357,7 @@ mod tests {
                 )
             })
         });
+        let mut widgets = cx.test_widgets(&state);
 
         let replay_spec = RequestSpec::new("Replayed");
         let linked = HistoryEntry::completed(1_700_000_000_000, &replay_spec, &response(200, "ok"))
@@ -14464,7 +14374,7 @@ mod tests {
                 state.record_test_history(unlinked);
 
                 // A snapshot that names a source still replays unsaved.
-                state.select_history(linked_id, cx);
+                state.select_history(linked_id, cx, &mut widgets);
                 assert!(matches!(
                     state.active_tab().origin,
                     DocumentOrigin::Snapshot { entry, source: Some(id) }
@@ -14472,7 +14382,7 @@ mod tests {
                 ));
                 assert_eq!(state.active_tab().selected_history(), Some(linked_id));
 
-                assert!(state.save_draft_to(cx, &slug, None, "Promoted linked"));
+                assert!(state.save_draft_to(cx, &slug, None, "Promoted linked", &mut widgets));
                 let promoted = state.opened_request().expect("a new saved request");
                 assert_ne!(promoted, source.id, "promotion creates a new request");
                 assert!(matches!(
@@ -14486,7 +14396,7 @@ mod tests {
                 );
 
                 // The snapshot without a source promotes the same way.
-                state.select_history(unlinked_id, cx);
+                state.select_history(unlinked_id, cx, &mut widgets);
                 assert!(matches!(
                     state.active_tab().origin,
                     DocumentOrigin::Snapshot {
@@ -14494,7 +14404,7 @@ mod tests {
                         source: None
                     } if entry == unlinked_id
                 ));
-                assert!(state.save_draft_to(cx, &slug, None, "Promoted unlinked"));
+                assert!(state.save_draft_to(cx, &slug, None, "Promoted unlinked", &mut widgets));
                 let promoted_unlinked = state.opened_request().expect("a new saved request");
                 assert_ne!(promoted_unlinked, promoted);
                 assert!(matches!(
@@ -14538,6 +14448,7 @@ mod tests {
                 )
             })
         });
+        let mut widgets = cx.test_widgets(&state);
         let entry = HistoryEntry::completed(1_700_000_000_000, &source, &response(200, "ok"))
             .with_source(Some(source.id));
         let entry_id = entry.id;
@@ -14545,13 +14456,13 @@ mod tests {
         cx.update(|app| {
             state.update(app, |state, cx| {
                 state.record_test_history(entry);
-                state.open_saved_request(source.id, cx);
-                state.select_history(entry_id, cx);
+                state.open_saved_request(source.id, cx, &mut widgets);
+                state.select_history(entry_id, cx, &mut widgets);
                 assert_eq!(state.opened_request(), Some(source.id));
                 assert_eq!(state.selected_history(), Some(entry_id));
 
                 let tab_id = state.active_tab().id;
-                state.close_tab(tab_id, cx);
+                state.close_tab(tab_id, cx, &mut widgets);
 
                 assert!(
                     state
@@ -14588,16 +14499,19 @@ mod tests {
         saved.url = "https://example.test/users".to_owned();
         store.save_request(&collection.id, &saved).expect("save");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         let entry_id = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 record_run(state, &saved, None)
             })
         });
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_history(entry_id, cx));
+            state.update(app, |state, cx| {
+                state.select_history(entry_id, cx, &mut widgets)
+            });
         });
 
         cx.update(|app| {
@@ -14627,24 +14541,28 @@ mod tests {
         saved.url = "https://example.test/users".to_owned();
         store.save_request(&collection.id, &saved).expect("save");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
 
         let entry_id = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 record_run(state, &saved, Some(request.id))
             })
         });
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.begin_rename(
                     RenameTarget::Request {
                         slug: collection.id.clone(),
                         id: request.id,
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(state.commit_rename("Sales API", cx));
+                assert!(state.commit_rename("Sales API", window, cx, &mut widgets));
             });
         });
 
@@ -14668,7 +14586,9 @@ mod tests {
 
         // Selecting the run still links to the renamed request.
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_history(entry_id, cx));
+            state.update(app, |state, cx| {
+                state.select_history(entry_id, cx, &mut widgets)
+            });
         });
         cx.update(|app| {
             let state = state.read(app);
@@ -14693,12 +14613,13 @@ mod tests {
         saved.url = "https://{{host}}/users".to_owned();
         store.save_request(&collection.id, &saved).expect("save");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         let mut resolved = saved.clone();
         resolved.url = "https://example.test/users".to_owned();
         let entry_id = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 state.apply_variable_change(
                     VariableTarget::Defaults,
                     [("host".to_owned(), "example.test".to_owned())].into(),
@@ -14712,7 +14633,7 @@ mod tests {
             state.update(app, |state, cx| {
                 state.apply_variable_change(VariableTarget::Defaults, BTreeMap::new(), cx);
                 state.flush_edits(cx);
-                state.select_history(entry_id, cx);
+                state.select_history(entry_id, cx, &mut widgets);
             });
         });
 
@@ -14820,6 +14741,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let collection = cx
             .update(|app| state.update(app, |state, cx| state.create_collection(cx, "Demo")))
             .expect("collection");
@@ -14831,15 +14754,17 @@ mod tests {
             })
             .expect("request");
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.begin_rename(
                     RenameTarget::Collection {
                         slug: collection.id.clone(),
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(state.commit_rename("  Billing  ", cx));
+                assert!(state.commit_rename("  Billing  ", window, cx, &mut widgets));
                 assert_eq!(state.workspace().rename_target, None);
             });
         });
@@ -14848,16 +14773,18 @@ mod tests {
         assert_eq!(loaded.collections[0].collection.id, "billing");
         let request_slug = loaded.collections[0].collection.id.clone();
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.begin_rename(
                     RenameTarget::Request {
                         slug: request_slug.clone(),
                         id: request.id,
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(!state.commit_rename("   ", cx));
+                assert!(!state.commit_rename("   ", window, cx, &mut widgets));
                 assert_eq!(
                     state.workspace().rename_error.as_deref(),
                     Some(Key::RenameNameRequired.text(i18n::Lang::English))
@@ -14874,9 +14801,9 @@ mod tests {
         let loaded = store.load().expect("reload");
         assert_eq!(loaded.collections[0].requests[0].name(), "List invoices");
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
-                assert!(state.commit_rename("Fetch invoices", cx));
+                assert!(state.commit_rename("Fetch invoices", window, cx, &mut widgets));
             });
         });
         let loaded = store.load().expect("reload");
@@ -14891,6 +14818,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let billing = cx
             .update(|app| state.update(app, |state, cx| state.create_collection(cx, "Billing")))
             .expect("billing");
@@ -14903,31 +14832,33 @@ mod tests {
         let prod = cx
             .update(|app| state.update(app, |state, cx| state.create_environment(cx, "Prod")))
             .expect("prod");
-        let auth = cx
-            .update(|app| {
+        let auth = window_cx
+            .update(|window, app| {
                 state.update(app, |state, cx| {
-                    state.create_folder(cx, &billing.id, None, "Auth")
+                    state.create_folder(window, cx, &billing.id, None, "Auth", &mut widgets)
                 })
             })
             .expect("auth");
-        let tokens = cx
-            .update(|app| {
+        let tokens = window_cx
+            .update(|window, app| {
                 state.update(app, |state, cx| {
-                    state.create_folder(cx, &billing.id, None, "Tokens")
+                    state.create_folder(window, cx, &billing.id, None, "Tokens", &mut widgets)
                 })
             })
             .expect("tokens");
         assert!(auth.id != tokens.id);
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.begin_rename(
                     RenameTarget::Collection {
                         slug: billing.id.clone(),
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(!state.commit_rename(" payments ", cx));
+                assert!(!state.commit_rename(" payments ", window, cx, &mut widgets));
                 assert_eq!(
                     state.workspace().rename_error.as_deref(),
                     Some(Key::RenameCollectionTaken.text(i18n::Lang::English))
@@ -14944,9 +14875,11 @@ mod tests {
                     RenameTarget::Environment {
                         slug: dev.slug.clone(),
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(!state.commit_rename("prod", cx));
+                assert!(!state.commit_rename("prod", window, cx, &mut widgets));
                 assert_eq!(
                     state.workspace().rename_error.as_deref(),
                     Some(Key::RenameEnvironmentTaken.text(i18n::Lang::English))
@@ -14964,9 +14897,11 @@ mod tests {
                         slug: billing.id.clone(),
                         id: tokens.id,
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(!state.commit_rename("auth", cx));
+                assert!(!state.commit_rename("auth", window, cx, &mut widgets));
                 assert_eq!(
                     state.workspace().rename_error.as_deref(),
                     Some(Key::RenameFolderTaken.text(i18n::Lang::English))
@@ -15033,6 +14968,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let collection = cx
             .update(|app| state.update(app, |state, cx| state.create_collection(cx, "Demo")))
             .expect("collection");
@@ -15044,17 +14981,19 @@ mod tests {
             })
             .expect("request");
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 state.expand_collection(&collection.id);
                 state.begin_rename(
                     RenameTarget::Collection {
                         slug: collection.id.clone(),
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(state.commit_rename("Billing", cx));
+                assert!(state.commit_rename("Billing", window, cx, &mut widgets));
 
                 let renamed = state.workspace().collections[0].collection.id.clone();
                 assert_eq!(renamed, "billing");
@@ -15066,16 +15005,18 @@ mod tests {
         });
 
         // The renamed collection stays usable through the new slug.
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.begin_rename(
                     RenameTarget::Request {
                         slug: "billing".into(),
                         id: request.id,
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(state.commit_rename("Pong", cx));
+                assert!(state.commit_rename("Pong", window, cx, &mut widgets));
             });
         });
         let loaded = store.load().expect("reload");
@@ -15090,6 +15031,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let collection = cx
             .update(|app| state.update(app, |state, cx| state.create_collection(cx, "Demo")))
             .expect("collection");
@@ -15101,23 +15044,25 @@ mod tests {
             })
             .expect("request");
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 state.begin_rename(
                     RenameTarget::Request {
                         slug: collection.id.clone(),
                         id: request.id,
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(state.commit_rename("Sales", cx));
+                assert!(state.commit_rename("Sales", window, cx, &mut widgets));
                 assert_eq!(
                     state.shell().draft().name,
                     "Sales",
                     "the open draft follows the rename"
                 );
-                state.save_now(cx);
+                state.save_now(window, cx, &mut widgets);
             });
         });
 
@@ -15142,6 +15087,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let collection = cx
             .update(|app| state.update(app, |state, cx| state.create_collection(cx, "Demo")))
             .expect("collection");
@@ -15153,17 +15100,19 @@ mod tests {
             })
             .expect("request");
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 state.begin_rename(
                     RenameTarget::Request {
                         slug: collection.id.clone(),
                         id: request.id,
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(state.commit_rename("Sales", cx));
+                assert!(state.commit_rename("Sales", window, cx, &mut widgets));
 
                 // An edit names only the field it changed. Before the fix the
                 // editor emitted the whole request from its own copy, which
@@ -15171,7 +15120,7 @@ mod tests {
                 // wrote the old name back over the rename.
                 let tab_id = state.active_tab().id;
                 state.apply_editor_change(tab_id, DraftChange::Method(HttpMethod::Post), cx);
-                state.save_now(cx);
+                state.save_now(window, cx, &mut widgets);
             });
         });
 
@@ -15187,6 +15136,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         let collection = cx
             .update(|app| state.update(app, |state, cx| state.create_collection(cx, "Demo")))
             .expect("collection");
@@ -15207,8 +15157,8 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(ping.id));
-                state.open_saved_request(pong.id, cx);
+                state.select_request(cx, Some(ping.id), &mut widgets);
+                state.open_saved_request(pong.id, cx, &mut widgets);
                 assert_eq!(state.pending_delete_open_tabs(), 0);
 
                 state.request_delete(
@@ -15217,6 +15167,7 @@ mod tests {
                         id: ping.id,
                     },
                     cx,
+                    &mut widgets,
                 );
                 assert_eq!(state.pending_delete_open_tabs(), 1);
                 assert_eq!(
@@ -15230,6 +15181,7 @@ mod tests {
                         slug: collection.id.clone(),
                     },
                     cx,
+                    &mut widgets,
                 );
                 assert_eq!(state.pending_delete_open_tabs(), 2);
                 assert_eq!(
@@ -15248,6 +15200,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         let collection = cx
             .update(|app| state.update(app, |state, cx| state.create_collection(cx, "Demo")))
             .expect("collection");
@@ -15267,13 +15220,14 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 state.request_delete(
                     DeleteTarget::Request {
                         slug: collection.id.clone(),
                         id: request.id,
                     },
                     cx,
+                    &mut widgets,
                 );
             });
         });
@@ -15293,6 +15247,7 @@ mod tests {
                         id: request.id,
                     },
                     cx,
+                    &mut widgets,
                 );
                 assert!(state.confirm_delete(cx));
                 assert_eq!(state.opened_request(), None);
@@ -15316,6 +15271,7 @@ mod tests {
                         slug: collection.id.clone(),
                     },
                     cx,
+                    &mut widgets,
                 );
                 assert!(state.confirm_delete(cx));
                 assert_eq!(state.shell().selected_collection(), None);
@@ -15345,17 +15301,19 @@ mod tests {
             .expect("save request");
 
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let slug = collection.id.clone();
         let folder_target = RenameTarget::Folder {
             slug: slug.clone(),
             id: auth,
         };
 
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.begin_rename(folder_target.clone(), cx);
+                state.begin_rename(folder_target.clone(), window, cx, &mut widgets);
                 assert_eq!(state.workspace().rename_target, Some(folder_target.clone()));
-                assert!(state.commit_rename("  Authentication  ", cx));
+                assert!(state.commit_rename("  Authentication  ", window, cx, &mut widgets));
                 assert_eq!(state.workspace().rename_target, None);
             });
         });
@@ -15375,8 +15333,8 @@ mod tests {
         };
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
-                state.request_delete(delete_target.clone(), cx);
+                state.select_request(cx, Some(request.id), &mut widgets);
+                state.request_delete(delete_target.clone(), cx, &mut widgets);
                 assert_eq!(state.workspace().delete_target, Some(delete_target.clone()));
                 assert_eq!(
                     state.pending_delete_open_tabs(),
@@ -15420,6 +15378,7 @@ mod tests {
         store.save_collection(&collection).expect("save folders");
 
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         let slug = collection.id.clone();
 
         cx.update(|app| {
@@ -15431,13 +15390,13 @@ mod tests {
 
                 // Collapsing a parent hides the branch but preserves the nested
                 // folder's own expansion state.
-                state.toggle_folder_expanded(auth, cx);
+                state.toggle_folder_expanded(auth, cx, &mut widgets);
                 assert!(!state.folder_expanded(auth));
                 assert!(state.folder_expanded(tokens));
-                state.toggle_folder_expanded(auth, cx);
+                state.toggle_folder_expanded(auth, cx, &mut widgets);
                 assert!(state.folder_expanded(auth));
 
-                state.toggle_folder_expanded(tokens, cx);
+                state.toggle_folder_expanded(tokens, cx, &mut widgets);
                 assert!(!state.folder_expanded(tokens));
 
                 assert!(
@@ -15457,6 +15416,7 @@ mod tests {
                         id: auth,
                     },
                     cx,
+                    &mut widgets,
                 );
                 assert!(state.confirm_delete(cx));
                 assert!(!state.folder_expanded(auth));
@@ -15541,9 +15501,12 @@ mod tests {
             .create_request(&collection.id, "Saved request")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
         cx.update(|app| {
             let shell = state.read(app).shell();
@@ -15576,6 +15539,7 @@ mod tests {
                         id: request.id,
                     },
                     cx,
+                    &mut widgets,
                 );
                 assert!(state.confirm_delete(cx));
                 assert_eq!(state.opened_request(), None);
@@ -15604,9 +15568,12 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
         assert_eq!(
             cx.update(|app| state.read(app).save_state().clone()),
@@ -15654,9 +15621,12 @@ mod tests {
             .create_request(&collection.id, "Second")
             .expect("second");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(first.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(first.id), &mut widgets)
+            });
         });
         let mut edited = first.clone();
         edited.url = "https://example.test/flushed".into();
@@ -15670,7 +15640,9 @@ mod tests {
 
         // Selecting another request flushes the pending write before loading it.
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(second.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(second.id), &mut widgets)
+            });
         });
         assert_eq!(
             cx.update(|app| state.read(app).save_state().clone()),
@@ -15693,6 +15665,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         let mut spec = RequestSpec::new("Ping");
         spec.url = "https://example.test/replay".into();
@@ -15701,7 +15674,7 @@ mod tests {
         cx.update(|app| {
             state.update(app, |state, cx| {
                 state.record_test_history(entry);
-                state.select_history(id, cx);
+                state.select_history(id, cx, &mut widgets);
             });
         });
 
@@ -15729,9 +15702,12 @@ mod tests {
             .save_request(&collection.id, &request)
             .expect("save request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.open_saved_request(request.id, cx));
+            state.update(app, |state, cx| {
+                state.open_saved_request(request.id, cx, &mut widgets)
+            });
         });
 
         let mut replay = RequestSpec::new("Replay");
@@ -15741,7 +15717,7 @@ mod tests {
         cx.update(|app| {
             state.update(app, |state, cx| {
                 state.record_test_history(entry);
-                state.select_history(id, cx);
+                state.select_history(id, cx, &mut widgets);
             });
         });
 
@@ -15778,9 +15754,12 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
         // A directory where the request file should be makes the atomic write
         // fail while the app keeps running.
@@ -15829,16 +15808,20 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
         let mut edited = request.clone();
         edited.url = "https://example.test/explicit".into();
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.edit_active_draft(edited.clone(), cx);
-                state.save_now(cx);
+                state.save_now(window, cx, &mut widgets);
             });
         });
 
@@ -15874,6 +15857,7 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         assert_eq!(
             cx.update(|app| state.read(app).workspace_save_indicator()),
@@ -15882,7 +15866,9 @@ mod tests {
         );
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
         let mut edited = request.clone();
         edited.url = "https://example.test/pending".into();
@@ -15935,17 +15921,21 @@ mod tests {
         store.load().expect("bootstrap");
         store.create_collection("Demo", 0).expect("collection");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
 
         let mut draft = cx.update(|app| state.read(app).shell().draft().clone());
         draft.method = HttpMethod::Post;
         cx.update(|app| {
             state.update(app, |state, cx| state.edit_active_draft(draft, cx));
         });
-        cx.update(|app| state.update(app, |state, cx| state.save_now(cx)));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets))
+        });
 
         cx.update(|app| {
-            let state = state.read(app);
-            let accent = state
+            let _state = state.read(app);
+            let accent = widgets
                 .save_picker_name()
                 .expect("name field")
                 .read(app)
@@ -15969,6 +15959,7 @@ mod tests {
         store.load().expect("bootstrap");
         store.create_collection("Demo", 0).expect("collection");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let widgets = cx.test_widgets(&state);
 
         let mut draft = cx.update(|app| state.read(app).shell().draft().clone());
         draft.method = HttpMethod::Post;
@@ -15977,10 +15968,10 @@ mod tests {
         });
 
         cx.update(|app| {
-            let state = state.read(app);
+            let _state = state.read(app);
             for setting in NumberSetting::ALL {
                 assert_eq!(
-                    state.settings_numbers().get(setting).read(app).accent(),
+                    widgets.settings_numbers().get(setting).read(app).accent(),
                     crate::theme::http_method(HttpMethod::Post),
                     "every settings number follows the request method like Send does"
                 );
@@ -16004,18 +15995,22 @@ mod tests {
             .save_request(&collection.id, &request)
             .expect("save request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
 
-        cx.update(|app| state.update(app, |state, cx| state.save_now(cx)));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets))
+        });
 
         cx.update(|app| {
             let state = state.read(app);
             assert!(
-                state.save_picker_open(),
+                widgets.save_picker_open(),
                 "a no-target press opens the destination picker"
             );
             assert_eq!(state.save_state(), &RequestSaveState::NoTarget);
             assert_eq!(
-                state
+                widgets
                     .save_picker_name()
                     .expect("name field")
                     .read(app)
@@ -16040,10 +16035,12 @@ mod tests {
         );
 
         // A second press confirms the dialog instead of leaving it idle.
-        cx.update(|app| state.update(app, |state, cx| state.save_now(cx)));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets))
+        });
         cx.update(|app| {
             let state = state.read(app);
-            assert!(!state.save_picker_open(), "confirming closes the dialog");
+            assert!(!widgets.save_picker_open(), "confirming closes the dialog");
             assert_eq!(state.save_state(), &RequestSaveState::Clean);
         });
         let loaded = store.load().expect("reload after the confirmed save");
@@ -16057,22 +16054,28 @@ mod tests {
         );
 
         // Closing a freshly opened dialog writes nothing either.
-        cx.update(|app| state.update(app, |state, cx| state.open_new_request(cx)));
-        cx.update(|app| state.update(app, |state, cx| state.save_now(cx)));
-        assert!(cx.update(|app| state.read(app).save_picker_open()));
-        cx.update(|app| state.update(app, |state, cx| state.close_save_picker(cx)));
-        assert!(!cx.update(|app| state.read(app).save_picker_open()));
+        cx.update(|app| state.update(app, |state, cx| state.open_new_request(cx, &mut widgets)));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets))
+        });
+        assert!(cx.update(|_app| widgets.save_picker_open()));
+        cx.update(|app| state.update(app, |state, cx| state.close_save_picker(cx, &mut widgets)));
+        assert!(!cx.update(|_app| widgets.save_picker_open()));
         assert_eq!(
             store.load().expect("reload").collections[0].requests.len(),
             2
         );
 
         // The dialog also closes when a saved request becomes the target.
-        cx.update(|app| state.update(app, |state, cx| state.save_now(cx)));
-        cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets))
         });
-        assert!(!cx.update(|app| state.read(app).save_picker_open()));
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
+        });
+        assert!(!cx.update(|_app| widgets.save_picker_open()));
     }
 
     #[gpui::test]
@@ -16088,6 +16091,8 @@ mod tests {
         let auth = collection.add_folder("Auth", None);
         store.save_collection(&collection).expect("save folders");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let slug = collection.id.clone();
 
         // Fill an untargeted draft and open the picker the way Ctrl+S does.
@@ -16096,18 +16101,18 @@ mod tests {
         draft.url = "https://example.test/probe".into();
         draft.headers = vec![posthaste_core::model::KeyValue::new("X-Test", "1")];
         draft.timeout_ms = Some(1_500);
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.edit_active_draft(draft.clone(), cx);
                 assert_eq!(state.save_state(), &RequestSaveState::NoTarget);
-                state.save_now(cx);
+                state.save_now(window, cx, &mut widgets);
             });
         });
-        assert!(cx.update(|app| state.read(app).save_picker_open()));
+        assert!(cx.update(|_app| widgets.save_picker_open()));
 
         let saved = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.save_draft_to(cx, &slug, Some(auth), "Probe")
+                state.save_draft_to(cx, &slug, Some(auth), "Probe", &mut widgets)
             })
         });
         assert!(saved, "a valid destination saves the draft");
@@ -16115,7 +16120,7 @@ mod tests {
         cx.update(|app| {
             let state = state.read(app);
             assert!(
-                !state.save_picker_open(),
+                !widgets.save_picker_open(),
                 "choosing a destination closes it"
             );
             assert_eq!(state.opened_request(), Some(draft.id));
@@ -16157,26 +16162,28 @@ mod tests {
         store.load().expect("bootstrap");
         let collection = store.create_collection("Demo", 0).expect("collection");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let slug = collection.id.clone();
 
         let mut draft = RequestSpec::new("Probe");
         draft.url = "https://example.test/probe".into();
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.edit_active_draft(draft.clone(), cx);
-                state.save_now(cx);
+                state.save_now(window, cx, &mut widgets);
             });
         });
 
         let saved = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.save_draft_to(cx, &slug, Some(FolderId::new()), "Probe")
+                state.save_draft_to(cx, &slug, Some(FolderId::new()), "Probe", &mut widgets)
             })
         });
         assert!(!saved, "a folder that does not exist is rejected");
         cx.update(|app| {
             let state = state.read(app);
-            assert!(state.save_picker_open(), "the picker stays open");
+            assert!(widgets.save_picker_open(), "the picker stays open");
             let reason = i18n::msg(
                 MessageKey::StatusSaveFailed,
                 &[&i18n::t(Key::SaveFolderMissing)],
@@ -16201,13 +16208,13 @@ mod tests {
         // A missing collection is rejected the same way.
         let saved = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.save_draft_to(cx, "missing", None, "Probe")
+                state.save_draft_to(cx, "missing", None, "Probe", &mut widgets)
             })
         });
         assert!(!saved);
         cx.update(|app| {
             let state = state.read(app);
-            assert!(state.save_picker_open());
+            assert!(widgets.save_picker_open());
             let reason = i18n::msg(
                 MessageKey::StatusSaveFailed,
                 &[&i18n::msg(MessageKey::CollectionNotLoaded, &[&"missing"])],
@@ -16233,14 +16240,16 @@ mod tests {
         let auth = collection.add_folder("Auth", None);
         store.save_collection(&collection).expect("save folders");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         let slug = collection.id.clone();
 
         let mut draft = RequestSpec::new("Probe");
         draft.url = "https://example.test/probe".into();
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.edit_active_draft(draft.clone(), cx);
-                state.save_now(cx);
+                state.save_now(window, cx, &mut widgets);
             });
         });
 
@@ -16259,24 +16268,20 @@ mod tests {
                     folder_id: Some(auth),
                 })
             );
-            assert!(state.save_picker_open());
+            assert!(widgets.save_picker_open());
             assert!(state.save_picker_error().is_none());
         });
         assert!(!store.request_file(&slug, draft.id).unwrap().exists());
 
         // An empty name field is rejected without writing or closing.
         cx.update(|app| {
-            let input = state
-                .read(app)
-                .save_picker_name()
-                .expect("name field")
-                .clone();
+            let input = widgets.save_picker_name().expect("name field").clone();
             input.update(app, |input, _| input.set_content_quiet("   "));
         });
-        cx.update(|app| state.update(app, |state, cx| state.submit_save_picker(cx)));
+        cx.update(|app| state.update(app, |state, cx| state.submit_save_picker(cx, &mut widgets)));
         cx.update(|app| {
             let state = state.read(app);
-            assert!(state.save_picker_open());
+            assert!(widgets.save_picker_open());
             assert_eq!(state.save_picker_error(), Some("Enter a request name."));
             assert_eq!(state.shell().draft().name, "Probe");
         });
@@ -16284,17 +16289,15 @@ mod tests {
 
         // Correcting the name and confirming saves into the selection.
         cx.update(|app| {
-            let input = state
-                .read(app)
-                .save_picker_name()
-                .expect("name field")
-                .clone();
+            let input = widgets.save_picker_name().expect("name field").clone();
             input.update(app, |input, _| input.set_content_quiet("Sign in"));
         });
-        cx.update(|app| state.update(app, |state, cx| state.save_now(cx)));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets))
+        });
         cx.update(|app| {
             let state = state.read(app);
-            assert!(!state.save_picker_open());
+            assert!(!widgets.save_picker_open());
             assert_eq!(state.save_state(), &RequestSaveState::Clean);
             assert_eq!(state.shell().draft().name, "Sign in");
         });
@@ -16322,22 +16325,26 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
         let mut edited = request.clone();
         edited.url = "https://example.test/edited".into();
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.edit_active_draft(edited.clone(), cx);
-                state.save_now(cx);
+                state.save_now(window, cx, &mut widgets);
                 assert_eq!(state.save_state(), &RequestSaveState::Clean);
                 // Pretend the last send failed so the reset is observable.
                 state
                     .shell_mut()
                     .reject_request(request.id, "boom".to_owned());
-                state.open_new_request(cx);
+                state.open_new_request(cx, &mut widgets);
             });
         });
 
@@ -16348,7 +16355,7 @@ mod tests {
             assert_eq!(state.save_state(), &RequestSaveState::NoTarget);
             assert_eq!(state.shell().draft().name, "Untitled request");
             assert_eq!(state.shell().draft().url, "");
-            assert!(!state.save_picker_open());
+            assert!(!widgets.save_picker_open());
         });
 
         let loaded = store.load().expect("reload");
@@ -16380,9 +16387,13 @@ mod tests {
             .save_request(&collection.id, &request)
             .expect("save request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
 
         // Selecting captures the opened version, but nothing has changed yet.
@@ -16400,16 +16411,18 @@ mod tests {
 
         // A rename is metadata that restore preserves, so it alone must not
         // enable the action.
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.begin_rename(
                     RenameTarget::Request {
                         slug: collection.id.clone(),
                         id: request.id,
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(state.commit_rename("Renamed", cx));
+                assert!(state.commit_rename("Renamed", window, cx, &mut widgets));
             });
         });
         assert!(
@@ -16447,7 +16460,11 @@ mod tests {
         );
 
         // Clearing the selection drops both the restore point and the action.
-        cx.update(|app| state.update(app, |state, cx| state.select_request(cx, None)));
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.select_request(cx, None, &mut widgets)
+            })
+        });
         assert!(cx.update(|app| state.read(app).active_tab().origin.saved().is_none()));
         assert!(!cx.update(|app| state.read(app).can_revert()));
     }
@@ -16470,9 +16487,12 @@ mod tests {
             .save_request(&collection.id, &request)
             .expect("save request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
 
         let opened = cx.update(|app| state.read(app).revert_comparisons());
@@ -16537,8 +16557,11 @@ mod tests {
             .expect("save request");
 
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
 
         cx.update(|app| {
@@ -16580,8 +16603,11 @@ mod tests {
             .expect("save request");
 
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
         cx.update(|app| {
             let draft = state.read(app).shell().draft();
@@ -16644,9 +16670,12 @@ mod tests {
             .save_request(&collection.id, &request)
             .expect("save request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
 
         let mut edited = request.clone();
@@ -16733,9 +16762,12 @@ mod tests {
             .create_request(&collection.id, "Ping")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
 
         let mut edited = request.clone();
@@ -16787,9 +16819,12 @@ mod tests {
             .save_request(&collection.id, &request)
             .expect("save request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
 
         // Make every write for this request fail: the requests directory path
@@ -17150,6 +17185,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         let (slug, source, edited_url, other) = cx.update(|app| {
             state.update(app, |state, cx| {
                 let collection = state
@@ -17165,7 +17201,7 @@ mod tests {
                     .create_request_in_folder(&collection.id, "Other", None)
                     .expect("other");
 
-                state.open_saved_request(source.id, cx);
+                state.open_saved_request(source.id, cx, &mut widgets);
                 let edited_url = "https://example.test/edited".to_owned();
                 let mut draft = state.shell().draft().clone();
                 draft.url = edited_url.clone();
@@ -17175,7 +17211,7 @@ mod tests {
                 // flush must scan every tab instead of only the active one.
                 state.push_test_tab(ShellState::default(), cx);
                 state.active = state.tabs.len() - 1;
-                state.open_saved_request(other.id, cx);
+                state.open_saved_request(other.id, cx, &mut widgets);
                 let mut other_draft = state.shell().draft().clone();
                 other_draft.url = "https://example.test/other".to_owned();
                 state.edit_active_draft(other_draft, cx);
@@ -17189,7 +17225,7 @@ mod tests {
         let (source_id, copy) = cx.update(|app| {
             state.update(app, |state, cx| {
                 let copy = state
-                    .duplicate_request(&slug, source.id, cx)
+                    .duplicate_request(&slug, source.id, cx, &mut widgets)
                     .expect("copied request");
                 (source.id, copy)
             })
@@ -17264,6 +17300,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         let (slug, source, original_url, edited_url) = cx.update(|app| {
             state.update(app, |state, cx| {
                 let collection = state
@@ -17275,7 +17312,7 @@ mod tests {
                     .create_request_in_folder(&collection.id, "Login", None)
                     .expect("source");
                 let original_url = source.url.clone();
-                state.open_saved_request(source.id, cx);
+                state.open_saved_request(source.id, cx, &mut widgets);
                 let edited_url = "https://example.test/live".to_owned();
                 let mut draft = state.shell().draft().clone();
                 draft.url = edited_url.clone();
@@ -17290,7 +17327,7 @@ mod tests {
         let copy = cx.update(|app| {
             state.update(app, |state, cx| {
                 state
-                    .duplicate_request(&slug, source.id, cx)
+                    .duplicate_request(&slug, source.id, cx, &mut widgets)
                     .expect("copied request")
             })
         });
@@ -17346,6 +17383,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         let (slug, auth, tokens, ping) = cx.update(|app| {
             state.update(app, |state, cx| {
                 let collection = state
@@ -17372,7 +17410,7 @@ mod tests {
                     .workspace
                     .create_request_in_folder(&collection.id, "Ping", None)
                     .expect("ping");
-                state.open_saved_request(ping.id, cx);
+                state.open_saved_request(ping.id, cx, &mut widgets);
                 // Folder duplication never opens a request, so it must leave a
                 // staged variable edit alone.
                 state.apply_variable_change(
@@ -17388,7 +17426,7 @@ mod tests {
         let copy = cx.update(|app| {
             state.update(app, |state, cx| {
                 state
-                    .duplicate_folder(&slug, auth.id, cx)
+                    .duplicate_folder(&slug, auth.id, cx, &mut widgets)
                     .expect("folder copy")
             })
         });
@@ -17440,6 +17478,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         let (slug, source) = cx.update(|app| {
             state.update(app, |state, cx| {
                 let collection = state
@@ -17454,7 +17493,7 @@ mod tests {
                     .workspace
                     .create_folder(&collection.id, None, "Auth")
                     .expect("auth");
-                state.open_saved_request(source.id, cx);
+                state.open_saved_request(source.id, cx, &mut widgets);
                 (collection.id, source)
             })
         });
@@ -17472,10 +17511,14 @@ mod tests {
                 let tabs_before = state.tabs.len();
                 assert!(
                     state
-                        .duplicate_request(&slug, RequestId::new(), cx)
+                        .duplicate_request(&slug, RequestId::new(), cx, &mut widgets)
                         .is_none()
                 );
-                assert!(state.duplicate_folder(&slug, FolderId::new(), cx).is_none());
+                assert!(
+                    state
+                        .duplicate_folder(&slug, FolderId::new(), cx, &mut widgets)
+                        .is_none()
+                );
                 assert_eq!(
                     state.workspace.collection(&slug).unwrap().requests.len(),
                     requests_before
@@ -17504,6 +17547,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         let (slug, source) = cx.update(|app| {
             state.update(app, |state, cx| {
                 let collection = state
@@ -17518,7 +17562,7 @@ mod tests {
                     .workspace
                     .create_request_in_folder(&collection.id, "Login", Some(auth.id))
                     .expect("source");
-                state.open_saved_request(source.id, cx);
+                state.open_saved_request(source.id, cx, &mut widgets);
                 (collection.id, source)
             })
         });
@@ -17533,7 +17577,11 @@ mod tests {
             state.update(app, |state, cx| {
                 let requests_before = state.workspace.collection(&slug).unwrap().requests.len();
                 let tabs_before = state.tabs.len();
-                assert!(state.duplicate_request(&slug, source.id, cx).is_none());
+                assert!(
+                    state
+                        .duplicate_request(&slug, source.id, cx, &mut widgets)
+                        .is_none()
+                );
                 assert_eq!(
                     state.workspace.collection(&slug).unwrap().requests.len(),
                     requests_before,
@@ -17561,6 +17609,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
         let (slug, auth) = cx.update(|app| {
             state.update(app, |state, _cx| {
                 let collection = state
@@ -17589,7 +17638,11 @@ mod tests {
                     .folders
                     .len();
                 let tabs_before = state.tabs.len();
-                assert!(state.duplicate_folder(&slug, auth.id, cx).is_none());
+                assert!(
+                    state
+                        .duplicate_folder(&slug, auth.id, cx, &mut widgets)
+                        .is_none()
+                );
                 assert_eq!(
                     state
                         .workspace
@@ -17716,13 +17769,14 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
                 state.push_test_tab(ShellState::default(), cx);
-                state.activate_tab(1, cx);
+                state.activate_tab(1, cx, &mut widgets);
                 let second = complete_active_send(state, cx, "https://second.test/");
-                state.activate_tab(0, cx);
+                state.activate_tab(0, cx, &mut widgets);
                 let first = complete_active_send(state, cx, "https://first.test/");
 
                 assert_ne!(first, second, "each run gets its own entry");
@@ -17798,6 +17852,7 @@ mod tests {
             .create_request(&collection.id, "Saved")
             .expect("request");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
@@ -17806,7 +17861,7 @@ mod tests {
                     state.active_tab().presented_run,
                     Some(PresentedRun::Recorded(recorded))
                 );
-                state.select_request(cx, None);
+                state.select_request(cx, None, &mut widgets);
                 assert_eq!(
                     state.active_tab().presented_run,
                     None,
@@ -17818,7 +17873,7 @@ mod tests {
                     state.active_tab().presented_run,
                     Some(PresentedRun::Recorded(recorded))
                 );
-                state.open_saved_request(saved.id, cx);
+                state.open_saved_request(saved.id, cx, &mut widgets);
                 assert_eq!(
                     state.active_tab().presented_run,
                     None,
@@ -17837,6 +17892,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
@@ -17847,7 +17903,7 @@ mod tests {
                 let id = entry.id;
                 state.record_test_history(entry);
 
-                state.select_history(id, cx);
+                state.select_history(id, cx, &mut widgets);
 
                 assert_eq!(
                     state.active_tab().presented_run,
@@ -17913,11 +17969,12 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
                 let recorded = complete_active_send(state, cx, "https://stored.test/");
-                state.select_history(recorded, cx);
+                state.select_history(recorded, cx, &mut widgets);
 
                 assert_eq!(
                     state.active_tab().presented_run,
@@ -17995,11 +18052,12 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         cx.update(|app| {
             state.update(app, |state, cx| {
                 complete_active_send(state, cx, "https://old.test/");
-                state.open_new_request(cx);
+                state.open_new_request(cx, &mut widgets);
 
                 assert_eq!(state.active_tab().presented_run, None);
                 assert!(matches!(state.shell().execution(), ExecutionState::Idle));
@@ -18153,6 +18211,7 @@ mod tests {
         let state = cx.update(|cx| {
             cx.new(|cx| AppState::new_with_store_and_session(cx, store, SessionStore::at(&path)))
         });
+        let mut widgets = cx.test_widgets(&state);
 
         // A draft edit.
         cx.update(|app| {
@@ -18170,7 +18229,7 @@ mod tests {
 
         // Opening a tab.
         cx.update(|app| {
-            state.update(app, |state, cx| state.new_tab(cx));
+            state.update(app, |state, cx| state.new_tab(cx, &mut widgets));
         });
         flush_session(cx);
         let document = read_session(&path);
@@ -18180,7 +18239,7 @@ mod tests {
 
         // Activating a tab.
         cx.update(|app| {
-            state.update(app, |state, cx| state.activate_tab(0, cx));
+            state.update(app, |state, cx| state.activate_tab(0, cx, &mut widgets));
         });
         flush_session(cx);
         assert_eq!(read_session(&path).active_tab, 0);
@@ -18203,11 +18262,11 @@ mod tests {
         // Saving an untargeted draft rebinds it to a request.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.activate_tab(1, cx);
+                state.activate_tab(1, cx, &mut widgets);
                 let mut spec = state.shell().draft().clone();
                 spec.url = "https://saved-draft.test/".into();
                 state.edit_active_draft(spec, cx);
-                assert!(state.save_draft_to(cx, "demo", None, "New request"));
+                assert!(state.save_draft_to(cx, "demo", None, "New request", &mut widgets));
             });
         });
         flush_session(cx);
@@ -18225,7 +18284,7 @@ mod tests {
                 let entry = HistoryEntry::failed(1_700_000_000_000, 5, &spec, "refused".into());
                 let id = entry.id;
                 state.record_test_history(entry);
-                state.select_history(id, cx);
+                state.select_history(id, cx, &mut widgets);
                 assert_eq!(state.selected_history(), Some(id));
             });
         });
@@ -18238,7 +18297,7 @@ mod tests {
         cx.update(|app| {
             state.update(app, |state, cx| {
                 let id = state.tabs[1].id;
-                state.close_tab(id, cx);
+                state.close_tab(id, cx, &mut widgets);
             });
         });
         flush_session(cx);
@@ -18794,12 +18853,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::boot_on_start(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         // The empty workspace starts on the welcome screen; opening a tab
         // leaves it, and the WebSocket draft then owns the first tab.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.new_tab(cx);
+                state.new_tab(cx, &mut widgets);
                 make_websocket_draft(state, &server.url());
             });
         });
@@ -18818,7 +18878,7 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.new_tab(cx);
+                state.new_tab(cx, &mut widgets);
                 make_websocket_draft(state, &server.url());
             });
         });
@@ -18869,7 +18929,7 @@ mod tests {
 
         // Switching tabs presents each transcript unchanged.
         cx.update(|app| {
-            state.update(app, |state, cx| state.activate_tab(0, cx));
+            state.update(app, |state, cx| state.activate_tab(0, cx, &mut widgets));
         });
         cx.update(|app| {
             let state = state.read(app);
@@ -18880,7 +18940,7 @@ mod tests {
             assert_eq!(state.tabs[1].ws.transcript().rows().len(), 1);
         });
         cx.update(|app| {
-            state.update(app, |state, cx| state.activate_tab(1, cx));
+            state.update(app, |state, cx| state.activate_tab(1, cx, &mut widgets));
         });
         cx.update(|app| {
             let state = state.read(app);
@@ -18895,8 +18955,8 @@ mod tests {
         let history_before = cx.update(|app| state.read(app).history().entries.len());
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.close_tab(second_tab, cx);
-                state.confirm_close(cx);
+                state.close_tab(second_tab, cx, &mut widgets);
+                state.confirm_close(cx, &mut widgets);
             });
         });
         wait_until(cx, &state, "the closed tab's socket closes", |_state| {
@@ -19028,6 +19088,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
 
         let entry = cx.update(|app| {
             state.update(app, |state, _| {
@@ -19041,7 +19102,9 @@ mod tests {
             })
         });
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_history(entry.id, cx));
+            state.update(app, |state, cx| {
+                state.select_history(entry.id, cx, &mut widgets)
+            });
         });
         cx.update(|app| {
             let state = state.read(app);
@@ -19264,6 +19327,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp workspace");
         let store = WorkspaceStore::at(dir.path());
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         let request = cx.update(|app| {
             state.update(app, |state, _| {
                 make_websocket_draft(state, "ws://socket.test/live");
@@ -19303,7 +19367,7 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, _| {
-                state.remove_tab(0);
+                state.remove_tab(0, &mut widgets);
             });
         });
         cx.update(|app| {
@@ -19422,6 +19486,7 @@ mod tests {
                 AppState::new_with_store_and_session(cx, store.clone(), SessionStore::at(&path))
             })
         });
+        let mut widgets = cx.test_widgets(&state);
         cx.update(|app| {
             let state = state.read(app);
             assert_eq!(state.tabs.len(), 4, "every recorded tab is rebuilt");
@@ -19472,8 +19537,8 @@ mod tests {
         // The detached draft can still be saved as a new request.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.activate_tab(1, cx);
-                assert!(state.save_draft_to(cx, &slug, None, "Recovered"));
+                state.activate_tab(1, cx, &mut widgets);
+                assert!(state.save_draft_to(cx, &slug, None, "Recovered", &mut widgets));
                 assert_eq!(state.opened_request(), Some(gone.id));
             });
         });
@@ -19869,6 +19934,8 @@ mod tests {
                 AppState::new_with_store_and_session(cx, store.clone(), SessionStore::at(&path))
             })
         });
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
         cx.update(|app| {
             let state = state.read(app);
             assert_eq!(state.tabs[0].opened_request(), Some(saved.id));
@@ -19886,16 +19953,16 @@ mod tests {
         cx.update(|app| {
             state.update(app, |state, cx| {
                 let id = state.tabs[0].id;
-                state.close_tab(id, cx);
-                assert_eq!(state.pending_close(), Some(id));
+                state.close_tab(id, cx, &mut widgets);
+                assert_eq!(widgets.pending_close(), Some(id));
                 assert_eq!(state.tabs.len(), 1);
-                state.cancel_close(cx);
+                state.cancel_close(cx, &mut widgets);
             });
         });
 
         // Ctrl+S writes the edited draft through the existing save path.
-        cx.update(|app| {
-            state.update(app, |state, cx| state.save_now(cx));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets));
         });
         cx.update(|app| {
             let state = state.read(app);
@@ -19939,6 +20006,7 @@ mod tests {
                 )
             })
         });
+        let mut widgets = cx.test_widgets(&state);
 
         let replayed = {
             let mut spec = RequestSpec::new("Replayed");
@@ -19963,11 +20031,11 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_saved_request(saved.id, cx);
-                state.new_tab(cx);
+                state.open_saved_request(saved.id, cx, &mut widgets);
+                state.new_tab(cx, &mut widgets);
                 state.edit_active_draft(sensitive.clone(), cx);
                 state.record_test_history(entry);
-                state.select_history(entry_id, cx);
+                state.select_history(entry_id, cx, &mut widgets);
             });
         });
         flush_session(cx);
@@ -20166,6 +20234,7 @@ mod tests {
         let store = WorkspaceStore::at(dir.path());
         store.load().expect("bootstrap workspace");
         let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
         let first = open_editor(&state, cx);
         let jar = cx.update(|app| first.read(app).cookies().clone());
         jar.add(
@@ -20226,7 +20295,7 @@ mod tests {
 
         // A second tab resolves its own draft, and switching back leaves each
         // tab's resolution where it was.
-        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx)));
+        cx.update(|app| state.update(app, |state, cx| state.new_tab(cx, &mut widgets)));
         let second = open_editor(&state, cx);
         edit_draft(&state, cx, |spec| {
             spec.url = "https://{{host}}/other".into()
@@ -20236,7 +20305,7 @@ mod tests {
             Some("https://other.example.com/other".to_owned())
         );
 
-        cx.update(|app| state.update(app, |state, cx| state.activate_tab(0, cx)));
+        cx.update(|app| state.update(app, |state, cx| state.activate_tab(0, cx, &mut widgets)));
         assert_eq!(
             editor_resolved_url(&first, cx),
             Some("https://other.example.com/profile".to_owned()),
@@ -20519,8 +20588,11 @@ mod tests {
                 )
             })
         });
+        let mut widgets = cx.test_widgets(&state);
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(request.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(request.id), &mut widgets)
+            });
         });
 
         let editor = open_editor(&state, cx);
@@ -20838,9 +20910,13 @@ mod tests {
                 )
             })
         });
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
 
         cx.update(|app| {
-            state.update(app, |state, cx| state.select_request(cx, Some(first.id)));
+            state.update(app, |state, cx| {
+                state.select_request(cx, Some(first.id), &mut widgets)
+            });
         });
         let mut edited = first.clone();
         edited.url = "https://example.test/draft-only".into();
@@ -20863,8 +20939,8 @@ mod tests {
         );
 
         // An explicit save writes the draft even while autosave is off.
-        cx.update(|app| {
-            state.update(app, |state, cx| state.save_now(cx));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets));
         });
         assert_eq!(
             stored_request(&store, &collection.id, first.id).url(),
@@ -20879,7 +20955,7 @@ mod tests {
                 state.edit_active_draft(switch_edit.clone(), cx);
                 // A saved request opens in a tab of its own, so this switches
                 // tabs instead of replacing the edited draft.
-                state.open_saved_request(second.id, cx);
+                state.open_saved_request(second.id, cx, &mut widgets);
             });
         });
         assert_eq!(
@@ -20888,7 +20964,9 @@ mod tests {
             "switching tabs does not write an autosave-off draft"
         );
         cx.update(|app| {
-            state.update(app, |state, cx| state.open_saved_request(first.id, cx));
+            state.update(app, |state, cx| {
+                state.open_saved_request(first.id, cx, &mut widgets)
+            });
         });
         let restored = cx.update(|app| state.read(app).shell().draft().url.clone());
         assert_eq!(
@@ -20899,15 +20977,15 @@ mod tests {
         // Closing likewise keeps the file untouched and asks for confirmation.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.open_saved_request(first.id, cx);
+                state.open_saved_request(first.id, cx, &mut widgets);
             });
         });
         let id = cx.update(|app| state.read(app).active_tab().id);
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.close_tab(id, cx);
+                state.close_tab(id, cx, &mut widgets);
                 assert!(
-                    state.has_pending_close(),
+                    widgets.has_pending_close(),
                     "the unwritten draft asks before it is discarded"
                 );
                 assert_eq!(
@@ -20919,16 +20997,18 @@ mod tests {
         });
 
         // Renames and environment edits remain automatic.
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
                 state.begin_rename(
                     RenameTarget::Request {
                         slug: collection.id.clone(),
                         id: first.id,
                     },
+                    window,
                     cx,
+                    &mut widgets,
                 );
-                assert!(state.commit_rename("Renamed without autosave", cx));
+                assert!(state.commit_rename("Renamed without autosave", window, cx, &mut widgets));
             });
         });
         assert_eq!(
@@ -21010,9 +21090,10 @@ mod tests {
                 )
             })
         });
+        let mut widgets = cx.test_widgets(&state);
         cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 let mut edited = state.shell().draft().clone();
                 edited.url = "https://example.test/unwritten".into();
                 state.edit_active_draft(edited, cx);
@@ -21057,6 +21138,7 @@ mod tests {
                 )
             })
         });
+        let restored_widgets = cx.test_widgets(&restored);
         cx.update(|app| {
             let restored = restored.read(app);
             assert_eq!(
@@ -21064,7 +21146,10 @@ mod tests {
                 "https://example.test/unwritten"
             );
             assert_eq!(*restored.save_state(), RequestSaveState::Edited);
-            assert!(!restored.has_pending_close(), "nothing asks to discard");
+            assert!(
+                !restored_widgets.has_pending_close(),
+                "nothing asks to discard"
+            );
             assert_eq!(restored.preferences().layout.window, Some(frame));
         });
     }
@@ -21189,6 +21274,52 @@ mod tests {
                 (export_start..export_end).contains(&offset),
                 "only the export seam may write a file directly"
             );
+        }
+    }
+
+    #[test]
+    fn app_state_holds_no_widget_facts() {
+        // Widget state — focus handles and child entities — belongs to the
+        // shell. A field here would let a view reach it through the domain
+        // state again, which is exactly what the ownership boundary removed.
+        let source = include_str!("app.rs").replace("\r\n", "\n");
+        let start = source
+            .find("pub struct AppState {")
+            .expect("the AppState definition");
+        let body_start = start + source[start..].find('{').expect("the AppState body opens");
+        let body_end = body_start
+            + source[body_start..]
+                .find("\n}")
+                .expect("the AppState body closes");
+        let body = &source[body_start + 1..body_end];
+
+        // The one container: each `RequestTab` owns its editor, viewer, and
+        // WebSocket panel entities. Those child entities move with the tab, so
+        // the tab list is the only field that may hold them.
+        const ALLOWED: [&str; 1] = ["tabs"];
+
+        for line in body.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with("//") || line.starts_with("#[") {
+                continue;
+            }
+            let line = line
+                .strip_prefix("pub(crate) ")
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
+            let Some((name, ty)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            if ALLOWED.contains(&name) {
+                continue;
+            }
+            for forbidden in ["FocusHandle", "Entity<", "WeakEntity<"] {
+                assert!(
+                    !ty.contains(forbidden),
+                    "AppState.{name} holds {forbidden}; widget state belongs to the shell"
+                );
+            }
         }
     }
 
@@ -21336,10 +21467,11 @@ mod tests {
                 )
             })
         });
+        let mut widgets = cx.test_widgets(&state);
 
         let recorded = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.select_request(cx, Some(request.id));
+                state.select_request(cx, Some(request.id), &mut widgets);
                 let mut edited = state.shell().draft().clone();
                 edited.url = "https://example.test/sent".into();
                 state.edit_active_draft(edited.clone(), cx);

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use gpui::{
     AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, img, px,
+    Styled, WeakEntity, div, img, px,
 };
 
 use crate::app::AppState;
@@ -26,7 +26,7 @@ use crate::i18n::{self, Key};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
 use crate::theme;
 use crate::views::scrollbar::{ScrollSource, Scrollbars, scroll_frame};
-use crate::views::{shortcuts, sidebar, ui};
+use crate::views::{AppShell, shortcuts, sidebar, ui};
 use posthaste_core::history::{HistoryEntry, HistoryOutcome};
 use posthaste_core::model::{HttpMethod, RequestId, RequestProtocol};
 
@@ -45,7 +45,11 @@ const CONTENT: f32 = 720.;
 const BRAND_MARK: f32 = 80.;
 
 /// The welcome panel shown in place of the request/response split.
-pub(super) fn render(state: Entity<AppState>, app: &AppState) -> AnyElement {
+pub(super) fn render(
+    state: Entity<AppState>,
+    shell: WeakEntity<AppShell>,
+    app: &AppState,
+) -> AnyElement {
     // The bar's wrapper outlives the content branches below, which consume the
     // original handle to build their actions.
     let scroll_state = state.clone();
@@ -78,13 +82,14 @@ pub(super) fn render(state: Entity<AppState>, app: &AppState) -> AnyElement {
     column = match fatal {
         Some(message) => column.child(unavailable(
             state,
+            shell,
             message,
             app.workspace().creatable_root.clone(),
         )),
         None => {
-            let mut column = column.child(hero(state.clone(), app.shell().draft().method));
+            let mut column = column.child(hero(shell.clone(), app.shell().draft().method));
             if has_recent {
-                column = column.child(recent_section(state, recent_requests, &history));
+                column = column.child(recent_section(shell, recent_requests, &history));
             }
             column
         }
@@ -143,7 +148,7 @@ pub(super) fn render(state: Entity<AppState>, app: &AppState) -> AnyElement {
 /// full column width for its line, and the actions follow the invitation
 /// instead of floating apart from it. The whole block is centred because it is
 /// the panel's only content while no request is open.
-fn hero(state: Entity<AppState>, method: HttpMethod) -> AnyElement {
+fn hero(shell: WeakEntity<AppShell>, method: HttpMethod) -> AnyElement {
     div()
         .debug_selector(|| "welcome-hero".to_owned())
         .w_full()
@@ -171,7 +176,7 @@ fn hero(state: Entity<AppState>, method: HttpMethod) -> AnyElement {
                 .flex_col()
                 .items_center()
                 .gap(space::S12)
-                .child(actions(state, method))
+                .child(actions(shell, method))
                 .child(shortcut_hints()),
         )
         .into_any_element()
@@ -206,12 +211,13 @@ fn heading() -> AnyElement {
 /// the button turns that report into the user's decision.
 fn unavailable(
     state: Entity<AppState>,
+    shell: WeakEntity<AppShell>,
     message: String,
     creatable_root: Option<PathBuf>,
 ) -> AnyElement {
     let creatable = creatable_root.is_some();
     let create_state = state.clone();
-    let open_state = state;
+    let open_shell = shell;
 
     let mut buttons = div().flex().flex_wrap().items_center().gap(space::S8);
     if creatable {
@@ -233,7 +239,9 @@ fn unavailable(
         ui::secondary_button("welcome-open-workspace", i18n::t(Key::WelcomeOpenWorkspace))
             .debug_selector(|| "welcome-open-workspace".to_owned())
             .on_click(move |_, window, cx| {
-                open_state.update(cx, |state, cx| state.choose_workspace_directory(window, cx));
+                if let Some(shell) = open_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.choose_workspace_directory(window, cx));
+                }
             }),
     );
 
@@ -271,9 +279,9 @@ fn unavailable(
         .into_any_element()
 }
 
-fn actions(state: Entity<AppState>, method: HttpMethod) -> AnyElement {
-    let new_request_state = state.clone();
-    let new_collection_state = state;
+fn actions(shell: WeakEntity<AppShell>, method: HttpMethod) -> AnyElement {
+    let new_request_shell = shell.clone();
+    let new_collection_shell = shell;
     div()
         .flex()
         .items_center()
@@ -286,19 +294,16 @@ fn actions(state: Entity<AppState>, method: HttpMethod) -> AnyElement {
             )
             .debug_selector(|| "welcome-new-request".to_owned())
             .on_click(move |_, window, cx| {
-                new_request_state.update(cx, |state, cx| {
-                    state.new_tab(cx);
-                    state.focus_active_editor(window, cx);
-                });
+                if let Some(shell) = new_request_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.new_tab(window, cx));
+                }
             }),
         )
         .child(
             ui::secondary_button("welcome-new-collection", i18n::t(Key::WelcomeNewCollection))
                 .debug_selector(|| "welcome-new-collection".to_owned())
-                .on_click(move |_, _, cx| {
-                    new_collection_state.update(cx, |state, cx| {
-                        sidebar::create_collection_action(state, cx);
-                    });
+                .on_click(move |_, window, cx| {
+                    sidebar::create_collection_action(new_collection_shell.clone(), window, cx);
                 }),
         )
         .into_any_element()
@@ -317,7 +322,7 @@ fn shortcut_hints() -> AnyElement {
 }
 
 fn recent_section(
-    state: Entity<AppState>,
+    shell: WeakEntity<AppShell>,
     recent_requests: Vec<(RequestId, String, HttpMethod)>,
     history: &[&HistoryEntry],
 ) -> AnyElement {
@@ -347,7 +352,7 @@ fn recent_section(
             group = group.child(group_label(i18n::t(Key::WelcomeSavedRequests)));
         }
         for (id, name, method) in recent_requests {
-            group = group.child(saved_request_row(state.clone(), id, name, method));
+            group = group.child(saved_request_row(shell.clone(), id, name, method));
         }
         section = section.child(group);
     }
@@ -358,7 +363,7 @@ fn recent_section(
             group = group.child(group_label(i18n::t(Key::WelcomeHistory)));
         }
         for entry in history {
-            group = group.child(history_row(state.clone(), entry));
+            group = group.child(history_row(shell.clone(), entry));
         }
         section = section.child(group);
     }
@@ -367,7 +372,7 @@ fn recent_section(
 }
 
 fn saved_request_row(
-    state: Entity<AppState>,
+    shell: WeakEntity<AppShell>,
     id: RequestId,
     name: String,
     method: HttpMethod,
@@ -395,15 +400,18 @@ fn saved_request_row(
                 .child(name),
         )
         .on_click(move |_, window, cx| {
-            state.update(cx, |state, cx| {
-                state.open_saved_request(id, cx);
-                state.focus_active_editor(window, cx);
-            });
+            if let Some(shell) = shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.open_saved_request(id, cx);
+                    let state = shell.state.clone();
+                    state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+                });
+            }
         })
         .into_any_element()
 }
 
-fn history_row(state: Entity<AppState>, entry: &HistoryEntry) -> AnyElement {
+fn history_row(shell: WeakEntity<AppShell>, entry: &HistoryEntry) -> AnyElement {
     let id = entry.id;
     let selector = format!("welcome-recent-history-{id}");
     let outcome = outcome_label(&entry.outcome);
@@ -457,10 +465,13 @@ fn history_row(state: Entity<AppState>, entry: &HistoryEntry) -> AnyElement {
                 .child(format_timestamp_ms(entry.timestamp_ms)),
         )
         .on_click(move |_, window, cx| {
-            state.update(cx, |state, cx| {
-                state.select_history(id, cx);
-                state.focus_active_editor(window, cx);
-            });
+            if let Some(shell) = shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.select_history(id, cx);
+                    let state = shell.state.clone();
+                    state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+                });
+            }
         })
         .into_any_element()
 }

@@ -3,8 +3,8 @@
 
 use gpui::{
     AnyElement, App, AppContext as _, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, actions,
-    div, px, svg,
+    KeyBinding, ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
+    Window, actions, div, px, svg,
 };
 use posthaste_core::model::{FolderId, HttpMethod, RequestProtocol};
 
@@ -13,7 +13,9 @@ use super::tree;
 use crate::app::{AppState, DraftOrigin, SaveDestination};
 use crate::i18n::{self, Key};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
+use crate::shell_widgets::ShellWidgets;
 use crate::theme;
+use crate::views::AppShell;
 use crate::ws_session::WsPhase;
 
 actions!(posthaste_request_pane, [SendRequest]);
@@ -71,6 +73,7 @@ pub fn save_picker_copy(app: &AppState) -> (&'static str, &'static str) {
 /// wells continue the same surface below it.
 pub fn render_head(
     state: Entity<AppState>,
+    shell: WeakEntity<AppShell>,
     app: &AppState,
     cx: &App,
     window: &Window,
@@ -163,6 +166,7 @@ pub fn render_head(
                     phase,
                     send_label,
                     state_for_click,
+                    shell,
                 ))
                 .children(url_error)
                 .children(variable_error),
@@ -360,7 +364,12 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
 /// and an indent. Clicking a row only selects it; the footer's Save action
 /// writes, so both the name and the destination are settled before any file
 /// exists.
-pub(crate) fn save_picker_modal(state: Entity<AppState>, app: &AppState) -> AnyElement {
+pub(crate) fn save_picker_modal(
+    state: Entity<AppState>,
+    widgets: &ShellWidgets,
+    shell: Entity<AppShell>,
+    app: &AppState,
+) -> AnyElement {
     let workspace = app.workspace();
     let selected = app.save_picker_destination().cloned();
     let accent = theme::protocol_accent(app.draft_protocol(), app.draft_method());
@@ -424,16 +433,17 @@ pub(crate) fn save_picker_modal(state: Entity<AppState>, app: &AppState) -> AnyE
             .into_any_element()
     };
 
-    let dismiss_state = state.clone();
+    let dismiss_shell = shell.clone();
     let dismiss = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
-        dismiss_state.update(cx, |state, cx| {
-            state.close_save_picker(cx);
-            state.focus_active_editor(window, cx);
+        dismiss_shell.update(cx, |shell, cx| {
+            shell.close_save_picker(cx);
+            let state = shell.state.clone();
+            state.update(cx, |state, cx| state.focus_active_editor(window, cx));
         });
     });
     let cancel = dismiss.clone();
-    let submit_state = state;
-    let name_field: AnyElement = match app.save_picker_name() {
+    let submit_shell = shell;
+    let name_field: AnyElement = match widgets.save_picker_name() {
         Some(input) => div()
             .debug_selector(|| "save-picker-name".to_owned())
             .flex()
@@ -507,7 +517,7 @@ pub(crate) fn save_picker_modal(state: Entity<AppState>, app: &AppState) -> AnyE
                     .debug_selector(|| "save-picker-submit".to_owned())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        submit_state.update(cx, |state, cx| state.submit_save_picker(cx));
+                        submit_shell.update(cx, |shell, cx| shell.submit_save_picker(cx));
                     }),
                 ),
         )
@@ -698,6 +708,7 @@ fn command_bar(
     phase: &WsPhase,
     send_label: &'static str,
     state: Entity<AppState>,
+    shell: WeakEntity<AppShell>,
 ) -> impl IntoElement {
     let accent = roles.accent();
     let websocket = protocol == RequestProtocol::WebSocket;
@@ -798,7 +809,7 @@ fn command_bar(
     // it is reachable from the draft it describes without leaving the row. For
     // a handshake draft it sits just before Connect, the only action a
     // WebSocket request has.
-    let inspect_state = state.clone();
+    let inspect_shell = shell.clone();
     let inspect_control = super::ui::icon_button_with(
         "request-inspect",
         svg()
@@ -814,7 +825,9 @@ fn command_bar(
             .into()
     })
     .on_click(move |_, window, cx| {
-        inspect_state.update(cx, |state, cx| state.open_inspector(window, cx));
+        if let Some(shell) = inspect_shell.upgrade() {
+            shell.update(cx, |shell, cx| shell.open_inspector(window, cx));
+        }
     });
 
     // One leading control carries both the transport and the method: the HTTP

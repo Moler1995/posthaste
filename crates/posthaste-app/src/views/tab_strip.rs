@@ -16,7 +16,9 @@ use gpui::{
 use crate::app::{AppState, RequestSaveState, TabActivity, TabId, TabSaveAction, TabSummary};
 use crate::i18n::{self, Key, MessageKey};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
+use crate::shell_widgets::ShellWidgets;
 use crate::theme;
+use crate::views::AppShell;
 use crate::views::ui::{menu_action, menu_action_disabled, menu_separator};
 
 /// Width of the edge the chips run out of view behind: the gradient's span, and
@@ -40,14 +42,16 @@ const GLIDE_FRAMES: u32 = 10;
 /// scroll handle is owned by the shell so its offset survives across frames.
 pub(crate) fn render(
     state: Entity<AppState>,
+    widgets: &ShellWidgets,
+    shell: Entity<AppShell>,
     app: &AppState,
     scroll: &ScrollHandle,
     glide: Rc<Cell<u64>>,
 ) -> impl IntoElement {
     let summaries = app.tab_summaries();
     let hovered = app.hovered_tab();
-    let menu = app.tab_menu();
-    let menu_focus = app.tab_menu_focus().cloned();
+    let menu = widgets.tab_menu();
+    let menu_focus = widgets.tab_menu_focus.clone();
     // `max_offset` describes the previous frame's layout, which is all the
     // hint needs: it appears once the strip actually overflows.
     let overflowing = scroll.max_offset().width > px(0.);
@@ -98,6 +102,7 @@ pub(crate) fn render(
             let menu_open = menu == Some(summary.id);
             slot(chip(
                 state.clone(),
+                shell.clone(),
                 summary,
                 hovered,
                 menu_open,
@@ -134,7 +139,7 @@ pub(crate) fn render(
         .min_w(px(0.))
         .h_full()
         .child(caption_column(viewport.into_any_element()))
-        .child(add_control(state));
+        .child(add_control(shell));
     // Only Windows hides the native title bar, so only there does the strip's
     // leftover width act as the window's drag area. The filler follows the add
     // control, so it never takes the chips' clicks, and its floor keeps the
@@ -360,6 +365,7 @@ fn slot(chip: AnyElement) -> AnyElement {
 /// line, so it describes the tab rather than the ends of the run.
 fn chip(
     state: Entity<AppState>,
+    shell: Entity<AppShell>,
     summary: TabSummary,
     hovered: Option<TabId>,
     menu_open: bool,
@@ -374,8 +380,10 @@ fn chip(
     let can_close_to_right = summary.can_close_to_right;
     let can_close_to_left = summary.can_close_to_left;
     let hover_state = state.clone();
-    let right_click_state = state.clone();
-    let menu_state = state.clone();
+    let right_click_shell = shell.clone();
+    let menu_shell = shell.clone();
+    let click_shell = shell.clone();
+    let close_shell = shell;
     let chip = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
@@ -454,7 +462,7 @@ fn chip(
         // tab's accent line, which states the same color at full strength.
         .child(status_marker(&summary, active))
         .child(div().flex_1().min_w(px(0.)).truncate().child(summary.title))
-        .child(close_control(state.clone(), id))
+        .child(close_control(close_shell, id))
         // The accent is a transparent overlay carrying only a top border, so it
         // follows the chip's rounded corners instead of poking past them the way a
         // full-width child rectangle would.
@@ -488,18 +496,19 @@ fn chip(
         // `Escape` reaches the panel as soon as it paints.
         .on_mouse_down(MouseButton::Right, move |_, window, cx| {
             cx.stop_propagation();
-            let focus = right_click_state.update(cx, |state, cx| state.open_tab_menu(id, cx));
+            let focus = right_click_shell.update(cx, |shell, cx| shell.open_tab_menu(id, cx));
             window.focus(&focus);
         })
         .on_click(move |_, window, cx| {
-            state.update(cx, |state, cx| {
-                state.activate_tab_id(id, cx);
-                state.focus_active_editor(window, cx);
+            click_shell.update(cx, |shell, cx| {
+                shell.activate_tab_id(id, cx);
+                let state = shell.state.clone();
+                state.update(cx, |state, cx| state.focus_active_editor(window, cx));
             });
         })
         .children(menu_open.then(|| {
             tab_menu(
-                menu_state,
+                menu_shell,
                 id,
                 menu_focus,
                 save_action,
@@ -672,7 +681,7 @@ fn save_state_tooltip(state: &RequestSaveState) -> String {
 /// field had focus: a text field's own `Cancel` binding would win against a
 /// root-level action.
 fn tab_menu(
-    state: Entity<AppState>,
+    shell: Entity<AppShell>,
     id: TabId,
     focus: Option<FocusHandle>,
     save_action: Option<TabSaveAction>,
@@ -680,13 +689,13 @@ fn tab_menu(
     can_close_to_left: bool,
     can_close_to_right: bool,
 ) -> AnyElement {
-    let close_state = state.clone();
-    let others_state = state.clone();
-    let left_state = state.clone();
-    let right_state = state.clone();
-    let save_state = state.clone();
-    let outside_state = state.clone();
-    let escape_state = state.clone();
+    let close_state = shell.clone();
+    let others_state = shell.clone();
+    let left_state = shell.clone();
+    let right_state = shell.clone();
+    let save_state = shell.clone();
+    let outside_state = shell.clone();
+    let escape_state = shell.clone();
 
     let panel = div()
         .id("tab-menu")
@@ -707,17 +716,19 @@ fn tab_menu(
         .on_click(|_, _, cx| cx.stop_propagation())
         .occlude()
         .on_mouse_down_out(move |_, window, cx| {
-            outside_state.update(cx, |state, cx| {
-                state.close_tab_menu(cx);
-                state.focus_active_editor(window, cx);
+            outside_state.update(cx, |shell, cx| {
+                shell.close_tab_menu(cx);
+                let state = shell.state.clone();
+                state.update(cx, |state, cx| state.focus_active_editor(window, cx));
             });
         })
         .on_key_down(move |event, window, cx| {
             if event.keystroke.key == "escape" {
                 cx.stop_propagation();
-                escape_state.update(cx, |state, cx| {
-                    state.close_tab_menu(cx);
-                    state.focus_active_editor(window, cx);
+                escape_state.update(cx, |shell, cx| {
+                    shell.close_tab_menu(cx);
+                    let state = shell.state.clone();
+                    state.update(cx, |state, cx| state.focus_active_editor(window, cx));
                 });
             }
         })
@@ -726,9 +737,10 @@ fn tab_menu(
             i18n::t(Key::CommonClose),
             false,
             move |_, window, cx| {
-                close_state.update(cx, |state, cx| {
-                    state.close_tab(id, cx);
-                    state.focus_active_editor(window, cx);
+                close_state.update(cx, |shell, cx| {
+                    shell.close_tab(id, cx);
+                    let state = shell.state.clone();
+                    state.update(cx, |state, cx| state.focus_active_editor(window, cx));
                 });
             },
         ))
@@ -742,9 +754,10 @@ fn tab_menu(
                 i18n::t(Key::TabMenuCloseOthers),
                 false,
                 move |_, window, cx| {
-                    others_state.update(cx, |state, cx| {
-                        state.close_other_tabs(id, cx);
-                        state.focus_active_editor(window, cx);
+                    others_state.update(cx, |shell, cx| {
+                        shell.close_other_tabs(id, cx);
+                        let state = shell.state.clone();
+                        state.update(cx, |state, cx| state.focus_active_editor(window, cx));
                     });
                 },
             )
@@ -760,9 +773,10 @@ fn tab_menu(
                 i18n::t(Key::TabMenuCloseLeft),
                 false,
                 move |_, window, cx| {
-                    left_state.update(cx, |state, cx| {
-                        state.close_tabs_to_the_left(id, cx);
-                        state.focus_active_editor(window, cx);
+                    left_state.update(cx, |shell, cx| {
+                        shell.close_tabs_to_the_left(id, cx);
+                        let state = shell.state.clone();
+                        state.update(cx, |state, cx| state.focus_active_editor(window, cx));
                     });
                 },
             )
@@ -778,9 +792,10 @@ fn tab_menu(
                 i18n::t(Key::TabMenuCloseRight),
                 false,
                 move |_, window, cx| {
-                    right_state.update(cx, |state, cx| {
-                        state.close_tabs_to_the_right(id, cx);
-                        state.focus_active_editor(window, cx);
+                    right_state.update(cx, |shell, cx| {
+                        shell.close_tabs_to_the_right(id, cx);
+                        let state = shell.state.clone();
+                        state.update(cx, |state, cx| state.focus_active_editor(window, cx));
                     });
                 },
             )
@@ -804,12 +819,15 @@ fn tab_menu(
                             label,
                             false,
                             move |_, window, cx| {
-                                save_state.update(cx, |state, cx| {
-                                    state.save_tab(id, cx);
+                                save_state.update(cx, |shell, cx| {
+                                    shell.save_tab(id, window, cx);
                                     // The dialog focuses its own name field; a write
                                     // leaves focus to the editor that was saved.
-                                    if !state.save_picker_open() {
-                                        state.focus_active_editor(window, cx);
+                                    if !shell.widgets().save_picker_open() {
+                                        let state = shell.state.clone();
+                                        state.update(cx, |state, cx| {
+                                            state.focus_active_editor(window, cx)
+                                        });
                                     }
                                 });
                             },
@@ -906,7 +924,7 @@ fn flare(fill: Rgba, left: bool) -> impl IntoElement {
 /// The per-chip close control. Every chip shows one and every one of them
 /// closes its chip; the click only stops there, so the chip underneath is not
 /// activated on the way past.
-fn close_control(state: Entity<AppState>, id: TabId) -> AnyElement {
+fn close_control(shell: Entity<AppShell>, id: TabId) -> AnyElement {
     div()
         .id(SharedString::from(format!("request-tab-close-{id}")))
         .debug_selector(|| "request-tab-close".to_owned())
@@ -937,16 +955,20 @@ fn close_control(state: Entity<AppState>, id: TabId) -> AnyElement {
         .on_click(move |_, _, cx| {
             // Closing must not also activate the chip underneath.
             cx.stop_propagation();
-            state.update(cx, |state, cx| state.close_tab(id, cx));
+            shell.update(cx, |shell, cx| shell.close_tab(id, cx));
         })
         .into_any_element()
 }
 
 /// Confirmation shown before closing a tab whose unsaved draft has content.
-pub(crate) fn close_confirmation_modal(state: Entity<AppState>, app: &AppState) -> AnyElement {
+pub(crate) fn close_confirmation_modal(
+    widgets: &ShellWidgets,
+    shell: Entity<AppShell>,
+    app: &AppState,
+) -> AnyElement {
     // A bulk close asks once for the whole range; a single close names the tab
     // whose draft would be lost.
-    let (heading, message) = match app.pending_close_range() {
+    let (heading, message) = match widgets.pending_close_range() {
         Some((total, discards)) => (
             i18n::msg(MessageKey::CloseTabsHeading, &[&total]),
             i18n::msg(MessageKey::CloseTabsMessage, &[&discards, &total]),
@@ -955,19 +977,20 @@ pub(crate) fn close_confirmation_modal(state: Entity<AppState>, app: &AppState) 
             i18n::t(Key::CloseTabHeading).to_owned(),
             i18n::msg(
                 MessageKey::CloseTabMessage,
-                &[&app.pending_close_title().unwrap_or_default()],
+                &[&app.pending_close_title(widgets).unwrap_or_default()],
             ),
         ),
     };
-    let dismiss_state = state.clone();
+    let dismiss_shell = shell.clone();
     let dismiss = std::rc::Rc::new(move |window: &mut Window, cx: &mut gpui::App| {
-        dismiss_state.update(cx, |state, cx| {
-            state.cancel_close(cx);
-            state.focus_active_editor(window, cx);
+        dismiss_shell.update(cx, |shell, cx| {
+            shell.cancel_close(cx);
+            let state = shell.state.clone();
+            state.update(cx, |state, cx| state.focus_active_editor(window, cx));
         });
     });
     let cancel = dismiss.clone();
-    let confirm_state = state;
+    let confirm_shell = shell;
 
     super::ui::modal(
         "close-confirmation",
@@ -999,7 +1022,7 @@ pub(crate) fn close_confirmation_modal(state: Entity<AppState>, app: &AppState) 
                 .text_color(theme::status::danger())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    confirm_state.update(cx, |state, cx| state.confirm_close(cx));
+                    confirm_shell.update(cx, |shell, cx| shell.confirm_close(cx));
                 }),
             ),
     )
@@ -1012,7 +1035,7 @@ pub(crate) fn close_confirmation_modal(state: Entity<AppState>, app: &AppState) 
 /// rendered size, one color, and the same band below the row's resize edge — so
 /// the two sets read as a single row of controls rather than as a text "+"
 /// beside a set of icons.
-fn add_control(state: Entity<AppState>) -> AnyElement {
+fn add_control(shell: Entity<AppShell>) -> AnyElement {
     div()
         .id("new-tab")
         .debug_selector(|| "new-tab".to_owned())
@@ -1035,10 +1058,7 @@ fn add_control(state: Entity<AppState>) -> AnyElement {
             .into()
         })
         .on_click(move |_, window, cx| {
-            state.update(cx, |state, cx| {
-                state.new_tab(cx);
-                state.focus_active_editor(window, cx);
-            });
+            shell.update(cx, |shell, cx| shell.new_tab(window, cx));
         })
         .child(
             svg()

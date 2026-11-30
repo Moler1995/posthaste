@@ -49,22 +49,27 @@ pub(crate) fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoElement {
+pub fn render(
+    state: Entity<AppState>,
+    widgets: &crate::shell_widgets::ShellWidgets,
+    app: &AppState,
+    cx: &App,
+) -> impl IntoElement {
+    let shell = widgets.shell.clone();
     let workspace = app.workspace();
     let history = app.history();
-    let collections_menu_focus = app.collections_menu_focus().cloned();
-    let collections_menu_open = app.collections_menu_open();
+    let collections_menu_focus = widgets.collections_menu_focus.clone();
+    let collections_menu_open = widgets.collections_menu_open();
     let importing = app.importing();
-    let curl_import_open = app.curl_import_open();
+    let curl_import_open = widgets.curl_import_open();
     let curl_import_has_text = app.curl_import_has_text();
-    let curl_import_name = app.curl_import_name().cloned();
-    let curl_import_request_name = app.curl_import_request_name().cloned();
-    let curl_import_text = app.curl_import_text().cloned();
+    let curl_import_name = widgets.curl_import_name().cloned();
+    let curl_import_request_name = widgets.curl_import_request_name().cloned();
+    let curl_import_text = widgets.curl_import_text().cloned();
     let curl_import_target = app.curl_import_target().map(str::to_owned);
     let curl_import_target_menu_open = app.curl_import_target_menu_open();
     // The brand row names the open workspace and opens its menu; the footer's
     // settings control carries the standing write failure.
-    let workspace_menu_focus = app.workspace_menu_focus().cloned();
     let settings_failed = app.prefs_error().is_some();
     let curl_import_collections: Vec<(String, String)> = workspace
         .collections
@@ -113,7 +118,7 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
     // a search hid them all.
     let collections_state = (show_collections && collection_count == 0).then(|| {
         if filter.is_empty() {
-            empty_collections_row(state.clone())
+            empty_collections_row(shell.clone())
         } else {
             no_matching_collections_row()
         }
@@ -151,9 +156,10 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
         navigation.history_count(),
         !show_history,
     );
-    let history_list = show_history.then(|| history_list(state.clone(), app, &navigation));
+    let history_list =
+        show_history.then(|| history_list(state.clone(), shell.clone(), app, &navigation));
 
-    let chip_state = state.clone();
+    let chip_shell = shell.clone();
     let chip_active = active_environment.is_some();
     // The variables chip belongs to the open request, so it shares its hue.
     let method_accent = theme::protocol_accent(app.draft_protocol(), app.draft_method());
@@ -169,7 +175,7 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
             .px(space::S8)
             .rounded(radius::CONTROL)
             .border_1()
-            .border_color(if app.variables_popover_open() {
+            .border_color(if widgets.variables_popover_open() {
                 method_accent
             } else {
                 theme::border::default()
@@ -181,7 +187,9 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
                 // The shell closes the popover on any click that reaches it;
                 // the chip toggles instead, so its click stays local.
                 cx.stop_propagation();
-                chip_state.update(cx, |state, cx| state.toggle_variables_popover(cx));
+                if let Some(shell) = chip_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.toggle_variables_popover(cx));
+                }
             })
             .child(
                 div()
@@ -245,7 +253,8 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
                 .h_full()
                 .child(workspace_menu::render(
                     state.clone(),
-                    workspace_menu_focus.as_ref(),
+                    widgets,
+                    shell.clone(),
                     cx,
                 )),
         );
@@ -258,6 +267,7 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
         let built = navigation.rows_built_counter();
         let list_rows = tree_rows.clone();
         let row_state = state.clone();
+        let list_shell = shell.clone();
         let list = uniform_list(
             "sidebar-tree-list",
             list_rows.len(),
@@ -270,18 +280,21 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
                 let selected_slug = app.shell().selected_collection();
                 let selected_request = app.opened_request();
                 let save_state = app.save_state();
-                let rename_input = app.rename_input();
-                let row_menu = app.row_menu();
-                let move_picker = app.move_picker();
-                let row_menu_focus = app.row_menu_focus();
-                let move_picker_focus = app.move_picker_focus();
+                let shell_view = list_shell.upgrade();
+                let widgets = shell_view.as_ref().map(|shell| shell.read(cx).widgets());
+                let rename_input = widgets.and_then(|widgets| widgets.rename_input());
+                let row_menu = widgets.and_then(|widgets| widgets.row_menu());
+                let move_picker = widgets.and_then(|widgets| widgets.move_picker());
+                let row_menu_focus = widgets.and_then(|widgets| widgets.row_menu_focus.as_ref());
+                let move_picker_focus =
+                    widgets.and_then(|widgets| widgets.move_picker_focus.as_ref());
                 let delete_tab_note = app.pending_delete_tab_note();
                 range
                     .filter_map(|index| {
                         let item = list_rows.item(index)?;
                         built.set(built.get() + 1);
                         let row = sidebar_tree_row(
-                            row_state.clone(),
+                            list_shell.clone(),
                             item,
                             selected_slug,
                             selected_request,
@@ -339,7 +352,7 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
             state.clone(),
             AppState::toggle_collections_collapsed,
             Some(collections_menu_control(
-                state.clone(),
+                shell.clone(),
                 collections_menu_open,
                 collections_menu_focus.as_ref(),
                 importing,
@@ -393,7 +406,7 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
             div()
                 .debug_selector(|| "sidebar-search".to_owned())
                 .flex_none()
-                .child(app.sidebar_search().clone()),
+                .child(widgets.sidebar_search.clone()),
         )
         .child(middle)
         // History is pinned above the environment footer: collapsed by
@@ -436,14 +449,14 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
                         // A long environment name truncates rather than pushing
                         // the settings control out of reach.
                         .child(div().flex_1().min_w(px(0.)).child(chip))
-                        .child(settings_control(state.clone(), settings_failed)),
+                        .child(settings_control(shell.clone(), settings_failed)),
                 ),
         )
 }
 
 /// The settings entry point in the sidebar footer: the same control the title
 /// bar used to carry, beside the environment chip.
-fn settings_control(state: Entity<AppState>, failed: bool) -> impl IntoElement {
+fn settings_control(shell: gpui::WeakEntity<super::AppShell>, failed: bool) -> impl IntoElement {
     div()
         .id("sidebar-settings")
         .debug_selector(|| "sidebar-settings".to_owned())
@@ -459,7 +472,9 @@ fn settings_control(state: Entity<AppState>, failed: bool) -> impl IntoElement {
         .hover(|style| style.bg(theme::interaction::hover_wash()))
         .active(|style| style.bg(theme::interaction::pressed_wash()))
         .on_click(move |_, window, cx| {
-            state.update(cx, |state, cx| state.open_settings(window, cx));
+            if let Some(shell) = shell.upgrade() {
+                shell.update(cx, |shell, cx| shell.open_settings(window, cx));
+            }
         })
         .child(
             svg()
@@ -491,10 +506,12 @@ fn settings_control(state: Entity<AppState>, failed: bool) -> impl IntoElement {
 /// instead, as it does for the save dialog.
 pub(crate) fn variables_popover(
     state: Entity<AppState>,
+    widgets: &crate::shell_widgets::ShellWidgets,
+    shell: Entity<crate::views::AppShell>,
     app: &AppState,
     window: &Window,
 ) -> Option<AnyElement> {
-    if !app.variables_popover_open() {
+    if !widgets.variables_popover_open() {
         return None;
     }
 
@@ -510,9 +527,9 @@ pub(crate) fn variables_popover(
     );
 
     let workspace = app.workspace();
-    let rename_input = app.rename_input();
-    let row_menu = app.row_menu().cloned();
-    let row_menu_focus = app.row_menu_focus().cloned();
+    let rename_input = widgets.rename_input();
+    let row_menu = widgets.row_menu();
+    let row_menu_focus = widgets.row_menu_focus.clone();
     let active_environment = app.active_environment();
     let filter = app.sidebar_filter().trim().to_lowercase();
     let matches = |values: &[&str]| matches_filter(&filter, values);
@@ -531,11 +548,12 @@ pub(crate) fn variables_popover(
         .map(|entry| {
             environment_row(
                 state.clone(),
+                shell.downgrade(),
                 entry,
                 active_environment,
                 workspace,
                 rename_input,
-                row_menu.as_ref(),
+                row_menu,
                 row_menu_focus.as_ref(),
                 accent,
             )
@@ -543,6 +561,7 @@ pub(crate) fn variables_popover(
         .collect();
 
     let new_environment_state = state.clone();
+    let new_environment_shell = shell.clone();
     let new_environment = div().flex().child(
         super::ui::ghost_button("environment-new", i18n::t(Key::SidebarNewEnvironment))
             .debug_selector(|| "environment-new".to_owned())
@@ -550,18 +569,22 @@ pub(crate) fn variables_popover(
             .px(space::S6)
             .text_role(type_role::MICRO)
             .text_color(accent)
-            .on_click(move |_, _, cx| {
-                new_environment_state.update(cx, |state, cx| {
+            .on_click(move |_, window, cx| {
+                let environment = new_environment_state.update(cx, |state, cx| {
                     let name = state.workspace().default_environment_name();
-                    if let Some(environment) = state.create_environment(cx, &name) {
-                        state.begin_rename(
+                    state.create_environment(cx, &name)
+                });
+                if let Some(environment) = environment {
+                    new_environment_shell.update(cx, |shell, cx| {
+                        shell.begin_rename(
                             RenameTarget::Environment {
                                 slug: environment.slug,
                             },
+                            window,
                             cx,
                         );
-                    }
-                });
+                    });
+                }
             }),
     );
 
@@ -666,16 +689,20 @@ pub(crate) fn variables_popover(
     let add_action = if show_environment {
         add_variable_button(
             "environment-add-variable",
-            app.environment_panel().clone(),
+            widgets.environment_panel.clone(),
             accent,
         )
     } else {
-        add_variable_button("defaults-add-variable", app.global_panel().clone(), accent)
+        add_variable_button(
+            "defaults-add-variable",
+            widgets.global_panel.clone(),
+            accent,
+        )
     };
     let panel: AnyElement = if show_environment {
-        app.environment_panel().clone().into_any_element()
+        widgets.environment_panel.clone().into_any_element()
     } else {
-        app.global_panel().clone().into_any_element()
+        widgets.global_panel.clone().into_any_element()
     };
 
     let table = div()
@@ -713,9 +740,9 @@ pub(crate) fn variables_popover(
                 .child(panel),
         );
 
-    let close_state = state.clone();
-    let next_focus_state = state.clone();
-    let previous_focus_state = state.clone();
+    let close_shell = shell.clone();
+    let next_focus_shell = shell.clone();
+    let previous_focus_shell = shell.clone();
     Some(
         div()
             .id("variables-popover")
@@ -723,15 +750,15 @@ pub(crate) fn variables_popover(
             .key_context("VariablesPanel")
             .on_action(
                 move |_: &FocusNextVariable, window: &mut Window, cx: &mut App| {
-                    next_focus_state.update(cx, |state, cx| {
-                        state.advance_variables_focus(1, window, cx);
+                    next_focus_shell.update(cx, |shell, cx| {
+                        shell.advance_variables_focus(1, window, cx);
                     });
                 },
             )
             .on_action(
                 move |_: &FocusPreviousVariable, window: &mut Window, cx: &mut App| {
-                    previous_focus_state.update(cx, |state, cx| {
-                        state.advance_variables_focus(-1, window, cx);
+                    previous_focus_shell.update(cx, |shell, cx| {
+                        shell.advance_variables_focus(-1, window, cx);
                     });
                 },
             )
@@ -773,8 +800,8 @@ pub(crate) fn variables_popover(
                         super::ui::icon_button("variables-popover-close", "×")
                             .debug_selector(|| "variables-popover-close".to_owned())
                             .on_click(move |_, _, cx| {
-                                close_state
-                                    .update(cx, |state, cx| state.close_variables_popover(cx));
+                                close_shell
+                                    .update(cx, |shell, cx| shell.close_variables_popover(cx));
                             }),
                     ),
             )
@@ -1038,6 +1065,7 @@ fn history_state_row(selector: &'static str, message: &'static str) -> Div {
 /// not list items: they replace the list.
 fn history_list(
     state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     app: &AppState,
     navigation: &NavigationModel,
 ) -> AnyElement {
@@ -1065,6 +1093,7 @@ fn history_list(
         let list_state = navigation.history_scroll();
         let built = navigation.rows_built_counter();
         let row_state = state.clone();
+        let list_shell = shell;
         section = section.child(
             list(list_state, move |index, _window, cx| {
                 let app = row_state.read(cx);
@@ -1083,6 +1112,7 @@ fn history_list(
                     .pb(space::S2)
                     .child(history_row(
                         row_state.clone(),
+                        list_shell.clone(),
                         entry,
                         row.linked_name.as_deref(),
                         app.selected_history() == Some(entry.id),
@@ -1102,6 +1132,7 @@ fn history_list(
 
 fn history_row(
     state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     entry: &HistoryEntry,
     linked_name: Option<&str>,
     selected: bool,
@@ -1113,7 +1144,7 @@ fn history_row(
     // The row is a hover group so its delete control appears only while the
     // pointer is on the row.
     let group = SharedString::from(id.clone());
-    let row_state = state.clone();
+    let row_shell = shell;
     let delete_state = state;
     let row_id = entry.id;
     let (label, color) = match &entry.outcome {
@@ -1180,7 +1211,9 @@ fn history_row(
         .cursor_pointer()
         .hover(move |style| style.bg(hovered))
         .on_click(move |_, _, cx| {
-            row_state.update(cx, |state, cx| state.select_history(row_id, cx));
+            if let Some(shell) = row_shell.upgrade() {
+                shell.update(cx, |shell, cx| shell.select_history(row_id, cx));
+            }
         })
         // The timestamp heads the row: it names the run, and the linked
         // request follows it as the quieter half of that title.
@@ -1397,7 +1430,11 @@ fn menu_dot() -> AnyElement {
 
 /// The trailing `⋮` control that opens a row's action menu. It stays visible so
 /// rename and delete are discoverable without hovering the row.
-fn row_menu_button(state: Entity<AppState>, id: SharedString, target: RowMenuTarget) -> AnyElement {
+fn row_menu_button(
+    shell: gpui::WeakEntity<super::AppShell>,
+    id: SharedString,
+    target: RowMenuTarget,
+) -> AnyElement {
     let selector = id.to_string();
     div()
         .id(id)
@@ -1424,9 +1461,11 @@ fn row_menu_button(state: Entity<AppState>, id: SharedString, target: RowMenuTar
         )
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            let focus = state.update(cx, |state, cx| state.toggle_row_menu(target.clone(), cx));
-            if let Some(focus) = focus {
-                window.focus(&focus);
+            if let Some(shell) = shell.upgrade() {
+                let focus = shell.update(cx, |shell, cx| shell.toggle_row_menu(target.clone(), cx));
+                if let Some(focus) = focus {
+                    window.focus(&focus);
+                }
             }
         })
         .into_any_element()
@@ -1439,14 +1478,14 @@ fn row_menu_button(state: Entity<AppState>, id: SharedString, target: RowMenuTar
 /// the one place that answers "how does a collection arrive": imported from a
 /// file, or created empty and renamed in place.
 fn collections_menu_control(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     menu_open: bool,
     menu_focus: Option<&FocusHandle>,
     importing: bool,
     available: bool,
     curl: Option<CurlImportPanel<'_>>,
 ) -> AnyElement {
-    let click_state = state.clone();
+    let click_shell = shell.clone();
     let button = div()
         .id("sidebar-new-collection")
         .debug_selector(|| "sidebar-new-collection".to_owned())
@@ -1462,9 +1501,11 @@ fn collections_menu_control(
         .active(|style| style.bg(theme::interaction::pressed_wash()))
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            let focus = click_state.update(cx, |state, cx| state.toggle_collections_menu(cx));
-            if let Some(focus) = focus {
-                window.focus(&focus);
+            if let Some(shell) = click_shell.upgrade() {
+                let focus = shell.update(cx, |shell, cx| shell.toggle_collections_menu(cx));
+                if let Some(focus) = focus {
+                    window.focus(&focus);
+                }
             }
         })
         .child(
@@ -1476,8 +1517,8 @@ fn collections_menu_control(
         );
 
     let menu =
-        menu_open.then(|| collections_menu_panel(state.clone(), menu_focus, importing, available));
-    let curl_panel = curl.map(|curl| curl_import_panel(state, curl, importing, available));
+        menu_open.then(|| collections_menu_panel(shell.clone(), menu_focus, importing, available));
+    let curl_panel = curl.map(|curl| curl_import_panel(shell, curl, importing, available));
 
     div()
         .relative()
@@ -1509,15 +1550,15 @@ struct CurlImportPanel<'a> {
 /// loaded; creating an empty collection stays available, so the menu keeps its
 /// height and the row still reads as the entry point.
 fn collections_menu_panel(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     focus: Option<&FocusHandle>,
     importing: bool,
     available: bool,
 ) -> AnyElement {
-    let new_state = state.clone();
-    let import_state = state.clone();
-    let curl_state = state.clone();
-    let escape_state = state.clone();
+    let new_shell = shell.clone();
+    let import_shell = shell.clone();
+    let curl_shell = shell.clone();
+    let escape_shell = shell;
     let import_enabled = available && !importing;
     let import_item = if import_enabled {
         menu_action(
@@ -1526,7 +1567,9 @@ fn collections_menu_panel(
             false,
             move |_, _, cx| {
                 cx.stop_propagation();
-                import_state.update(cx, |state, cx| state.choose_import_file(cx));
+                if let Some(shell) = import_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.choose_import_file(cx));
+                }
             },
         )
     } else {
@@ -1542,10 +1585,10 @@ fn collections_menu_panel(
             false,
             move |_, window, cx| {
                 cx.stop_propagation();
-                curl_state.update(cx, |state, cx| {
-                    let focus = state.open_curl_import(cx);
+                if let Some(shell) = curl_shell.upgrade() {
+                    let focus = shell.update(cx, |shell, cx| shell.open_curl_import(cx));
                     window.focus(&focus);
-                });
+                }
             },
         )
     } else {
@@ -1575,7 +1618,9 @@ fn collections_menu_panel(
         .on_key_down(move |event, _, cx| {
             if event.keystroke.key == "escape" {
                 cx.stop_propagation();
-                escape_state.update(cx, |state, cx| state.close_collections_menu(cx));
+                if let Some(shell) = escape_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.close_collections_menu(cx));
+                }
             }
         })
         .child(import_item)
@@ -1584,12 +1629,9 @@ fn collections_menu_panel(
             SharedString::from("collections-menu-new"),
             i18n::t(Key::SidebarNewCollection),
             false,
-            move |_, _, cx| {
+            move |_, window, cx| {
                 cx.stop_propagation();
-                new_state.update(cx, |state, cx| {
-                    state.close_collections_menu(cx);
-                    create_collection_action(state, cx);
-                });
+                create_collection_action(new_shell.clone(), window, cx);
             },
         ));
     let panel = match focus {
@@ -1604,16 +1646,16 @@ fn collections_menu_panel(
 /// Import is a button rather than Enter because the command editor needs
 /// newlines; the draft is kept when the panel closes, so Cancel is safe.
 fn curl_import_panel(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     view: CurlImportPanel<'_>,
     importing: bool,
     available: bool,
 ) -> AnyElement {
-    let submit_state = state.clone();
-    let cancel_state = state.clone();
-    let escape_state = state.clone();
-    let selector_state = state.clone();
-    let outside_state = state.clone();
+    let submit_shell = shell.clone();
+    let cancel_shell = shell.clone();
+    let escape_shell = shell.clone();
+    let selector_shell = shell.clone();
+    let outside_shell = shell.clone();
     let can_import = available && !importing && view.has_text;
     let target_label = view
         .target
@@ -1635,9 +1677,9 @@ fn curl_import_panel(
     if can_import {
         submit = submit.on_click(move |_, _, cx| {
             cx.stop_propagation();
-            submit_state.update(cx, |state, cx| {
-                state.import_curl_text(cx);
-            });
+            if let Some(shell) = submit_shell.upgrade() {
+                shell.update(cx, |shell, cx| shell.import_curl_text(cx));
+            }
         });
     } else {
         submit = submit.opacity(0.45).cursor_default();
@@ -1650,177 +1692,184 @@ fn curl_import_panel(
     .debug_selector(|| "curl-import-cancel".to_owned())
     .on_click(move |_, window, cx| {
         cx.stop_propagation();
-        cancel_state.update(cx, |state, cx| {
-            state.close_curl_import(cx);
-            state.focus_active_editor(window, cx);
-        });
+        if let Some(shell) = cancel_shell.upgrade() {
+            shell.update(cx, |shell, cx| {
+                shell.close_curl_import_and_focus_editor(window, cx)
+            });
+        }
     });
 
-    let panel = div()
-        .absolute()
-        .top(layout::ROW)
-        .right(px(0.))
-        .w(px(248.))
-        .id("curl-import-panel")
-        .debug_selector(|| "curl-import-panel".to_owned())
-        .key_context("CurlImport")
-        .p(space::S8)
-        .flex()
-        .flex_col()
-        .gap(space::S6)
-        .rounded(radius::OVERLAY)
-        .bg(theme::surface::overlay())
-        .border_1()
-        .border_color(theme::border::default())
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .occlude()
-        .on_mouse_down_out(move |event, _, cx| {
-            if event.button != MouseButton::Right {
-                return;
-            }
-            outside_state.update(cx, |state, cx| state.close_curl_import(cx));
-        })
-        .on_key_down(move |event, window, cx| {
-            if event.keystroke.key == "escape" {
-                cx.stop_propagation();
-                escape_state.update(cx, |state, cx| {
-                    if state.curl_import_target_menu_open() {
-                        state.close_curl_import_target_menu(cx);
-                    } else {
-                        state.close_curl_import(cx);
-                        state.focus_active_editor(window, cx);
-                    }
-                });
-            }
-        })
-        .child(
-            div()
-                .text_role(type_role::CONTROL)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text::primary())
-                .child(i18n::t(Key::SidebarFromCurl)),
-        )
-        .child(
-            div()
-                .text_role(type_role::MICRO)
-                .text_color(theme::text::tertiary())
-                .child(i18n::t(Key::SidebarCollections)),
-        )
-        .child(
-            div()
-                .id("curl-import-target")
-                .debug_selector(|| "curl-import-target".to_owned())
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(space::S6)
-                .h(layout::CONTROL)
-                .px(space::S12)
-                .rounded(radius::CONTROL)
-                .cursor_pointer()
-                .bg(theme::interaction::rest_wash())
-                .hover(|style| style.bg(theme::interaction::hover_wash()))
-                .active(|style| style.bg(theme::interaction::pressed_wash()))
-                .text_role(type_role::CONTROL)
-                .text_color(theme::text::primary())
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(target_label),
-                )
-                .child("▾")
-                .on_click(move |_, _, cx| {
+    let panel =
+        div()
+            .absolute()
+            .top(layout::ROW)
+            .right(px(0.))
+            .w(px(248.))
+            .id("curl-import-panel")
+            .debug_selector(|| "curl-import-panel".to_owned())
+            .key_context("CurlImport")
+            .p(space::S8)
+            .flex()
+            .flex_col()
+            .gap(space::S6)
+            .rounded(radius::OVERLAY)
+            .bg(theme::surface::overlay())
+            .border_1()
+            .border_color(theme::border::default())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .occlude()
+            .on_mouse_down_out(move |event, _, cx| {
+                if event.button != MouseButton::Right {
+                    return;
+                }
+                if let Some(shell) = outside_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.close_curl_import(cx));
+                }
+            })
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    selector_state.update(cx, |state, cx| state.toggle_curl_import_target_menu(cx));
-                }),
-        )
-        .children(
-            view.target_menu_open.then(|| {
-                curl_target_menu(state.clone(), &view.collections, view.target.as_deref())
-            }),
-        )
-        .children(view.target.is_none().then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(space::S6)
-                .child(
-                    div()
-                        .text_role(type_role::MICRO)
-                        .text_color(theme::text::tertiary())
-                        .child(i18n::t(Key::PlaceholderCollectionName)),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "curl-import-name".to_owned())
-                        .flex()
-                        .child(view.name.clone()),
-                )
-        }))
-        .child(
-            div()
-                .text_role(type_role::MICRO)
-                .text_color(theme::text::tertiary())
-                .child(i18n::t(Key::PlaceholderRequestName)),
-        )
-        .child(
-            div()
-                .debug_selector(|| "curl-import-request-name".to_owned())
-                .flex()
-                .child(view.request_name.clone()),
-        )
-        .child(
-            div()
-                .text_role(type_role::MICRO)
-                .text_color(theme::text::tertiary())
-                .child(i18n::t(Key::SidebarCommands)),
-        )
-        .child(
-            div()
-                .debug_selector(|| "curl-import-text".to_owned())
-                .h(px(150.))
-                .flex()
-                .flex_col()
-                .child(view.text.clone()),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(space::S8)
-                .child(
-                    div()
-                        .text_role(type_role::MICRO)
-                        .text_color(theme::text::tertiary())
-                        .child(i18n::t(Key::SidebarEscCloses)),
-                )
-                .child(div().flex().gap(space::S6).child(cancel).child(submit)),
-        );
+                    if let Some(shell) = escape_shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            if shell.state.read(cx).curl_import_target_menu_open() {
+                                shell.close_curl_import_target_menu(cx);
+                            } else {
+                                shell.close_curl_import_and_focus_editor(window, cx);
+                            }
+                        });
+                    }
+                }
+            })
+            .child(
+                div()
+                    .text_role(type_role::CONTROL)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text::primary())
+                    .child(i18n::t(Key::SidebarFromCurl)),
+            )
+            .child(
+                div()
+                    .text_role(type_role::MICRO)
+                    .text_color(theme::text::tertiary())
+                    .child(i18n::t(Key::SidebarCollections)),
+            )
+            .child(
+                div()
+                    .id("curl-import-target")
+                    .debug_selector(|| "curl-import-target".to_owned())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(space::S6)
+                    .h(layout::CONTROL)
+                    .px(space::S12)
+                    .rounded(radius::CONTROL)
+                    .cursor_pointer()
+                    .bg(theme::interaction::rest_wash())
+                    .hover(|style| style.bg(theme::interaction::hover_wash()))
+                    .active(|style| style.bg(theme::interaction::pressed_wash()))
+                    .text_role(type_role::CONTROL)
+                    .text_color(theme::text::primary())
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(target_label),
+                    )
+                    .child("▾")
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(shell) = selector_shell.upgrade() {
+                            shell.update(cx, |shell, cx| shell.toggle_curl_import_target_menu(cx));
+                        }
+                    }),
+            )
+            .children(view.target_menu_open.then(|| {
+                curl_target_menu(shell.clone(), &view.collections, view.target.as_deref())
+            }))
+            .children(view.target.is_none().then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::S6)
+                    .child(
+                        div()
+                            .text_role(type_role::MICRO)
+                            .text_color(theme::text::tertiary())
+                            .child(i18n::t(Key::PlaceholderCollectionName)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "curl-import-name".to_owned())
+                            .flex()
+                            .child(view.name.clone()),
+                    )
+            }))
+            .child(
+                div()
+                    .text_role(type_role::MICRO)
+                    .text_color(theme::text::tertiary())
+                    .child(i18n::t(Key::PlaceholderRequestName)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "curl-import-request-name".to_owned())
+                    .flex()
+                    .child(view.request_name.clone()),
+            )
+            .child(
+                div()
+                    .text_role(type_role::MICRO)
+                    .text_color(theme::text::tertiary())
+                    .child(i18n::t(Key::SidebarCommands)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "curl-import-text".to_owned())
+                    .h(px(150.))
+                    .flex()
+                    .flex_col()
+                    .child(view.text.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(space::S8)
+                    .child(
+                        div()
+                            .text_role(type_role::MICRO)
+                            .text_color(theme::text::tertiary())
+                            .child(i18n::t(Key::SidebarEscCloses)),
+                    )
+                    .child(div().flex().gap(space::S6).child(cancel).child(submit)),
+            );
 
     gpui::deferred(panel).with_priority(10).into_any_element()
 }
 
 /// The cURL panel's destination list: a new collection or one that exists.
 fn curl_target_menu(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     collections: &[(String, String)],
     selected: Option<&str>,
 ) -> AnyElement {
-    let new_state = state.clone();
+    let new_shell = shell.clone();
     let rows = std::iter::once(curl_target_row(
         SharedString::from("curl-import-target-new"),
         i18n::t(Key::SidebarNewCollection).to_owned(),
         selected.is_none(),
         move |_, _, cx| {
             cx.stop_propagation();
-            new_state.update(cx, |state, cx| state.set_curl_import_target(None, cx));
+            if let Some(shell) = new_shell.upgrade() {
+                shell.update(cx, |shell, cx| shell.set_curl_import_target(None, cx));
+            }
         },
     ))
     .chain(collections.iter().map(|(id, name)| {
-        let row_state = state.clone();
+        let row_shell = shell.clone();
         let target = Some(id.clone());
         curl_target_row(
             SharedString::from(format!("curl-import-target-{id}")),
@@ -1828,9 +1877,11 @@ fn curl_target_menu(
             selected == Some(id.as_str()),
             move |_, _, cx| {
                 cx.stop_propagation();
-                row_state.update(cx, |state, cx| {
-                    state.set_curl_import_target(target.clone(), cx);
-                });
+                if let Some(shell) = row_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.set_curl_import_target(target.clone(), cx);
+                    });
+                }
             },
         )
     }));
@@ -1895,8 +1946,12 @@ fn curl_target_row(
 ///
 /// The file is plain text, and headers and auth values can carry credentials,
 /// so the warning is stated before any path is chosen.
-pub(crate) fn export_confirm_modal(state: Entity<AppState>, app: &AppState) -> AnyElement {
-    let Some(slug) = app.export_target() else {
+pub(crate) fn export_confirm_modal(
+    widgets: &crate::shell_widgets::ShellWidgets,
+    shell: Entity<super::AppShell>,
+    app: &AppState,
+) -> AnyElement {
+    let Some(slug) = widgets.export_target() else {
         return div().into_any_element();
     };
     let name = app
@@ -1905,13 +1960,14 @@ pub(crate) fn export_confirm_modal(state: Entity<AppState>, app: &AppState) -> A
         .map(|entry| entry.collection.name.clone())
         .unwrap_or_else(|| slug.to_owned());
     let format = app.export_format();
-    let focus = app.export_focus().cloned();
+    let focus = widgets.export_focus.clone();
 
-    let dismiss_state = state.clone();
+    let dismiss_shell = shell.clone();
     let dismiss = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
-        dismiss_state.update(cx, |state, cx| {
-            state.cancel_export(cx);
-            state.focus_active_editor(window, cx);
+        dismiss_shell.update(cx, |shell, cx| {
+            shell.cancel_export(cx);
+            let state = shell.state.clone();
+            state.update(cx, |state, cx| state.focus_active_editor(window, cx));
         });
     });
     let cancel = dismiss.clone();
@@ -1931,7 +1987,7 @@ pub(crate) fn export_confirm_modal(state: Entity<AppState>, app: &AppState) -> A
         dialog = dialog.focus(&focus);
     }
 
-    let choose_state = state;
+    let choose_shell = shell;
     dialog
         .actions(
             div()
@@ -1955,7 +2011,7 @@ pub(crate) fn export_confirm_modal(state: Entity<AppState>, app: &AppState) -> A
                     .debug_selector(|| "export-choose-path".to_owned())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        choose_state.update(cx, |state, cx| state.choose_export_path(cx));
+                        choose_shell.update(cx, |shell, cx| shell.choose_export_path(cx));
                     }),
                 ),
         )
@@ -1963,14 +2019,14 @@ pub(crate) fn export_confirm_modal(state: Entity<AppState>, app: &AppState) -> A
 }
 
 fn row_menu_panel(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     target: RowMenuTarget,
     focus: Option<&FocusHandle>,
     items: Vec<AnyElement>,
 ) -> AnyElement {
-    let outside_state = state.clone();
+    let outside_shell = shell.clone();
     let outside_target = target.clone();
-    let escape_state = state;
+    let escape_shell = shell;
     let escape_target = target;
 
     let panel = div()
@@ -2002,21 +2058,26 @@ fn row_menu_panel(
             if event.button != MouseButton::Right {
                 return;
             }
-            outside_state.update(cx, |state, cx| {
-                if state.row_menu() == Some(&outside_target) {
-                    state.close_row_menu(cx);
-                }
-            });
+            if let Some(shell) = outside_shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    if shell.widgets().row_menu() == Some(&outside_target) {
+                        shell.close_row_menu(cx);
+                    }
+                });
+            }
         })
         .on_key_down(move |event, window, cx| {
             if event.keystroke.key == "escape" {
                 cx.stop_propagation();
-                escape_state.update(cx, |state, cx| {
-                    if state.row_menu() == Some(&escape_target) {
-                        state.close_row_menu(cx);
-                        state.focus_active_editor(window, cx);
-                    }
-                });
+                if let Some(shell) = escape_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        if shell.widgets().row_menu() == Some(&escape_target) {
+                            shell.close_row_menu(cx);
+                            let state = shell.state.clone();
+                            state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+                        }
+                    });
+                }
             }
         })
         .children(items);
@@ -2037,7 +2098,7 @@ fn row_menu_panel(
 /// moved inside itself. The item's current parent carries a marker while
 /// remaining clickable: choosing it closes the picker without a write.
 fn move_picker_panel(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     target: &MoveTarget,
     workspace: &WorkspaceState,
     focus: Option<&FocusHandle>,
@@ -2067,7 +2128,7 @@ fn move_picker_panel(
         let slug = entry.collection.id.as_str();
         let source = target.slug() == slug;
         rows.push(move_collection_row(
-            state.clone(),
+            shell.clone(),
             slug,
             &entry.collection.name,
             source,
@@ -2075,7 +2136,7 @@ fn move_picker_panel(
         ));
         push_move_destinations(
             &mut rows,
-            &state,
+            &shell,
             slug,
             entry,
             None,
@@ -2085,7 +2146,7 @@ fn move_picker_panel(
         );
     }
 
-    let escape_state = state;
+    let escape_shell = shell;
     let panel = div()
         .absolute()
         .top(layout::ROW)
@@ -2111,10 +2172,13 @@ fn move_picker_panel(
         .on_key_down(move |event, window, cx| {
             if event.keystroke.key == "escape" {
                 cx.stop_propagation();
-                escape_state.update(cx, |state, cx| {
-                    state.close_move_picker(cx);
-                    state.focus_active_editor(window, cx);
-                });
+                if let Some(shell) = escape_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.close_move_picker(cx);
+                        let state = shell.state.clone();
+                        state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+                    });
+                }
             }
         })
         .child(
@@ -2138,7 +2202,7 @@ fn move_picker_panel(
 /// One collection heading in the picker. Choosing it moves the item to that
 /// collection's root; the source collection keeps the `move-root` selector.
 fn move_collection_row(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     slug: &str,
     name: &str,
     source: bool,
@@ -2149,7 +2213,7 @@ fn move_collection_row(
     } else {
         format!("move-{slug}-root")
     };
-    let row_state = state;
+    let row_shell = shell;
     let destination = MoveDestination::new(slug, None);
     let label = name.to_owned();
 
@@ -2168,9 +2232,11 @@ fn move_collection_row(
         .hover(|style| style.bg(theme::interaction::hover_wash()))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            row_state.update(cx, |state, cx| {
-                state.confirm_move(destination.clone(), cx);
-            });
+            if let Some(shell) = row_shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.confirm_move(destination.clone(), cx);
+                });
+            }
         })
         .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(label))
         .children(current.then(move_current_marker))
@@ -2181,7 +2247,7 @@ fn move_collection_row(
 #[allow(clippy::too_many_arguments)]
 fn push_move_destinations(
     rows: &mut Vec<AnyElement>,
-    state: &Entity<AppState>,
+    shell: &gpui::WeakEntity<super::AppShell>,
     slug: &str,
     entry: &posthaste_core::storage::LoadedCollection,
     parent: Option<FolderId>,
@@ -2194,7 +2260,7 @@ fn push_move_destinations(
             continue;
         }
         rows.push(move_destination_row(
-            state.clone(),
+            shell.clone(),
             slug,
             folder.id,
             &folder.name,
@@ -2203,7 +2269,7 @@ fn push_move_destinations(
         ));
         push_move_destinations(
             rows,
-            state,
+            shell,
             slug,
             entry,
             Some(folder.id),
@@ -2216,7 +2282,7 @@ fn push_move_destinations(
 
 /// One folder destination in the picker.
 fn move_destination_row(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     slug: &str,
     folder: FolderId,
     label: &str,
@@ -2225,7 +2291,7 @@ fn move_destination_row(
 ) -> AnyElement {
     let selector = format!("move-{folder}");
     let rails = tree_rails(&selector, depth, theme::border::default());
-    let row_state = state;
+    let row_shell = shell;
     let destination = MoveDestination::new(slug, Some(folder));
     let label = label.to_owned();
 
@@ -2246,9 +2312,11 @@ fn move_destination_row(
         .hover(|style| style.bg(theme::interaction::hover_wash()))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            row_state.update(cx, |state, cx| {
-                state.confirm_move(destination.clone(), cx);
-            });
+            if let Some(shell) = row_shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.confirm_move(destination.clone(), cx);
+                });
+            }
         })
         .child(
             div()
@@ -2363,7 +2431,7 @@ fn rename_error_panel(message: String) -> AnyElement {
 /// closure stays free of tree lookups.
 #[allow(clippy::too_many_arguments)]
 fn sidebar_tree_row(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     item: &SidebarItem,
     selected_slug: Option<&str>,
     selected_request: Option<RequestId>,
@@ -2383,7 +2451,7 @@ fn sidebar_tree_row(
             request_count,
             expanded,
         } => collection_row(
-            state,
+            shell,
             slug,
             name,
             *request_count,
@@ -2396,7 +2464,7 @@ fn sidebar_tree_row(
             delete_tab_note,
         ),
         SidebarItem::Folder { slug, folder } => folder_row(
-            state,
+            shell,
             slug,
             folder,
             workspace,
@@ -2408,7 +2476,7 @@ fn sidebar_tree_row(
             delete_tab_note,
         ),
         SidebarItem::Request { slug, request } => request_row(
-            state,
+            shell,
             slug,
             request,
             selected_request == Some(request.id),
@@ -2421,14 +2489,14 @@ fn sidebar_tree_row(
             move_picker_focus,
             delete_tab_note,
         ),
-        SidebarItem::EmptyRequests { slug } => empty_requests_row(state, slug.clone()),
-        SidebarItem::EmptyFolder { slug, id, depth } => empty_folder_row(state, slug, *id, *depth),
+        SidebarItem::EmptyRequests { slug } => empty_requests_row(shell, slug.clone()),
+        SidebarItem::EmptyFolder { slug, id, depth } => empty_folder_row(shell, slug, *id, *depth),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collection_row(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     collection_slug: &str,
     collection_name: &str,
     request_count: usize,
@@ -2448,15 +2516,15 @@ fn collection_row(
 
     let id = format!("collection-row-{slug}");
     let selector = id.clone();
-    let row_state = state.clone();
+    let row_weak = shell.clone();
     let row_slug = slug.clone();
     let menu_target = RowMenuTarget::Collection { slug: slug.clone() };
     let menu_open = row_menu == Some(&menu_target);
-    let right_click_state = state.clone();
+    let right_click_shell = shell.clone();
     let right_click_target = menu_target.clone();
 
     let chevron_selector = format!("collection-toggle-{slug}");
-    let toggle_state = state.clone();
+    let toggle_shell = shell.clone();
     let toggle_slug = slug.clone();
     let chevron = chevron_button(
         SharedString::from(chevron_selector),
@@ -2464,9 +2532,11 @@ fn collection_row(
         theme::text::secondary(),
         move |_, _, cx| {
             cx.stop_propagation();
-            toggle_state.update(cx, |state, cx| {
-                state.toggle_collection_expanded(toggle_slug.clone(), cx);
-            });
+            if let Some(shell) = toggle_shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.toggle_collection_expanded(toggle_slug.clone(), cx);
+                });
+            }
         },
     );
 
@@ -2493,21 +2563,21 @@ fn collection_row(
             .into_any_element()
     };
 
-    let begin_state = state.clone();
+    let begin_shell = shell.clone();
     let begin_slug = slug.clone();
-    let delete_state = state.clone();
+    let delete_shell = shell.clone();
     let delete_slug = slug.clone();
-    let create_state = state.clone();
+    let create_shell = shell.clone();
     let create_slug = slug.clone();
-    let folder_state = state.clone();
+    let folder_shell = shell.clone();
     let folder_slug = slug.clone();
-    let export_state = state.clone();
+    let export_shell = shell.clone();
     let export_slug = slug.clone();
-    let postman_state = state.clone();
+    let postman_shell = shell.clone();
     let postman_slug = slug.clone();
 
     let menu_button = row_menu_button(
-        state.clone(),
+        shell.clone(),
         SharedString::from(format!("row-menu-collection-{slug}")),
         RowMenuTarget::Collection { slug: slug.clone() },
     );
@@ -2517,28 +2587,31 @@ fn collection_row(
             SharedString::from(format!("new-request-{slug}")),
             i18n::t(Key::ActionNewRequest),
             false,
-            create_request_action(create_state, create_slug, None),
+            create_request_action(create_shell, create_slug, None),
         ),
         menu_action(
             SharedString::from(format!("new-folder-{slug}")),
             i18n::t(Key::SidebarNewFolder),
             false,
-            create_folder_action(folder_state, folder_slug, None),
+            create_folder_action(folder_shell, folder_slug, None),
         ),
         menu_action(
             SharedString::from(format!("rename-collection-{slug}")),
             i18n::t(Key::SidebarRename),
             false,
-            move |_, _, cx| {
+            move |_, window, cx| {
                 cx.stop_propagation();
-                begin_state.update(cx, |state, cx| {
-                    state.begin_rename(
-                        RenameTarget::Collection {
-                            slug: begin_slug.clone(),
-                        },
-                        cx,
-                    );
-                });
+                if let Some(shell) = begin_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.begin_rename(
+                            RenameTarget::Collection {
+                                slug: begin_slug.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
             },
         ),
         // The confirmation panel, not this item, opens the save dialog: the
@@ -2549,10 +2622,12 @@ fn collection_row(
             false,
             move |_, window, cx| {
                 cx.stop_propagation();
-                let focus = export_state.update(cx, |state, cx| {
-                    state.begin_export(export_slug.clone(), ExportFormat::PosthasteBundle, cx)
-                });
-                window.focus(&focus);
+                if let Some(shell) = export_shell.upgrade() {
+                    let focus = shell.update(cx, |shell, cx| {
+                        shell.begin_export(export_slug.clone(), ExportFormat::PosthasteBundle, cx)
+                    });
+                    window.focus(&focus);
+                }
             },
         ),
         menu_action(
@@ -2561,10 +2636,16 @@ fn collection_row(
             false,
             move |_, window, cx| {
                 cx.stop_propagation();
-                let focus = postman_state.update(cx, |state, cx| {
-                    state.begin_export(postman_slug.clone(), ExportFormat::PostmanCollection, cx)
-                });
-                window.focus(&focus);
+                if let Some(shell) = postman_shell.upgrade() {
+                    let focus = shell.update(cx, |shell, cx| {
+                        shell.begin_export(
+                            postman_slug.clone(),
+                            ExportFormat::PostmanCollection,
+                            cx,
+                        )
+                    });
+                    window.focus(&focus);
+                }
             },
         ),
         menu_separator(),
@@ -2574,26 +2655,28 @@ fn collection_row(
             true,
             move |_, _, cx| {
                 cx.stop_propagation();
-                delete_state.update(cx, |state, cx| {
-                    state.request_delete(
-                        DeleteTarget::Collection {
-                            slug: delete_slug.clone(),
-                        },
-                        cx,
-                    );
-                });
+                if let Some(shell) = delete_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.request_delete(
+                            DeleteTarget::Collection {
+                                slug: delete_slug.clone(),
+                            },
+                            cx,
+                        );
+                    });
+                }
             },
         ),
     ];
 
     let menu = menu_open
-        .then(|| row_menu_panel(state.clone(), menu_target.clone(), row_menu_focus, items));
+        .then(|| row_menu_panel(shell.clone(), menu_target.clone(), row_menu_focus, items));
 
     let hint = (renaming && rename_error.is_none()).then(rename_hint);
     let confirmation = deleting
         .then(|| {
             delete_confirmation(
-                state.clone(),
+                shell.clone(),
                 i18n::msg(MessageKey::DeleteNamed, &[&name]),
                 delete_tab_note,
             )
@@ -2613,16 +2696,21 @@ fn collection_row(
             if !row_toggles {
                 return;
             }
-            row_state.update(cx, |state, cx| {
-                state.toggle_collection_row(cx, row_slug.clone());
-            });
+            if let Some(shell) = row_weak.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.toggle_collection_row(row_slug.clone(), cx);
+                });
+            }
         })
         // Right-click opens the same action menu without touching expansion or
         // the selected request.
         .on_mouse_down(MouseButton::Right, move |_, window, cx| {
             cx.stop_propagation();
-            let focus = right_click_state.update(cx, |state, cx| {
-                state.open_row_menu(right_click_target.clone(), cx)
+            let Some(shell) = right_click_shell.upgrade() else {
+                return;
+            };
+            let focus = shell.update(cx, |shell, cx| {
+                shell.open_row_menu(right_click_target.clone(), cx)
             });
             window.focus(&focus);
         })
@@ -2650,7 +2738,7 @@ fn collection_row(
 /// and leaves the selected request and the request pane untouched.
 #[allow(clippy::too_many_arguments)]
 fn folder_row(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     slug: &str,
     folder: &NavFolder,
     workspace: &WorkspaceState,
@@ -2679,14 +2767,14 @@ fn folder_row(
 
     let selector = format!("folder-row-{id}");
     let toggle_selector = format!("folder-toggle-{id}");
-    let toggle_state = state.clone();
-    let row_state = state.clone();
+    let toggle_weak = shell.clone();
+    let row_weak = shell.clone();
     let menu_target = RowMenuTarget::Folder {
         slug: slug.to_owned(),
         id,
     };
     let menu_open = row_menu == Some(&menu_target);
-    let right_click_state = state.clone();
+    let right_click_shell = shell.clone();
     let right_click_target = menu_target.clone();
 
     let chevron = chevron_button(
@@ -2695,9 +2783,11 @@ fn folder_row(
         theme::text::secondary(),
         move |_, _, cx| {
             cx.stop_propagation();
-            toggle_state.update(cx, |state, cx| {
-                state.toggle_folder_expanded(id, cx);
-            });
+            if let Some(shell) = toggle_weak.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.toggle_folder_expanded(id, cx);
+                });
+            }
         },
     );
 
@@ -2722,21 +2812,21 @@ fn folder_row(
             .into_any_element()
     };
 
-    let begin_state = state.clone();
+    let begin_shell = shell.clone();
     let begin_slug = slug.to_owned();
-    let delete_state = state.clone();
+    let delete_shell = shell.clone();
     let delete_slug = slug.to_owned();
-    let create_state = state.clone();
+    let create_shell = shell.clone();
     let create_slug = slug.to_owned();
-    let new_folder_state = state.clone();
+    let new_folder_shell = shell.clone();
     let new_folder_slug = slug.to_owned();
-    let move_state = state.clone();
+    let move_shell = shell.clone();
     let move_slug = slug.to_owned();
-    let duplicate_state = state.clone();
+    let duplicate_shell = shell.clone();
     let duplicate_slug = slug.to_owned();
 
     let menu_button = row_menu_button(
-        state.clone(),
+        shell.clone(),
         SharedString::from(format!("row-menu-folder-{id}")),
         RowMenuTarget::Folder {
             slug: slug.to_owned(),
@@ -2749,13 +2839,13 @@ fn folder_row(
             SharedString::from(format!("new-request-in-{id}")),
             i18n::t(Key::ActionNewRequest),
             false,
-            create_request_action(create_state, create_slug, Some(id)),
+            create_request_action(create_shell, create_slug, Some(id)),
         ),
         menu_action(
             SharedString::from(format!("new-folder-in-{id}")),
             i18n::t(Key::SidebarNewFolder),
             false,
-            create_folder_action(new_folder_state, new_folder_slug, Some(id)),
+            create_folder_action(new_folder_shell, new_folder_slug, Some(id)),
         ),
         menu_action(
             SharedString::from(format!("duplicate-folder-{id}")),
@@ -2763,9 +2853,11 @@ fn folder_row(
             false,
             move |_, _, cx| {
                 cx.stop_propagation();
-                duplicate_state.update(cx, |state, cx| {
-                    state.duplicate_folder(&duplicate_slug, id, cx);
-                });
+                if let Some(shell) = duplicate_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.duplicate_folder(&duplicate_slug, id, cx);
+                    });
+                }
             },
         ),
         menu_action(
@@ -2774,33 +2866,38 @@ fn folder_row(
             false,
             move |_, window, cx| {
                 cx.stop_propagation();
-                let focus = move_state.update(cx, |state, cx| {
-                    state.open_move_picker(
-                        MoveTarget::Folder {
-                            slug: move_slug.clone(),
-                            id,
-                        },
-                        cx,
-                    )
-                });
-                window.focus(&focus);
+                if let Some(shell) = move_shell.upgrade() {
+                    let focus = shell.update(cx, |shell, cx| {
+                        shell.open_move_picker(
+                            MoveTarget::Folder {
+                                slug: move_slug.clone(),
+                                id,
+                            },
+                            cx,
+                        )
+                    });
+                    window.focus(&focus);
+                }
             },
         ),
         menu_action(
             SharedString::from(format!("rename-folder-{id}")),
             i18n::t(Key::SidebarRename),
             false,
-            move |_, _, cx| {
+            move |_, window, cx| {
                 cx.stop_propagation();
-                begin_state.update(cx, |state, cx| {
-                    state.begin_rename(
-                        RenameTarget::Folder {
-                            slug: begin_slug.clone(),
-                            id,
-                        },
-                        cx,
-                    );
-                });
+                if let Some(shell) = begin_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.begin_rename(
+                            RenameTarget::Folder {
+                                slug: begin_slug.clone(),
+                                id,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
             },
         ),
         menu_separator(),
@@ -2810,28 +2907,30 @@ fn folder_row(
             true,
             move |_, _, cx| {
                 cx.stop_propagation();
-                delete_state.update(cx, |state, cx| {
-                    state.request_delete(
-                        DeleteTarget::Folder {
-                            slug: delete_slug.clone(),
-                            id,
-                        },
-                        cx,
-                    );
-                });
+                if let Some(shell) = delete_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.request_delete(
+                            DeleteTarget::Folder {
+                                slug: delete_slug.clone(),
+                                id,
+                            },
+                            cx,
+                        );
+                    });
+                }
             },
         ),
     ];
 
     let menu = menu_open
-        .then(|| row_menu_panel(state.clone(), menu_target.clone(), row_menu_focus, items));
+        .then(|| row_menu_panel(shell.clone(), menu_target.clone(), row_menu_focus, items));
 
     let move_target = MoveTarget::Folder {
         slug: slug.to_owned(),
         id,
     };
     let move_picker = (move_picker == Some(&move_target))
-        .then(|| move_picker_panel(state.clone(), &move_target, workspace, move_picker_focus));
+        .then(|| move_picker_panel(shell.clone(), &move_target, workspace, move_picker_focus));
 
     let hint = (renaming && rename_error.is_none()).then(rename_hint);
     let confirmation = deleting.then(|| {
@@ -2847,7 +2946,7 @@ fn folder_row(
             .unwrap_or_else(|| i18n::msg(MessageKey::DeleteNamed, &[&name]));
         anchored_row_overlay(
             "delete-confirm-popover",
-            delete_confirmation(state.clone(), message, delete_tab_note),
+            delete_confirmation(shell.clone(), message, delete_tab_note),
         )
     });
     let error = rename_error.map(rename_error_panel);
@@ -2865,15 +2964,20 @@ fn folder_row(
             if !row_toggles {
                 return;
             }
-            row_state.update(cx, |state, cx| {
-                state.toggle_folder_expanded(id, cx);
-            });
+            if let Some(shell) = row_weak.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    shell.toggle_folder_expanded(id, cx);
+                });
+            }
         })
         // Right-click opens the same action menu without toggling the branch.
         .on_mouse_down(MouseButton::Right, move |_, window, cx| {
             cx.stop_propagation();
-            let focus = right_click_state.update(cx, |state, cx| {
-                state.open_row_menu(right_click_target.clone(), cx)
+            let Some(shell) = right_click_shell.upgrade() else {
+                return;
+            };
+            let focus = shell.update(cx, |shell, cx| {
+                shell.open_row_menu(right_click_target.clone(), cx)
             });
             window.focus(&focus);
         })
@@ -2914,53 +3018,73 @@ pub(crate) fn cascade_delete_message(name: &str, folders: usize, requests: usize
 }
 
 /// Creates a default-named collection and starts its rename. Shared by the
-/// header's plus button and the empty-collections row so both create exactly
-/// the same thing.
-pub(super) fn create_collection_action(state: &mut AppState, cx: &mut gpui::Context<AppState>) {
-    // The menu item that calls this lives in the Collections header's menu,
-    // which would otherwise stay open over the new row and its rename. The
-    // empty-state and welcome callers have no menu open, so this is a no-op
-    // for them.
-    state.close_collections_menu(cx);
-    let name = state.workspace().default_collection_name();
-    if let Some(collection) = state.create_collection(cx, &name) {
-        state.begin_rename(
-            RenameTarget::Collection {
-                slug: collection.id,
-            },
-            cx,
-        );
-    }
+/// header's plus button, the empty-collections row, and the welcome pane so
+/// all three create exactly the same thing.
+pub(super) fn create_collection_action(
+    shell: gpui::WeakEntity<super::AppShell>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    let Some(shell) = shell.upgrade() else {
+        return;
+    };
+    shell.update(cx, |shell, cx| {
+        // The menu item that calls this lives in the Collections header's
+        // menu, which would otherwise stay open over the new row and its
+        // rename. The empty-state and welcome callers have no menu open, so
+        // this is a no-op for them.
+        shell.close_collections_menu(cx);
+        let state = shell.state.clone();
+        let name = state.read(cx).workspace().default_collection_name();
+        let created = state.update(cx, |state, cx| state.create_collection(cx, &name));
+        if let Some(collection) = created {
+            shell.begin_rename(
+                RenameTarget::Collection {
+                    slug: collection.id,
+                },
+                window,
+                cx,
+            );
+        }
+    });
 }
 
 /// Creates a request in `folder_id` (or the collection root), selects it, and
 /// starts its rename.
 fn create_request_action(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     slug: String,
     folder_id: Option<FolderId>,
 ) -> impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static {
-    move |_, _, cx| {
+    move |_, window, cx| {
         cx.stop_propagation();
-        state.update(cx, |state, cx| {
-            state.create_request_in(cx, &slug, folder_id, "New Request");
-        });
+        if let Some(shell) = shell.upgrade() {
+            shell.update(cx, |shell, cx| {
+                shell.create_request_in(&slug, folder_id, "New Request", window, cx)
+            });
+        }
     }
 }
 
 /// Creates a folder under `parent_id` (or the collection root) and starts its
 /// rename.
 fn create_folder_action(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     slug: String,
     parent_id: Option<FolderId>,
 ) -> impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static {
-    move |_, _, cx| {
+    move |_, window, cx| {
         cx.stop_propagation();
-        state.update(cx, |state, cx| {
-            let name = state.workspace().default_folder_name(&slug, parent_id);
-            state.create_folder(cx, &slug, parent_id, &name);
-        });
+        if let Some(shell) = shell.upgrade() {
+            shell.update(cx, |shell, cx| {
+                let name = shell
+                    .state
+                    .read(cx)
+                    .workspace()
+                    .default_folder_name(&slug, parent_id);
+                shell.create_folder(&slug, parent_id, &name, window, cx);
+            });
+        }
     }
 }
 
@@ -2997,8 +3121,9 @@ fn tree_rails(row_selector: &str, depth: usize, color: gpui::Rgba) -> Vec<AnyEle
 /// The label and its two actions are stacked rather than set on one line: the
 /// sidebar leaves 232px between paddings, and label plus both buttons do not
 /// fit, so a single row clipped the last button's label.
-fn empty_collections_row(state: Entity<AppState>) -> AnyElement {
-    let import_state = state.clone();
+fn empty_collections_row(shell: gpui::WeakEntity<super::AppShell>) -> AnyElement {
+    let import_shell = shell.clone();
+    let new_shell = shell.clone();
     div()
         .debug_selector(|| "collections-empty".to_owned())
         .flex()
@@ -3028,7 +3153,9 @@ fn empty_collections_row(state: Entity<AppState>) -> AnyElement {
                     .px(space::S8)
                     .text_role(type_role::MICRO)
                     .on_click(move |_, _, cx| {
-                        import_state.update(cx, |state, cx| state.choose_import_file(cx));
+                        if let Some(shell) = import_shell.upgrade() {
+                            shell.update(cx, |shell, cx| shell.choose_import_file(cx));
+                        }
                     }),
                 )
                 .child(
@@ -3040,8 +3167,8 @@ fn empty_collections_row(state: Entity<AppState>) -> AnyElement {
                     .h(px(24.))
                     .px(space::S8)
                     .text_role(type_role::MICRO)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, create_collection_action);
+                    .on_click(move |_, window, cx| {
+                        create_collection_action(new_shell.clone(), window, cx);
                     }),
                 ),
         )
@@ -3064,9 +3191,9 @@ fn no_matching_collections_row() -> AnyElement {
 }
 
 /// The muted child row shown when an expanded collection has no requests.
-fn empty_requests_row(state: Entity<AppState>, slug: String) -> AnyElement {
+fn empty_requests_row(shell: gpui::WeakEntity<super::AppShell>, slug: String) -> AnyElement {
     let selector = format!("empty-requests-{slug}");
-    let action_state = state.clone();
+    let action_shell = shell;
     let action_slug = slug.clone();
     let action_selector = format!("empty-new-request-{slug}");
     div()
@@ -3094,7 +3221,7 @@ fn empty_requests_row(state: Entity<AppState>, slug: String) -> AnyElement {
             .h(px(24.))
             .px(space::S8)
             .text_role(type_role::MICRO)
-            .on_click(create_request_action(action_state, action_slug, None)),
+            .on_click(create_request_action(action_shell, action_slug, None)),
         )
         .into_any_element()
 }
@@ -3102,10 +3229,15 @@ fn empty_requests_row(state: Entity<AppState>, slug: String) -> AnyElement {
 /// The muted child row shown when an expanded folder has no child folder and
 /// no request. `depth` is the row's own depth, so it indents like the child
 /// rows that would otherwise sit beneath the folder.
-fn empty_folder_row(state: Entity<AppState>, slug: &str, id: FolderId, depth: usize) -> AnyElement {
+fn empty_folder_row(
+    shell: gpui::WeakEntity<super::AppShell>,
+    slug: &str,
+    id: FolderId,
+    depth: usize,
+) -> AnyElement {
     let selector = format!("empty-folder-{slug}-{id}");
     let action_selector = format!("empty-folder-new-request-{slug}-{id}");
-    let action_state = state.clone();
+    let action_shell = shell;
     let action_slug = slug.to_owned();
     div()
         .flex()
@@ -3135,14 +3267,14 @@ fn empty_folder_row(state: Entity<AppState>, slug: &str, id: FolderId, depth: us
             .h(px(24.))
             .px(space::S8)
             .text_role(type_role::MICRO)
-            .on_click(create_request_action(action_state, action_slug, Some(id))),
+            .on_click(create_request_action(action_shell, action_slug, Some(id))),
         )
         .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn request_row(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     slug: &str,
     request: &NavRequest,
     selected: bool,
@@ -3173,7 +3305,7 @@ fn request_row(
     let selector = format!("request-row-{id}");
     let method_selector = format!("request-method-{id}");
     let name_selector = format!("request-name-{id}");
-    let row_state = state.clone();
+    let row_weak = shell.clone();
     let row_slug = slug.to_owned();
     let row_id = id;
     let menu_target = RowMenuTarget::Request {
@@ -3181,7 +3313,7 @@ fn request_row(
         id,
     };
     let menu_open = row_menu == Some(&menu_target);
-    let right_click_state = state.clone();
+    let right_click_shell = shell.clone();
     let right_click_target = menu_target.clone();
 
     let label: AnyElement = if renaming {
@@ -3224,17 +3356,17 @@ fn request_row(
         None => marker,
     };
 
-    let begin_state = state.clone();
+    let begin_shell = shell.clone();
     let begin_slug = slug.to_owned();
-    let delete_state = state.clone();
+    let delete_shell = shell.clone();
     let delete_slug = slug.to_owned();
-    let move_state = state.clone();
+    let move_shell = shell.clone();
     let move_slug = slug.to_owned();
-    let duplicate_state = state.clone();
+    let duplicate_shell = shell.clone();
     let duplicate_slug = slug.to_owned();
 
     let menu_button = row_menu_button(
-        state.clone(),
+        shell.clone(),
         SharedString::from(format!("row-menu-request-{slug}-{id}")),
         RowMenuTarget::Request {
             slug: slug.to_owned(),
@@ -3249,9 +3381,11 @@ fn request_row(
             false,
             move |_, _, cx| {
                 cx.stop_propagation();
-                duplicate_state.update(cx, |state, cx| {
-                    state.duplicate_request(&duplicate_slug, id, cx);
-                });
+                if let Some(shell) = duplicate_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.duplicate_request(&duplicate_slug, id, cx);
+                    });
+                }
             },
         ),
         menu_action(
@@ -3260,33 +3394,38 @@ fn request_row(
             false,
             move |_, window, cx| {
                 cx.stop_propagation();
-                let focus = move_state.update(cx, |state, cx| {
-                    state.open_move_picker(
-                        MoveTarget::Request {
-                            slug: move_slug.clone(),
-                            id,
-                        },
-                        cx,
-                    )
-                });
-                window.focus(&focus);
+                if let Some(shell) = move_shell.upgrade() {
+                    let focus = shell.update(cx, |shell, cx| {
+                        shell.open_move_picker(
+                            MoveTarget::Request {
+                                slug: move_slug.clone(),
+                                id,
+                            },
+                            cx,
+                        )
+                    });
+                    window.focus(&focus);
+                }
             },
         ),
         menu_action(
             SharedString::from(format!("rename-request-{row_slug}-{id}")),
             i18n::t(Key::SidebarRename),
             false,
-            move |_, _, cx| {
+            move |_, window, cx| {
                 cx.stop_propagation();
-                begin_state.update(cx, |state, cx| {
-                    state.begin_rename(
-                        RenameTarget::Request {
-                            slug: begin_slug.clone(),
-                            id,
-                        },
-                        cx,
-                    );
-                });
+                if let Some(shell) = begin_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.begin_rename(
+                            RenameTarget::Request {
+                                slug: begin_slug.clone(),
+                                id,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
             },
         ),
         menu_separator(),
@@ -3296,34 +3435,36 @@ fn request_row(
             true,
             move |_, _, cx| {
                 cx.stop_propagation();
-                delete_state.update(cx, |state, cx| {
-                    state.request_delete(
-                        DeleteTarget::Request {
-                            slug: delete_slug.clone(),
-                            id,
-                        },
-                        cx,
-                    );
-                });
+                if let Some(shell) = delete_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.request_delete(
+                            DeleteTarget::Request {
+                                slug: delete_slug.clone(),
+                                id,
+                            },
+                            cx,
+                        );
+                    });
+                }
             },
         ),
     ];
 
     let menu = menu_open
-        .then(|| row_menu_panel(state.clone(), menu_target.clone(), row_menu_focus, items));
+        .then(|| row_menu_panel(shell.clone(), menu_target.clone(), row_menu_focus, items));
 
     let move_target = MoveTarget::Request {
         slug: slug.to_owned(),
         id,
     };
     let move_picker = (move_picker == Some(&move_target))
-        .then(|| move_picker_panel(state.clone(), &move_target, workspace, move_picker_focus));
+        .then(|| move_picker_panel(shell.clone(), &move_target, workspace, move_picker_focus));
 
     let hint = (renaming && rename_error.is_none()).then(rename_hint);
     let confirmation = deleting
         .then(|| {
             delete_confirmation(
-                state.clone(),
+                shell.clone(),
                 i18n::msg(MessageKey::DeleteNamed, &[&name]),
                 delete_tab_note,
             )
@@ -3342,16 +3483,21 @@ fn request_row(
     .relative()
     .children(rails)
     .on_click(move |_, _, cx| {
-        row_state.update(cx, |state, cx| {
-            state.open_saved_request(row_id, cx);
-        });
+        if let Some(shell) = row_weak.upgrade() {
+            shell.update(cx, |shell, cx| {
+                shell.open_saved_request(row_id, cx);
+            });
+        }
     })
     // Right-click opens the same action menu without opening or selecting
     // the request.
     .on_mouse_down(MouseButton::Right, move |_, window, cx| {
         cx.stop_propagation();
-        let focus = right_click_state.update(cx, |state, cx| {
-            state.open_row_menu(right_click_target.clone(), cx)
+        let Some(shell) = right_click_shell.upgrade() else {
+            return;
+        };
+        let focus = shell.update(cx, |shell, cx| {
+            shell.open_row_menu(right_click_target.clone(), cx)
         });
         window.focus(&focus);
     })
@@ -3388,6 +3534,7 @@ fn request_row(
 #[allow(clippy::too_many_arguments)]
 fn environment_row(
     state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     entry: &posthaste_core::storage::LoadedEnvironment,
     active: Option<&str>,
     workspace: &WorkspaceState,
@@ -3410,7 +3557,7 @@ fn environment_row(
     let row_slug = slug.clone();
     let menu_target = RowMenuTarget::Environment { slug: slug.clone() };
     let menu_open = row_menu == Some(&menu_target);
-    let right_click_state = state.clone();
+    let right_click_shell = shell.clone();
     let right_click_target = menu_target.clone();
 
     let label: AnyElement = if renaming {
@@ -3426,13 +3573,13 @@ fn environment_row(
             .into_any_element()
     };
 
-    let begin_state = state.clone();
+    let begin_shell = shell.clone();
     let begin_slug = slug.clone();
-    let delete_state = state.clone();
+    let delete_shell = shell.clone();
     let delete_slug = slug.clone();
 
     let menu_button = row_menu_button(
-        state.clone(),
+        shell.clone(),
         SharedString::from(format!("row-menu-environment-{slug}")),
         RowMenuTarget::Environment { slug: slug.clone() },
     );
@@ -3442,16 +3589,19 @@ fn environment_row(
             SharedString::from(format!("rename-environment-{slug}")),
             i18n::t(Key::SidebarRename),
             false,
-            move |_, _, cx| {
+            move |_, window, cx| {
                 cx.stop_propagation();
-                begin_state.update(cx, |state, cx| {
-                    state.begin_rename(
-                        RenameTarget::Environment {
-                            slug: begin_slug.clone(),
-                        },
-                        cx,
-                    );
-                });
+                if let Some(shell) = begin_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.begin_rename(
+                            RenameTarget::Environment {
+                                slug: begin_slug.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
             },
         ),
         menu_action(
@@ -3460,27 +3610,29 @@ fn environment_row(
             true,
             move |_, _, cx| {
                 cx.stop_propagation();
-                delete_state.update(cx, |state, cx| {
-                    state.request_delete(
-                        DeleteTarget::Environment {
-                            slug: delete_slug.clone(),
-                        },
-                        cx,
-                    );
-                });
+                if let Some(shell) = delete_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.request_delete(
+                            DeleteTarget::Environment {
+                                slug: delete_slug.clone(),
+                            },
+                            cx,
+                        );
+                    });
+                }
             },
         ),
     ];
 
     let menu = menu_open
-        .then(|| row_menu_panel(state.clone(), menu_target.clone(), row_menu_focus, items));
+        .then(|| row_menu_panel(shell.clone(), menu_target.clone(), row_menu_focus, items));
 
     let hint = (renaming && rename_error.is_none()).then(rename_hint);
     // Environments are not request targets, so a delete leaves every tab linked.
     let confirmation = deleting
         .then(|| {
             delete_confirmation(
-                state.clone(),
+                shell.clone(),
                 i18n::msg(MessageKey::DeleteNamed, &[&name]),
                 None,
             )
@@ -3503,8 +3655,11 @@ fn environment_row(
         // environment.
         .on_mouse_down(MouseButton::Right, move |_, window, cx| {
             cx.stop_propagation();
-            let focus = right_click_state.update(cx, |state, cx| {
-                state.open_row_menu(right_click_target.clone(), cx)
+            let Some(shell) = right_click_shell.upgrade() else {
+                return;
+            };
+            let focus = shell.update(cx, |shell, cx| {
+                shell.open_row_menu(right_click_target.clone(), cx)
             });
             window.focus(&focus);
         })
@@ -3539,25 +3694,25 @@ fn scope_input(rename_input: Option<&Entity<TextInput>>, name: &str) -> AnyEleme
 }
 
 fn delete_confirmation(
-    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
     message: String,
     detail: Option<&str>,
 ) -> AnyElement {
-    let confirm_state = state.clone();
-    let cancel_state = state;
+    let confirm_shell = shell.clone();
+    let cancel_shell = shell;
 
     super::ui::confirm_popover(
         message,
         detail.map(|detail| SharedString::from(detail.to_owned())),
         move |_, _, cx| {
-            cancel_state.update(cx, |state, cx| {
-                state.cancel_delete(cx);
-            });
+            if let Some(shell) = cancel_shell.upgrade() {
+                shell.update(cx, |shell, cx| shell.cancel_delete(cx));
+            }
         },
         move |_, _, cx| {
-            confirm_state.update(cx, |state, cx| {
-                state.confirm_delete(cx);
-            });
+            if let Some(shell) = confirm_shell.upgrade() {
+                shell.update(cx, |shell, cx| shell.confirm_delete(cx));
+            }
         },
     )
     .into_any_element()

@@ -9,25 +9,27 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{AnyElement, Entity, div, px};
 
-use crate::app::AppState;
 use crate::i18n::{self, Key};
 use crate::metrics::{TypeStyle as _, modal, radius, space, type_role};
+use crate::shell_widgets::ShellWidgets;
 use crate::theme;
+use crate::views::AppShell;
 use crate::views::ui::{self, overlay_button};
 
 pub(crate) fn init_confirmation_modal(
-    state: Entity<AppState>,
-    app: &AppState,
+    widgets: &ShellWidgets,
+    shell: Entity<AppShell>,
 ) -> Option<AnyElement> {
-    let path = app.pending_workspace_init()?;
-    let focus = app.workspace_init_focus().cloned();
+    let path = widgets.pending_workspace_init()?;
+    let focus = widgets.workspace_init_focus.clone();
     let display = path.display().to_string();
 
-    let dismiss_state = state.clone();
+    let dismiss_shell = shell.clone();
     let dismiss: ui::DialogCallback = Rc::new(move |window, cx| {
-        dismiss_state.update(cx, |state, cx| {
-            state.cancel_workspace_init(cx);
-            state.focus_active_editor(window, cx);
+        dismiss_shell.update(cx, |shell, cx| {
+            shell.cancel_workspace_init(cx);
+            let state = shell.state.clone();
+            state.update(cx, |state, cx| state.focus_active_editor(window, cx));
         });
     });
     let cancel = dismiss.clone();
@@ -59,8 +61,8 @@ pub(crate) fn init_confirmation_modal(
         dialog = dialog.focus(&focus);
     }
 
-    let confirm_new_state = state.clone();
-    let confirm_state = state;
+    let confirm_new_shell = shell.clone();
+    let confirm_shell = shell;
     Some(
         dialog
             .actions(
@@ -85,8 +87,8 @@ pub(crate) fn init_confirmation_modal(
                         .debug_selector(|| "workspace-init-confirm-new".to_owned())
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            confirm_new_state.update(cx, |state, cx| {
-                                state.confirm_workspace_init_in_new_window(window, cx)
+                            confirm_new_shell.update(cx, |shell, cx| {
+                                shell.confirm_workspace_init_in_new_window(window, cx)
                             });
                         }),
                     )
@@ -96,8 +98,8 @@ pub(crate) fn init_confirmation_modal(
                             .text_color(theme::accent::base())
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
-                                confirm_state.update(cx, |state, cx| {
-                                    state.confirm_workspace_init(window, cx)
+                                confirm_shell.update(cx, |shell, cx| {
+                                    shell.confirm_workspace_init(window, cx)
                                 });
                             }),
                     ),

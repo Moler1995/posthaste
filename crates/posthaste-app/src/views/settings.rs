@@ -22,19 +22,24 @@ use super::ui;
 /// Cookies dialog, which stays the topmost transient surface.
 const SETTINGS_PRIORITY: usize = 110;
 
-pub(crate) fn settings_modal(state: Entity<AppState>, app: &AppState) -> AnyElement {
-    let Some(focus) = app.settings_focus().cloned() else {
+pub(crate) fn settings_modal(
+    state: Entity<AppState>,
+    widgets: &crate::shell_widgets::ShellWidgets,
+    shell: Entity<super::AppShell>,
+    app: &AppState,
+) -> AnyElement {
+    let Some(focus) = widgets.settings_focus.clone() else {
         // The focus handle is created when the dialog opens; without one there
         // is nothing to show.
         return div().into_any_element();
     };
     let preferences = app.preferences().clone();
     let error = app.prefs_error().map(str::to_owned);
-    let numbers = app.settings_numbers().clone();
+    let numbers = widgets.settings_numbers().clone();
 
-    let dismiss_state = state.clone();
+    let dismiss_shell = shell.clone();
     let dismiss = std::rc::Rc::new(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-        dismiss_state.update(cx, |state, cx| state.close_settings(window, cx));
+        dismiss_shell.update(cx, |shell, cx| shell.close_settings(window, cx));
     });
     let section_state = state.clone();
 
@@ -68,13 +73,14 @@ pub(crate) fn settings_modal(state: Entity<AppState>, app: &AppState) -> AnyElem
                 .track_scroll(app.settings_scroll())
                 .child(appearance_section(section_state.clone(), &preferences))
                 .child(language_section(section_state.clone(), &preferences))
-                .child(requests_section(section_state.clone(), &numbers))
+                .child(requests_section(&numbers, shell.clone()))
                 .child(editing_section(
                     section_state.clone(),
                     &preferences,
                     &numbers,
+                    shell.clone(),
                 ))
-                .child(history_section(section_state, &numbers)),
+                .child(history_section(&numbers, shell.clone())),
         )
         .flex()
         .flex_col()
@@ -217,7 +223,7 @@ fn wrap_controls(state: Entity<AppState>, enabled: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn requests_section(state: Entity<AppState>, numbers: &SettingsNumbers) -> AnyElement {
+fn requests_section(numbers: &SettingsNumbers, shell: Entity<super::AppShell>) -> AnyElement {
     section(
         Key::SectionRequests,
         div()
@@ -225,25 +231,25 @@ fn requests_section(state: Entity<AppState>, numbers: &SettingsNumbers) -> AnyEl
             .flex_col()
             .gap(space::S12)
             .child(number_row(
-                state.clone(),
                 Key::SettingDefaultTimeout,
                 Key::SettingDefaultTimeoutHint,
                 NumberSetting::Timeout,
                 numbers.get(NumberSetting::Timeout).clone(),
+                shell.clone(),
             ))
             .child(number_row(
-                state.clone(),
                 Key::SettingRedirectLimit,
                 Key::SettingRedirectLimitHint,
                 NumberSetting::Redirects,
                 numbers.get(NumberSetting::Redirects).clone(),
+                shell.clone(),
             ))
             .child(number_row(
-                state,
                 Key::SettingMaximumBody,
                 Key::SettingMaximumBodyHint,
                 NumberSetting::Body,
                 numbers.get(NumberSetting::Body).clone(),
+                shell,
             )),
     )
 }
@@ -252,6 +258,7 @@ fn editing_section(
     state: Entity<AppState>,
     preferences: &Preferences,
     numbers: &SettingsNumbers,
+    shell: Entity<super::AppShell>,
 ) -> AnyElement {
     let autosave = preferences.editing.autosave;
     let autosave_segments = [
@@ -282,24 +289,24 @@ fn editing_section(
                 ui::segmented_control(false, theme::accent::base()).children(autosave_segments),
             ))
             .child(number_row(
-                state,
                 Key::SettingEditorFontSize,
                 Key::SettingEditorFontSizeHint,
                 NumberSetting::Font,
                 numbers.get(NumberSetting::Font).clone(),
+                shell,
             )),
     )
 }
 
-fn history_section(state: Entity<AppState>, numbers: &SettingsNumbers) -> AnyElement {
+fn history_section(numbers: &SettingsNumbers, shell: Entity<super::AppShell>) -> AnyElement {
     section(
         Key::SectionHistory,
         number_row(
-            state,
             Key::SettingRetainedEntries,
             Key::SettingRetainedEntriesHint,
             NumberSetting::History,
             numbers.get(NumberSetting::History).clone(),
+            shell,
         ),
     )
 }
@@ -356,14 +363,14 @@ fn setting_row(label: Key, hint: Key, control: impl IntoElement) -> AnyElement {
 /// The field and the buttons apply through the same `NumberSetting`, so typing
 /// `20` and clicking `+` cannot disagree about the range.
 fn number_row(
-    state: Entity<AppState>,
     label: Key,
     hint: Key,
     setting: NumberSetting,
     input: Entity<TextInput>,
+    shell: Entity<super::AppShell>,
 ) -> AnyElement {
-    let decrease_state = state.clone();
-    let increase_state = state;
+    let decrease_shell = shell.clone();
+    let increase_shell = shell;
     let id = setting.id();
     let unit = setting.unit();
     let decrease_selector = format!("settings-{id}-decrease");
@@ -378,8 +385,8 @@ fn number_row(
             ui::quiet_button((id, 0u64), "-")
                 .debug_selector(move || decrease_selector.clone())
                 .on_click(move |_, _, cx| {
-                    decrease_state.update(cx, |state, cx| {
-                        state.step_settings_number(setting, false, cx);
+                    decrease_shell.update(cx, |shell, cx| {
+                        shell.step_settings_number(setting, false, cx);
                     });
                 }),
         )
@@ -396,8 +403,8 @@ fn number_row(
             ui::quiet_button((id, 1u64), "+")
                 .debug_selector(move || increase_selector.clone())
                 .on_click(move |_, _, cx| {
-                    increase_state.update(cx, |state, cx| {
-                        state.step_settings_number(setting, true, cx);
+                    increase_shell.update(cx, |shell, cx| {
+                        shell.step_settings_number(setting, true, cx);
                     });
                 }),
         )

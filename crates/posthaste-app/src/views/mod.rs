@@ -52,7 +52,8 @@ use gpui::{
 use std::cell::Cell;
 use std::rc::Rc;
 
-use posthaste_core::model::RequestProtocol;
+use posthaste_core::history::HistoryId;
+use posthaste_core::model::{FolderId, RequestId, RequestProtocol};
 use posthaste_core::preferences::WindowFrame;
 
 use crate::Quit;
@@ -60,8 +61,9 @@ use crate::app::{AppState, ContentView, TabId};
 use crate::i18n::{self, Key, MessageKey};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
 use crate::overlay::{Layer, OverlayKind};
+use crate::shell_widgets::ShellWidgets;
 use crate::theme;
-use crate::workspace::WorkspaceState;
+use crate::workspace::{DeleteTarget, WorkspaceState};
 
 actions!(
     posthaste_shell,
@@ -139,7 +141,11 @@ impl Render for SplitDrag {
 }
 
 pub struct AppShell {
-    state: Entity<AppState>,
+    pub(crate) state: Entity<AppState>,
+    /// The overlay host, focus handles, input entities, and variable panels.
+    /// They belong to the view because they outlive neither the window nor the
+    /// view tree; `AppState` keeps only the domain.
+    widgets: ShellWidgets,
     focus_handle: FocusHandle,
     /// Session-only share of the content region given to the request pane.
     split_ratio: f32,
@@ -155,14 +161,6 @@ pub struct AppShell {
     /// The active tab whose chip the strip last scrolled into view. Scrolling
     /// only when this pair changes leaves manual scrolling alone.
     tab_strip_active: Option<(TabId, usize)>,
-    /// Rename input that has already received focus, so opening one focuses it
-    /// once instead of stealing focus back on every frame. Stealing it back
-    /// would prevent the input from ever losing focus, and losing focus is what
-    /// commits the rename.
-    focused_rename: Option<EntityId>,
-    /// Save-dialog name field that has already received focus, so opening the
-    /// dialog focuses the field once instead of on every frame.
-    focused_save_name: Option<EntityId>,
     /// The request editor the status bar follows so a cookie edit made in its
     /// dialog repaints the jar's count. The jar is not observable, and a cookie
     /// edit notifies only the editor.
@@ -258,7 +256,24 @@ impl AppShell {
     }
 
     fn from_state(window: &mut Window, cx: &mut Context<Self>, state: Entity<AppState>) -> Self {
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        // The panels and search field are built against the state they
+        // describe, after it exists. A state change queues one panel sync for
+        // the end of the update, so a panel-originated edit never re-enters the
+        // panel that is currently leased.
+        let weak_shell = cx.weak_entity();
+        let widgets = ShellWidgets::new(&state, weak_shell.clone(), cx);
+        cx.observe(&state, move |_, _, cx| {
+            let weak_shell = weak_shell.clone();
+            cx.defer(move |cx| {
+                if let Some(shell) = weak_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.widgets.sync(&shell.state, cx);
+                    });
+                }
+            });
+            cx.notify();
+        })
+        .detach();
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
@@ -292,17 +307,50 @@ impl AppShell {
 
         Self {
             state,
+            widgets,
             focus_handle,
             split_ratio,
             tab_strip_scroll: ScrollHandle::new(),
             tab_strip_glide: Rc::new(Cell::new(0)),
             tab_strip_active: None,
-            focused_rename: None,
-            focused_save_name: None,
             observed_editor: None,
             editor_observation: None,
             _appearance_observation: appearance_observation,
         }
+    }
+
+    /// Moves focus between the variable editors in the visible scope. The
+    /// popover's Tab actions land here because the panels are separate
+    /// entities; only the one on screen takes part, so Tab never lands in a
+    /// hidden set.
+    pub(crate) fn advance_variables_focus(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The table shows the active environment when there is one and the
+        // workspace defaults otherwise, so that is the set Tab may land in.
+        let handles = if self.state.read(cx).active_environment().is_some() {
+            self.widgets.environment_panel.read(cx).focus_handles(cx)
+        } else {
+            self.widgets.global_panel.read(cx).focus_handles(cx)
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let Some(current) = handles.iter().position(|handle| handle.is_focused(window)) else {
+            // Focus was in the other scope before the switch; start at the
+            // first field of the one now shown.
+            window.focus(&handles[0]);
+            cx.notify();
+            return;
+        };
+        let target = current
+            .saturating_add_signed(delta)
+            .clamp(0, handles.len() - 1);
+        window.focus(&handles[target]);
+        cx.notify();
     }
 
     /// Resolves the selected theme against the window's current appearance.
@@ -368,6 +416,595 @@ impl AppShell {
         self.split_ratio = clamp_split_ratio(pointer_offset / region_width, region_width);
         cx.notify();
     }
+
+    /// Runs `f` against the state with the widget bundle it may open, close, or
+    /// focus. The two live side by side on the shell, so views never reach for
+    /// either one independently.
+    fn with_state<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut AppState, &mut Context<AppState>, &mut ShellWidgets) -> R,
+    ) -> R {
+        let state = self.state.clone();
+        state.update(cx, |state, cx| f(state, cx, &mut self.widgets))
+    }
+
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_settings(window, cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn settings_number_typed(
+        &mut self,
+        setting: crate::app::NumberSetting,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.settings_number_typed(setting, text, window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn settings_number_committed(
+        &mut self,
+        setting: crate::app::NumberSetting,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.settings_number_committed(setting, text, window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn step_settings_number(
+        &mut self,
+        setting: crate::app::NumberSetting,
+        increase: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.step_settings_number(setting, increase, cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_save_picker(&mut self, cx: &mut Context<Self>, name: String) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.confirm_save_picker(cx, name, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_settings(window, cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_inspector(window, cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_inspector(window, cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_anchored_overlays(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            widgets.close_anchored_overlays(state, cx)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn save_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets));
+    }
+
+    pub(crate) fn save_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.save_tab(id, window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn close_save_picker(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_save_picker(cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_save_picker(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.submit_save_picker(cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn begin_rename(
+        &mut self,
+        target: crate::workspace::RenameTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.begin_rename(target, window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn commit_rename(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_state(cx, |state, cx, widgets| {
+            state.commit_rename(name, window, cx, widgets)
+        })
+    }
+
+    pub(crate) fn begin_export(
+        &mut self,
+        slug: String,
+        format: crate::app::ExportFormat,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.with_state(cx, |state, cx, widgets| {
+            state.begin_export(slug, format, cx, widgets)
+        })
+    }
+
+    pub(crate) fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.cancel_export(cx, widgets));
+        cx.notify();
+    }
+
+    pub(crate) fn choose_export_path(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.choose_export_path(cx, widgets)
+        });
+    }
+
+    pub(crate) fn choose_import_file(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.choose_import_file(cx, widgets)
+        });
+    }
+
+    pub(crate) fn open_curl_import(&mut self, cx: &mut Context<Self>) -> FocusHandle {
+        let focus = self.with_state(cx, |state, cx, widgets| state.open_curl_import(cx, widgets));
+        cx.notify();
+        focus
+    }
+
+    pub(crate) fn close_curl_import(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_curl_import(cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_curl_import_and_focus_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.clone();
+        state.update(cx, |state, cx| {
+            state.close_curl_import(cx, &mut self.widgets);
+            state.focus_active_editor(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn import_curl_text(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            let _ = state.import_curl_text(cx, widgets);
+        });
+    }
+
+    pub(crate) fn set_curl_import_target(
+        &mut self,
+        target: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, _| state.set_curl_import_target(target, cx));
+    }
+
+    pub(crate) fn toggle_curl_import_target_menu(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, _| state.toggle_curl_import_target_menu(cx));
+    }
+
+    pub(crate) fn close_curl_import_target_menu(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, _| state.close_curl_import_target_menu(cx));
+    }
+
+    pub(crate) fn toggle_variables_popover(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.toggle_variables_popover(cx, widgets)
+        });
+    }
+
+    pub(crate) fn close_variables_popover(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_variables_popover(cx, widgets)
+        });
+    }
+
+    pub(crate) fn toggle_row_menu(
+        &mut self,
+        target: crate::workspace::RowMenuTarget,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
+        self.with_state(cx, |state, cx, widgets| {
+            state.toggle_row_menu(target, cx, widgets)
+        })
+    }
+
+    pub(crate) fn open_row_menu(
+        &mut self,
+        target: crate::workspace::RowMenuTarget,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_row_menu(target, cx, widgets)
+        })
+    }
+
+    pub(crate) fn close_row_menu(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.close_row_menu(cx, widgets));
+    }
+
+    pub(crate) fn toggle_collections_menu(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
+        self.with_state(cx, |state, cx, widgets| {
+            state.toggle_collections_menu(cx, widgets)
+        })
+    }
+
+    pub(crate) fn close_collections_menu(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_collections_menu(cx, widgets)
+        });
+    }
+
+    pub(crate) fn open_move_picker(
+        &mut self,
+        target: crate::workspace::MoveTarget,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_move_picker(target, cx, widgets)
+        })
+    }
+
+    pub(crate) fn close_move_picker(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_move_picker(cx, widgets)
+        });
+    }
+
+    pub(crate) fn confirm_move(
+        &mut self,
+        destination: crate::workspace::MoveDestination,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_state(cx, |state, cx, widgets| {
+            state.confirm_move(destination, cx, widgets)
+        })
+    }
+
+    pub(crate) fn open_tab_menu(&mut self, id: TabId, cx: &mut Context<Self>) -> FocusHandle {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_tab_menu(id, cx, widgets)
+        })
+    }
+
+    pub(crate) fn close_tab_menu(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.close_tab_menu(cx, widgets));
+    }
+
+    pub(crate) fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.cycle_tab(step, cx, widgets);
+            state.focus_active_editor(window, cx);
+        });
+    }
+
+    pub(crate) fn close_active_tab(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.close_active_tab(cx, widgets));
+    }
+
+    pub(crate) fn close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.close_tab(id, cx, widgets));
+    }
+
+    pub(crate) fn close_other_tabs(&mut self, keep: TabId, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_other_tabs(keep, cx, widgets)
+        });
+    }
+
+    pub(crate) fn close_tabs_to_the_left(&mut self, keep: TabId, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_tabs_to_the_left(keep, cx, widgets)
+        });
+    }
+
+    pub(crate) fn close_tabs_to_the_right(&mut self, keep: TabId, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_tabs_to_the_right(keep, cx, widgets)
+        });
+    }
+
+    pub(crate) fn confirm_close(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.confirm_close(cx, widgets));
+    }
+
+    pub(crate) fn cancel_close(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.cancel_close(cx, widgets));
+    }
+
+    pub(crate) fn activate_tab_id(&mut self, id: TabId, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.activate_tab_id(id, cx, widgets)
+        });
+    }
+
+    pub(crate) fn select_history(&mut self, id: HistoryId, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.select_history(id, cx, widgets)
+        });
+    }
+
+    pub(crate) fn open_saved_request(&mut self, id: RequestId, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_saved_request(id, cx, widgets)
+        });
+    }
+
+    pub(crate) fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.new_tab(cx, widgets));
+        self.state.update(cx, |state, cx| {
+            state.focus_active_editor(window, cx);
+        });
+    }
+
+    pub(crate) fn toggle_collection_row(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.toggle_collection_row(cx, slug, widgets)
+        });
+    }
+
+    pub(crate) fn toggle_collection_expanded(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.toggle_collection_expanded(slug, cx, widgets)
+        });
+    }
+
+    pub(crate) fn toggle_folder_expanded(&mut self, id: FolderId, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.toggle_folder_expanded(id, cx, widgets)
+        });
+    }
+
+    pub(crate) fn duplicate_request(&mut self, slug: &str, id: RequestId, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            let _ = state.duplicate_request(slug, id, cx, widgets);
+        });
+    }
+
+    pub(crate) fn duplicate_folder(&mut self, slug: &str, id: FolderId, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            let _ = state.duplicate_folder(slug, id, cx, widgets);
+        });
+    }
+
+    pub(crate) fn request_delete(&mut self, target: DeleteTarget, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.request_delete(target, cx, widgets)
+        });
+    }
+
+    pub(crate) fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, _| state.cancel_delete(cx));
+    }
+
+    pub(crate) fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, _| {
+            state.confirm_delete(cx);
+        });
+    }
+
+    pub(crate) fn create_folder(
+        &mut self,
+        slug: &str,
+        parent_id: Option<FolderId>,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            let _ = state.create_folder(window, cx, slug, parent_id, name, widgets);
+        });
+    }
+
+    pub(crate) fn create_request_in(
+        &mut self,
+        slug: &str,
+        folder_id: Option<FolderId>,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            let _ = state.create_request_in(window, cx, slug, folder_id, name, widgets);
+        });
+    }
+
+    pub(crate) fn toggle_workspace_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
+        self.with_state(cx, |state, cx, widgets| {
+            state.toggle_workspace_menu(window, cx, widgets)
+        })
+    }
+
+    pub(crate) fn close_workspace_menu(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_workspace_menu(cx, widgets)
+        });
+    }
+
+    pub(crate) fn show_workspace_folder(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.show_workspace_folder(cx, widgets)
+        });
+    }
+
+    pub(crate) fn choose_workspace_directory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.choose_workspace_directory(window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn choose_workspace_path(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.choose_workspace_path(path, window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn choose_workspace(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.choose_workspace(path, window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn choose_workspace_in_new_window(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.choose_workspace_in_new_window(path, window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn open_pending_workspace_here(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_pending_workspace_here(window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn open_pending_workspace_in_new_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_pending_workspace_in_new_window(window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn cancel_workspace_open(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.cancel_workspace_open(cx, widgets)
+        });
+    }
+
+    pub(crate) fn open_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_new_workspace(window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn close_new_workspace(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.close_new_workspace(cx, widgets)
+        });
+    }
+
+    pub(crate) fn create_new_workspace(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.create_new_workspace(name, window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn create_new_workspace_in_new_window(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.create_new_workspace_in_new_window(name, window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn confirm_workspace_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.confirm_workspace_init(window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn confirm_workspace_init_in_new_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.confirm_workspace_init_in_new_window(window, cx, widgets)
+        });
+    }
+
+    pub(crate) fn cancel_workspace_init(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.cancel_workspace_init(cx, widgets)
+        });
+    }
+
+    /// The widget bundle, for the views that only read it.
+    pub(crate) fn widgets(&self) -> &ShellWidgets {
+        &self.widgets
+    }
 }
 
 impl Render for AppShell {
@@ -386,42 +1023,16 @@ impl Render for AppShell {
             self.editor_observation = Some(cx.observe(&editor, |_, _, cx| cx.notify()));
         }
 
-        let app = self.state.read(cx);
-        let rename_input = app
-            .rename_input()
-            .filter(|_| app.workspace().rename_target.is_some());
-        match rename_input {
-            Some(input) => {
-                let id = input.entity_id();
-                let focus = input.read(cx).focus_handle().clone();
-                // Focus a newly opened rename once. Re-focusing every frame
-                // would undo any focus change the user makes, so clicking away
-                // could never blur the input and never commit the rename. A
-                // commit rejected for a blank name does take focus back, since
-                // otherwise the error would be shown on an unfocused field.
-                let needs_focus = self.focused_rename != Some(id)
-                    || (app.workspace().rename_error.is_some() && !focus.is_focused(window));
-                if needs_focus {
-                    self.focused_rename = Some(id);
-                    window.focus(&focus);
-                }
-            }
-            None => self.focused_rename = None,
+        // The method menu, script preview, and jar dialog live inside the
+        // active editor because they render its draft. Mirroring them into the
+        // host at the start of the frame keeps the host in step with what is
+        // painted, whichever callback changed them.
+        {
+            let app = self.state.read(cx);
+            self.widgets.sync_editor_overlays(app, cx);
         }
 
-        // The save dialog's name field is prefilled and selected, so focusing
-        // it once lets the user type a replacement name immediately.
-        match app.save_picker_name().filter(|_| app.save_picker_open()) {
-            Some(input) => {
-                let id = input.entity_id();
-                if self.focused_save_name != Some(id) {
-                    self.focused_save_name = Some(id);
-                    let focus = input.read(cx).focus_handle().clone();
-                    window.focus(&focus);
-                }
-            }
-            None => self.focused_save_name = None,
-        }
+        let app = self.state.read(cx);
 
         // Opening, closing, or activating a tab changes its position. Scroll
         // that chip into view once; unrelated redraws must not undo a manual
@@ -447,15 +1058,6 @@ impl Render for AppShell {
         // editor, but they mount here so their dimmers cover the whole window.
         let active_editor = app.request_editor().clone();
 
-        let save_state = self.state.clone();
-        let open_settings_state = self.state.clone();
-        let menu_state = self.state.clone();
-        let new_tab_state = self.state.clone();
-        let close_tab_state = self.state.clone();
-        let next_tab_state = self.state.clone();
-        let previous_tab_state = self.state.clone();
-        let find_state = self.state.clone();
-        let shell_focus = self.focus_handle.clone();
         let root = div()
             .id("app-shell")
             .debug_selector(|| "app-shell".to_owned())
@@ -466,98 +1068,96 @@ impl Render for AppShell {
             .bg(theme::background())
             .text_color(theme::text())
             .on_action(|_: &Quit, _, cx| cx.quit())
-            .on_action(move |_: &OpenSettings, window, cx| {
-                open_settings_state.update(cx, |state, cx| state.open_settings(window, cx));
-            })
+            .on_action(
+                cx.listener(|shell: &mut AppShell, _: &OpenSettings, window, cx| {
+                    shell.open_settings(window, cx);
+                }),
+            )
             // Ctrl+S fires from any focused field, so the shell handles it.
-            .on_action(move |_: &SaveRequest, _, cx| {
-                save_state.update(cx, |state, cx| {
-                    if state.settings_open() {
+            .on_action(
+                cx.listener(|shell: &mut AppShell, _: &SaveRequest, window, cx| {
+                    if shell.widgets.settings_open() {
                         return;
                     }
-                    state.save_now(cx);
-                });
-            })
+                    shell.save_now(window, cx);
+                }),
+            )
             // Find belongs to the presented response. The dialog states that
             // own the keyboard swallow it like the other shell shortcuts.
-            .on_action(move |_: &FindInBody, window, cx| {
-                let viewer = {
-                    let state = find_state.read(cx);
-                    if state.save_picker_open()
-                        || state.has_pending_close()
-                        || state.settings_open()
+            .on_action(
+                cx.listener(|shell: &mut AppShell, _: &FindInBody, window, cx| {
+                    if shell.widgets.save_picker_open()
+                        || shell.widgets.has_pending_close()
+                        || shell.widgets.settings_open()
                     {
                         return;
                     }
-                    state.response_viewer().clone()
-                };
-                viewer.update(cx, |viewer, cx| viewer.open_find(window, cx));
-            })
+                    let viewer = shell.state.read(cx).response_viewer().clone();
+                    viewer.update(cx, |viewer, cx| viewer.open_find(window, cx));
+                }),
+            )
             // Tab shortcuts stay out of the way of the dialogs: the save
             // picker owns its name field, and a pending close is a question
             // that must be answered first.
-            .on_action(move |_: &NewTab, window, cx| {
-                new_tab_state.update(cx, |state, cx| {
-                    if state.save_picker_open()
-                        || state.has_pending_close()
-                        || state.settings_open()
+            .on_action(cx.listener(|shell: &mut AppShell, _: &NewTab, window, cx| {
+                if shell.widgets.save_picker_open()
+                    || shell.widgets.has_pending_close()
+                    || shell.widgets.settings_open()
+                {
+                    return;
+                }
+                shell.new_tab(window, cx);
+            }))
+            .on_action(
+                cx.listener(|shell: &mut AppShell, _: &CloseTab, window, cx| {
+                    if shell.widgets.save_picker_open()
+                        || shell.widgets.has_pending_close()
+                        || shell.widgets.settings_open()
                     {
                         return;
                     }
-                    state.new_tab(cx);
-                    state.focus_active_editor(window, cx);
-                });
-            })
-            .on_action(move |_: &CloseTab, window, cx| {
-                close_tab_state.update(cx, |state, cx| {
-                    if state.save_picker_open()
-                        || state.has_pending_close()
-                        || state.settings_open()
-                    {
-                        return;
-                    }
-                    state.close_active_tab(cx);
-                    if !state.has_pending_close() {
-                        if state.content() == ContentView::Welcome {
+                    shell.close_active_tab(cx);
+                    if !shell.widgets.has_pending_close() {
+                        if shell.state.read(cx).content() == ContentView::Welcome {
                             // The editor the closed tab held is gone, so focus
                             // rests on the shell instead of a hidden field.
-                            window.focus(&shell_focus);
+                            let focus = shell.focus_handle.clone();
+                            window.focus(&focus);
                         } else {
-                            state.focus_active_editor(window, cx);
+                            let state = shell.state.clone();
+                            state.update(cx, |state, cx| state.focus_active_editor(window, cx));
                         }
                     }
-                });
-            })
-            .on_action(move |_: &NextTab, window, cx| {
-                next_tab_state.update(cx, |state, cx| {
-                    if state.save_picker_open()
-                        || state.has_pending_close()
-                        || state.settings_open()
+                }),
+            )
+            .on_action(
+                cx.listener(|shell: &mut AppShell, _: &NextTab, window, cx| {
+                    if shell.widgets.save_picker_open()
+                        || shell.widgets.has_pending_close()
+                        || shell.widgets.settings_open()
                     {
                         return;
                     }
-                    state.cycle_tab(1, cx);
-                    state.focus_active_editor(window, cx);
-                });
-            })
-            .on_action(move |_: &PreviousTab, window, cx| {
-                previous_tab_state.update(cx, |state, cx| {
-                    if state.save_picker_open()
-                        || state.has_pending_close()
-                        || state.settings_open()
+                    shell.cycle_tab(1, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|shell: &mut AppShell, _: &PreviousTab, window, cx| {
+                    if shell.widgets.save_picker_open()
+                        || shell.widgets.has_pending_close()
+                        || shell.widgets.settings_open()
                     {
                         return;
                     }
-                    state.cycle_tab(-1, cx);
-                    state.focus_active_editor(window, cx);
-                });
-            })
+                    shell.cycle_tab(-1, window, cx);
+                }),
+            )
             // Anchored menus and popovers close on the next click anywhere that
             // is not inside them; their own contents stop propagation. Dialogs
             // handle their own backdrop clicks, so this pass never reaches one.
-            .on_click(move |_, _, cx| {
-                menu_state.update(cx, |state, cx| state.close_anchored_overlays(cx));
-            });
+            .on_click(cx.listener(|shell: &mut AppShell, _, _, cx| {
+                shell.close_anchored_overlays(cx);
+            }));
         // The caption row is the strip's row: on Windows it is always drawn
         // (the drag area carries the welcome screen), and elsewhere it exists
         // only while a tab strip does.
@@ -581,6 +1181,8 @@ impl Render for AppShell {
             if show_tabs {
                 row = row.child(tab_strip::render(
                     self.state.clone(),
+                    &self.widgets,
+                    cx.entity(),
                     app,
                     &self.tab_strip_scroll,
                     self.tab_strip_glide.clone(),
@@ -618,7 +1220,7 @@ impl Render for AppShell {
                 .gap(layout::GUTTER)
                 .bg(theme::background())
                 .track_focus(&self.focus_handle)
-                .child(sidebar::render(self.state.clone(), app, cx))
+                .child(sidebar::render(self.state.clone(), &self.widgets, app, cx))
                 .child(if show_tabs {
                     div()
                         .flex_1()
@@ -633,6 +1235,7 @@ impl Render for AppShell {
                         .children(show_caption.then_some(captioned))
                         .child(request_pane::render_head(
                             self.state.clone(),
+                            self.widgets.shell.clone(),
                             app,
                             cx,
                             window,
@@ -703,13 +1306,11 @@ impl Render for AppShell {
                         .flex()
                         .flex_col()
                         .children((show_caption && !show_tabs).then_some(captioned))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .flex()
-                                .child(welcome::render(self.state.clone(), app)),
-                        )
+                        .child(div().flex_1().min_h_0().flex().child(welcome::render(
+                            self.state.clone(),
+                            self.widgets.shell.clone(),
+                            app,
+                        )))
                 }),
         )
         // The status bar spans the window below the padded panes: the save
@@ -728,6 +1329,8 @@ impl Render for AppShell {
         // popovers first, then window-level dialogs above them.
         .children(window_overlays(
             self.state.clone(),
+            &self.widgets,
+            cx.entity(),
             app,
             window,
             cx,
@@ -755,6 +1358,8 @@ pub(crate) fn variable_overlay(
 /// above the script preview while the preview stays readable.
 fn window_overlays(
     state: Entity<AppState>,
+    widgets: &ShellWidgets,
+    shell: Entity<AppShell>,
     app: &AppState,
     window: &Window,
     cx: &gpui::App,
@@ -762,28 +1367,48 @@ fn window_overlays(
 ) -> Vec<gpui::AnyElement> {
     let mut elements = Vec::new();
     for layer in [Layer::Anchored, Layer::Dialog] {
-        for entry in app.overlays().iter().filter(|entry| entry.layer == layer) {
+        for entry in widgets
+            .overlays()
+            .iter()
+            .filter(|entry| entry.layer == layer)
+        {
             let element = match &entry.kind {
-                OverlayKind::Variables => sidebar::variables_popover(state.clone(), app, window),
-                OverlayKind::SavePicker(_) => {
-                    Some(request_pane::save_picker_modal(state.clone(), app))
+                OverlayKind::Variables => {
+                    sidebar::variables_popover(state.clone(), widgets, shell.clone(), app, window)
                 }
+                OverlayKind::SavePicker(_) => Some(request_pane::save_picker_modal(
+                    state.clone(),
+                    widgets,
+                    shell.clone(),
+                    app,
+                )),
                 OverlayKind::ExportConfirm(_) => {
-                    Some(sidebar::export_confirm_modal(state.clone(), app))
+                    Some(sidebar::export_confirm_modal(widgets, shell.clone(), app))
                 }
                 OverlayKind::ScriptPreview => request_pane::script_modal(editor.clone(), cx),
                 OverlayKind::Cookies => Some(request_editor::cookies_modal(editor.clone(), cx)),
-                OverlayKind::Inspector(_) => resolved_request::inspector_modal(state.clone(), app),
-                OverlayKind::Settings => Some(settings::settings_modal(state.clone(), app)),
-                OverlayKind::CloseConfirm(_) => {
-                    Some(tab_strip::close_confirmation_modal(state.clone(), app))
+                OverlayKind::Inspector(_) => {
+                    resolved_request::inspector_modal(state.clone(), widgets, shell.clone(), app)
                 }
-                OverlayKind::NewWorkspace => new_workspace::new_workspace_modal(state.clone(), app),
+                OverlayKind::Settings => Some(settings::settings_modal(
+                    state.clone(),
+                    widgets,
+                    shell.clone(),
+                    app,
+                )),
+                OverlayKind::CloseConfirm(_) => Some(tab_strip::close_confirmation_modal(
+                    widgets,
+                    shell.clone(),
+                    app,
+                )),
+                OverlayKind::NewWorkspace => {
+                    new_workspace::new_workspace_modal(widgets, shell.clone(), app)
+                }
                 OverlayKind::WorkspaceInit(_) => {
-                    workspace_init::init_confirmation_modal(state.clone(), app)
+                    workspace_init::init_confirmation_modal(widgets, shell.clone())
                 }
                 OverlayKind::WorkspaceOpen(_) => {
-                    workspace_open::open_choice_modal(state.clone(), app)
+                    workspace_open::open_choice_modal(widgets, shell.clone())
                 }
                 // Anchored menus paint inside their own rows, not here; the
                 // host entry orders and dismisses them.
@@ -1400,9 +2025,13 @@ mod tests {
         (dir, view, cx)
     }
 
-    fn open_settings(state: &Entity<AppState>, cx: &mut VisualTestContext) {
+    fn open_settings(view: &Entity<AppShell>, cx: &mut VisualTestContext) {
         cx.update(|window, app| {
-            state.update(app, |state, cx| state.open_settings(window, cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.open_settings(window, cx, widgets)
+                })
+            });
         });
         redraw(cx);
     }
@@ -1438,8 +2067,8 @@ mod tests {
     }
 
     /// Types into the sidebar's search field and redraws.
-    fn set_sidebar_search(state: &Entity<AppState>, cx: &mut VisualTestContext, text: &str) {
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+    fn set_sidebar_search(view: &Entity<AppShell>, cx: &mut VisualTestContext, text: &str) {
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         cx.update(|window, app| {
             search.update(app, |input, cx| {
                 input.set_content(text.to_owned(), window, cx);
@@ -1557,10 +2186,10 @@ mod tests {
 
     /// Replaces the cURL panel's commands through the same change path typing
     /// uses, then redraws so the Import button sees the new state.
-    fn set_curl_draft(state: &Entity<AppState>, cx: &mut VisualTestContext, commands: &str) {
+    fn set_curl_draft(view: &Entity<AppShell>, cx: &mut VisualTestContext, commands: &str) {
         let area = cx.update(|_, app| {
-            state
-                .read(app)
+            view.read(app)
+                .widgets()
                 .curl_import_text()
                 .expect("the cURL panel is open")
                 .clone()
@@ -1575,10 +2204,10 @@ mod tests {
 
     /// Replaces the cURL panel's request name through the same change path
     /// typing uses, then redraws so the panel sees the new value.
-    fn set_curl_request_name(state: &Entity<AppState>, cx: &mut VisualTestContext, name: &str) {
+    fn set_curl_request_name(view: &Entity<AppShell>, cx: &mut VisualTestContext, name: &str) {
         let input = cx.update(|_, app| {
-            state
-                .read(app)
+            view.read(app)
+                .widgets()
                 .curl_import_request_name()
                 .expect("the cURL panel is open")
                 .clone()
@@ -1931,8 +2560,8 @@ mod tests {
         let shell_store = store.clone();
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
-        let state = shell_state(&view, cx);
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let _state = shell_state(&view, cx);
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         let set_search = |cx: &mut VisualTestContext, text: &str| {
             let search = search.clone();
             let text = text.to_owned();
@@ -1993,8 +2622,8 @@ mod tests {
     #[gpui::test]
     async fn a_search_that_hides_every_collection_shows_no_matches(cx: &mut TestAppContext) {
         let (_dir, view, cx, _store, _collection, _request) = seeded_shell(cx, "Alpha", "Ping");
-        let state = shell_state(&view, cx);
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let _state = shell_state(&view, cx);
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         let set_search = |cx: &mut VisualTestContext, text: &str| {
             let search = search.clone();
             let text = text.to_owned();
@@ -2061,7 +2690,7 @@ mod tests {
         assert!(cx.debug_bounds(inner_action).is_some());
 
         // A search reopens every branch but never adds the empty row.
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         cx.update(|window, app| {
             search.update(app, |input, cx| {
                 input.set_content("demo".to_owned(), window, cx);
@@ -2151,7 +2780,7 @@ mod tests {
         assert!(cx.debug_bounds(alpha_row).is_some());
         assert!(cx.debug_bounds(beta_row).is_some());
 
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         let set_search = |cx: &mut VisualTestContext, text: &str| {
             let search = search.clone();
             let text = text.to_owned();
@@ -2198,19 +2827,19 @@ mod tests {
         let shell_store = store.clone();
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
         click(cx, "environment-chip");
         click(cx, leaked(format!("environment-row-{dev}")));
         redraw(cx);
 
-        let panel = cx.update(|_, app| state.read(app).environment_panel().clone());
+        let panel = cx.update(|_, app| view.read(app).widgets().environment_panel.clone());
         let host_value = |cx: &mut VisualTestContext| {
             cx.update(|_, app| panel.read(app).variables().get("host").cloned())
         };
         assert_eq!(host_value(cx).as_deref(), Some("dev.example.com"));
         assert!(cx.debug_bounds("variables-no-matches").is_none());
 
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         let set_search = |cx: &mut VisualTestContext, text: &str| {
             let search = search.clone();
             let text = text.to_owned();
@@ -2441,7 +3070,7 @@ mod tests {
     async fn sidebar_creating_a_collection_reveals_it_under_a_filter(cx: &mut TestAppContext) {
         let (_dir, view, cx) = shell_window(cx);
         let state = shell_state(&view, cx);
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         cx.update(|window, app| {
             search.update(app, |input, cx| input.set_content("alpha", window, cx));
         });
@@ -2497,7 +3126,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
         let state = shell_state(&view, cx);
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         cx.update(|window, app| {
             search.update(app, |input, cx| input.set_content("ping", window, cx));
         });
@@ -2808,8 +3437,10 @@ mod tests {
         set_url(&state, cx, "https://example.test/probe".to_owned());
 
         // Ctrl+S with no saved target opens the picker.
-        cx.update(|_, app| {
-            state.update(app, |state, cx| state.save_now(cx));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            });
         });
         redraw(cx);
         let picker = cx
@@ -2846,8 +3477,8 @@ mod tests {
         );
         assert!(
             cx.update(|window, app| {
-                state
-                    .read(app)
+                view.read(app)
+                    .widgets()
                     .save_picker_name()
                     .expect("name field")
                     .read(app)
@@ -2872,7 +3503,10 @@ mod tests {
         let draft_id = cx.update(|_, app| state.read(app).shell().draft().id);
         cx.update(|_, app| {
             let state = state.read(app);
-            assert!(state.save_picker_open(), "a row click only selects");
+            assert!(
+                view.read(app).widgets().save_picker_open(),
+                "a row click only selects"
+            );
             assert_eq!(
                 state.save_picker_destination(),
                 Some(&crate::app::SaveDestination {
@@ -2891,7 +3525,10 @@ mod tests {
         redraw(cx);
         cx.update(|_, app| {
             let state = state.read(app);
-            assert!(!state.save_picker_open(), "Save closes the dialog");
+            assert!(
+                !view.read(app).widgets().save_picker_open(),
+                "Save closes the dialog"
+            );
             assert_eq!(state.opened_request(), Some(draft_id));
             assert_eq!(state.save_state(), &RequestSaveState::Clean);
             assert_eq!(state.shell().draft().url, "https://example.test/probe");
@@ -2907,15 +3544,23 @@ mod tests {
         assert_eq!(stored.name(), "Untitled request");
 
         // Enter in the name field confirms into the preselected root.
-        cx.update(|_, app| state.update(app, |state, cx| state.open_new_request(cx)));
-        cx.update(|_, app| state.update(app, |state, cx| state.save_now(cx)));
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.open_new_request(cx, widgets))
+            })
+        });
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            })
+        });
         redraw(cx);
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         redraw(cx);
         cx.update(|_, app| {
             assert!(
-                !state.read(app).save_picker_open(),
+                !view.read(app).widgets().save_picker_open(),
                 "Enter confirms the dialog"
             );
         });
@@ -2946,7 +3591,11 @@ mod tests {
         let state = shell_state(&view, cx);
         set_url(&state, cx, "https://example.test/probe".to_owned());
 
-        cx.update(|_, app| state.update(app, |state, cx| state.save_now(cx)));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            })
+        });
         redraw(cx);
         assert!(
             cx.debug_bounds("save-picker-error").is_none(),
@@ -2954,8 +3603,10 @@ mod tests {
         );
 
         let saved = cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.save_draft_to(cx, "gone", None, "Probe")
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.save_draft_to(cx, "gone", None, "Probe", widgets)
+                })
             })
         });
         assert!(!saved, "a stale collection is rejected");
@@ -2967,7 +3618,10 @@ mod tests {
         let reason = cx
             .update(|_, app| {
                 let state = state.read(app);
-                assert!(state.save_picker_open(), "the dialog stays open");
+                assert!(
+                    view.read(app).widgets().save_picker_open(),
+                    "the dialog stays open"
+                );
                 state.save_picker_error().map(str::to_owned)
             })
             .expect("the dialog holds the reason");
@@ -2986,7 +3640,10 @@ mod tests {
         redraw(cx);
         cx.update(|_, app| {
             let state = state.read(app);
-            assert!(!state.save_picker_open(), "a successful save closes it");
+            assert!(
+                !view.read(app).widgets().save_picker_open(),
+                "a successful save closes it"
+            );
             assert!(state.save_picker_error().is_none());
             assert_eq!(state.save_state(), &RequestSaveState::Clean);
         });
@@ -2995,10 +3652,12 @@ mod tests {
     #[gpui::test]
     async fn a_click_outside_the_save_picker_closes_it(cx: &mut TestAppContext) {
         let (_dir, view, cx) = shell_window(cx);
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
 
-        cx.update(|_, app| {
-            state.update(app, |state, cx| state.save_now(cx));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            });
         });
         redraw(cx);
         let picker = cx
@@ -3011,7 +3670,7 @@ mod tests {
         cx.run_until_parked();
         redraw(cx);
         assert!(
-            !cx.update(|_, app| state.read(app).save_picker_open()),
+            !cx.update(|_, app| view.read(app).widgets().save_picker_open()),
             "a click outside the dialog dismisses it"
         );
     }
@@ -3022,8 +3681,10 @@ mod tests {
         let state = shell_state(&view, cx);
         set_url(&state, cx, "https://example.test/keep".to_owned());
 
-        cx.update(|_, app| {
-            state.update(app, |state, cx| state.save_now(cx));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            });
         });
         redraw(cx);
 
@@ -3031,14 +3692,19 @@ mod tests {
         redraw(cx);
         cx.update(|_, app| {
             let state = state.read(app);
-            assert!(!state.save_picker_open(), "Cancel dismisses the dialog");
+            assert!(
+                !view.read(app).widgets().save_picker_open(),
+                "Cancel dismisses the dialog"
+            );
             assert_eq!(state.save_state(), &RequestSaveState::NoTarget);
             assert_eq!(state.shell().draft().url, "https://example.test/keep");
         });
 
         // The corner cross leaves the dialog without deciding the save.
-        cx.update(|_, app| {
-            state.update(app, |state, cx| state.save_now(cx));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            });
         });
         redraw(cx);
         click(cx, "save-picker-close");
@@ -3046,7 +3712,7 @@ mod tests {
         cx.update(|_, app| {
             let state = state.read(app);
             assert!(
-                !state.save_picker_open(),
+                !view.read(app).widgets().save_picker_open(),
                 "the corner cross dismisses the dialog"
             );
             assert_eq!(state.save_state(), &RequestSaveState::NoTarget);
@@ -3061,8 +3727,10 @@ mod tests {
         let state = shell_state(&view, cx);
         set_url(&state, cx, "https://example.test/keep".to_owned());
 
-        cx.update(|_, app| {
-            state.update(app, |state, cx| state.save_now(cx));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            });
         });
         redraw(cx);
         cx.simulate_keystrokes("escape");
@@ -3070,7 +3738,10 @@ mod tests {
         redraw(cx);
         cx.update(|_, app| {
             let state = state.read(app);
-            assert!(!state.save_picker_open(), "Escape dismisses the dialog");
+            assert!(
+                !view.read(app).widgets().save_picker_open(),
+                "Escape dismisses the dialog"
+            );
             assert_eq!(state.save_state(), &RequestSaveState::NoTarget);
             assert_eq!(state.shell().draft().url, "https://example.test/keep");
         });
@@ -3079,15 +3750,17 @@ mod tests {
     #[gpui::test]
     async fn an_empty_workspace_still_opens_the_save_picker(cx: &mut TestAppContext) {
         let (_dir, view, cx) = shell_window(cx);
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
 
-        cx.update(|_, app| {
-            state.update(app, |state, cx| state.save_now(cx));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            });
         });
         redraw(cx);
         assert!(cx.debug_bounds("save-picker").is_some());
         assert!(
-            cx.update(|_, app| state.read(app).save_picker_open()),
+            cx.update(|_, app| view.read(app).widgets().save_picker_open()),
             "the picker explains that a collection is needed"
         );
     }
@@ -3573,8 +4246,10 @@ mod tests {
         let holder = tempfile::tempdir().expect("temp holder");
         let missing = holder.path().join("gone");
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace_path(missing, window, cx)
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace_path(missing, window, cx, widgets)
+                })
             });
         });
         cx.update(|_, app| {
@@ -3999,6 +4674,224 @@ mod tests {
         );
         let loaded = store.load().expect("reload");
         assert_eq!(loaded.collections[0].requests[0].name(), "Renamed");
+        assert!(
+            cx.update(|window, app| view
+                .read(app)
+                .widgets()
+                .rename_input()
+                .expect("the rejected rename stays open")
+                .read(app)
+                .focus_handle()
+                .is_focused(window)),
+            "a rejected blank rename keeps the field focused"
+        );
+
+        // A click elsewhere wins: it commits the valid name, and the next
+        // render must leave focus on the surface the click opened.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        open_row_menu(
+            cx,
+            leaked(format!("row-menu-request-{}-{}", collection.id, request.id)),
+        );
+        click(
+            cx,
+            leaked(format!("rename-request-{}-{}", collection.id, request.id)),
+        );
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("Renamed Again");
+        click(cx, "sidebar-settings");
+        cx.run_until_parked();
+        redraw(cx);
+        redraw(cx);
+        cx.update(|window, app| {
+            assert!(
+                view.read(app).widgets().settings_open(),
+                "the click opens the settings dialog"
+            );
+            assert!(
+                view.read(app)
+                    .widgets()
+                    .settings_focus
+                    .as_ref()
+                    .expect("the dialog holds a focus handle")
+                    .is_focused(window),
+                "the next render leaves focus on the clicked surface"
+            );
+            assert!(
+                !state.read(app).rename_open(),
+                "the blur committed the rename"
+            );
+        });
+        assert_eq!(
+            store.load().expect("reload").collections[0].requests[0].name(),
+            "Renamed Again"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_rename_takes_focus_again_after_a_tab_switch(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        open_row_menu(cx, leaked(format!("row-menu-collection-{}", collection.id)));
+        click(cx, leaked(format!("rename-collection-{}", collection.id)));
+        redraw(cx);
+        assert!(
+            cx.update(|window, app| view
+                .read(app)
+                .widgets()
+                .rename_input()
+                .expect("the rename opens")
+                .read(app)
+                .focus_handle()
+                .is_focused(window)),
+            "opening the rename focuses its field"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(!cx.update(|_, app| state.read(app).rename_open()));
+
+        click(cx, "request-tab-chip-0");
+        cx.simulate_keystrokes("secondary-t");
+        cx.run_until_parked();
+        redraw(cx);
+        open_row_menu(cx, leaked(format!("row-menu-collection-{}", collection.id)));
+        click(cx, leaked(format!("rename-collection-{}", collection.id)));
+        redraw(cx);
+        assert!(
+            cx.update(|window, app| view
+                .read(app)
+                .widgets()
+                .rename_input()
+                .expect("the rename reopens")
+                .read(app)
+                .focus_handle()
+                .is_focused(window)),
+            "reopening after a tab switch focuses again"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_save_picker_takes_focus_again_after_a_tab_switch(cx: &mut TestAppContext) {
+        fn name_focused(view: &Entity<AppShell>, cx: &mut VisualTestContext) -> bool {
+            cx.update(|window, app| {
+                view.read(app)
+                    .widgets()
+                    .save_picker_name()
+                    .expect("the picker is open")
+                    .read(app)
+                    .focus_handle()
+                    .is_focused(window)
+            })
+        }
+
+        let (_dir, view, cx) = shell_window(cx);
+        click(cx, "request-tab-chip-0");
+        cx.simulate_keystrokes("secondary-s");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            name_focused(&view, cx),
+            "opening the picker focuses the name"
+        );
+
+        click(cx, "save-picker-cancel");
+        redraw(cx);
+        assert!(!cx.update(|_, app| view.read(app).widgets().save_picker_open()));
+
+        click(cx, "request-tab-chip-0");
+        cx.simulate_keystrokes("secondary-t");
+        cx.run_until_parked();
+        redraw(cx);
+        cx.simulate_keystrokes("secondary-s");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            name_focused(&view, cx),
+            "reopening after a tab switch focuses again"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_curl_panel_takes_focus_again_after_a_tab_switch(cx: &mut TestAppContext) {
+        fn text_focused(view: &Entity<AppShell>, cx: &mut VisualTestContext) -> bool {
+            cx.update(|window, app| {
+                view.read(app)
+                    .widgets()
+                    .curl_import_text()
+                    .expect("the panel is open")
+                    .read(app)
+                    .focus_handle()
+                    .is_focused(window)
+            })
+        }
+
+        let (_dir, view, cx, _store, _collection, _request) = seeded_shell(cx, "Alpha", "One");
+        redraw(cx);
+        open_curl_panel(cx);
+        assert!(
+            text_focused(&view, cx),
+            "opening the panel focuses its editor"
+        );
+
+        click(cx, "curl-import-cancel");
+        redraw(cx);
+        assert!(!cx.update(|_, app| view.read(app).widgets().curl_import_open()));
+
+        click(cx, "request-tab-chip-0");
+        cx.simulate_keystrokes("secondary-t");
+        cx.run_until_parked();
+        redraw(cx);
+        open_curl_panel(cx);
+        assert!(
+            text_focused(&view, cx),
+            "reopening after a tab switch focuses again"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_settings_dialog_takes_focus_again_after_a_tab_switch(cx: &mut TestAppContext) {
+        fn dialog_focused(view: &Entity<AppShell>, cx: &mut VisualTestContext) -> bool {
+            cx.update(|window, app| {
+                view.read(app)
+                    .widgets()
+                    .settings_focus
+                    .as_ref()
+                    .expect("the dialog is open")
+                    .is_focused(window)
+            })
+        }
+
+        let preferences_dir = tempfile::tempdir().expect("temp preferences");
+        let (_, view, cx) = settings_window(
+            cx,
+            posthaste_core::preferences::PreferencesStore::at(preferences_dir.path()),
+        );
+        cx.simulate_keystrokes("secondary-,");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(dialog_focused(&view, cx), "opening the dialog focuses it");
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        click(cx, "request-tab-chip-0");
+        cx.simulate_keystrokes("secondary-t");
+        cx.run_until_parked();
+        redraw(cx);
+        cx.simulate_keystrokes("secondary-,");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            dialog_focused(&view, cx),
+            "reopening after a tab switch focuses again"
+        );
     }
 
     #[gpui::test]
@@ -4091,7 +4984,7 @@ mod tests {
         cx.simulate_input("Renamed");
         let state = shell_state(&view, cx);
         cx.update(|window, app| {
-            let search = state.read(app).sidebar_search().clone();
+            let search = view.read(app).widgets().sidebar_search.clone();
             let handle = search.read(app).focus_handle().clone();
             window.focus(&handle);
         });
@@ -4111,7 +5004,7 @@ mod tests {
     #[gpui::test]
     async fn a_row_menu_lists_rename_and_delete_and_closes_on_a_row_click(cx: &mut TestAppContext) {
         let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
 
         open_row_menu(cx, leaked(format!("row-menu-collection-{}", collection.id)));
         assert!(
@@ -4132,7 +5025,7 @@ mod tests {
         // drawn in the window, so absence cannot be asserted from them.
         click_row(cx, leaked(format!("collection-row-{}", collection.id)));
         assert!(
-            cx.update(|_, app| state.read(app).row_menu().is_none()),
+            cx.update(|_, app| view.read(app).widgets().row_menu().is_none()),
             "a click outside the menu closes it"
         );
     }
@@ -4156,7 +5049,7 @@ mod tests {
         }));
 
         // Defining the variable through the global panel clears the error.
-        let panel = cx.update(|_, app| state.read(app).global_panel().clone());
+        let panel = cx.update(|_, app| view.read(app).widgets().global_panel.clone());
         let row_id =
             cx.update(|window, app| panel.update(app, |panel, cx| panel.add_row(window, cx)));
         let (key, value) = cx.update(|_, app| {
@@ -4936,9 +5829,11 @@ mod tests {
         // A second tab keeps the failure's bookkeeping distinguishable: the
         // mark belongs to the tab that sent, not to the strip as a whole.
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.new_tab(cx);
-                state.activate_tab(0, cx);
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.new_tab(cx, widgets);
+                    state.activate_tab(0, cx, widgets);
+                })
             });
         });
         redraw(cx);
@@ -5226,7 +6121,13 @@ mod tests {
             "an unlinked snapshot has no saved request name"
         );
 
-        cx.update(|_, app| state.update(app, |state, cx| state.select_history(linked_id, cx)));
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_history(linked_id, cx, widgets)
+                })
+            })
+        });
         cx.update(|_, app| {
             assert_eq!(
                 state.read(app).opened_request(),
@@ -5252,7 +6153,13 @@ mod tests {
             "a linked run has no stored draft yet"
         );
 
-        cx.update(|_, app| state.update(app, |state, cx| state.select_history(snapshot_id, cx)));
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_history(snapshot_id, cx, widgets)
+                })
+            })
+        });
         redraw(cx);
         let snapshot_tab = cx.update(|_, app| {
             state
@@ -5322,12 +6229,24 @@ mod tests {
             "an ordinary draft keeps the existing dialog copy"
         );
 
-        cx.update(|_, app| state.update(app, |state, cx| state.select_history(linked_id, cx)));
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_history(linked_id, cx, widgets)
+                })
+            })
+        });
         let copy =
             cx.update(|_, app| crate::views::request_pane::save_picker_copy(state.read(app)));
         assert_eq!(copy.0, "Save request", "a linked run is a saved request");
 
-        cx.update(|_, app| state.update(app, |state, cx| state.select_history(snapshot_id, cx)));
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_history(snapshot_id, cx, widgets)
+                })
+            })
+        });
         let copy =
             cx.update(|_, app| crate::views::request_pane::save_picker_copy(state.read(app)));
         assert_eq!(copy.0, "Save as new request");
@@ -5577,7 +6496,7 @@ mod tests {
         let state = shell_state(&view, cx);
         // gpui keeps a painted debug selector registered, so the menu's
         // absence is asserted through the state it renders from.
-        assert!(!cx.update(|_, app| state.read(app).workspace_menu_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().workspace_menu_open()));
         assert_eq!(
             cx.update(|_, app| state.read(app).workspace_name().to_owned()),
             "Payments"
@@ -5640,9 +6559,9 @@ mod tests {
     /// Writes the new-workspace dialog's name field through the same change
     /// path typing uses.
     #[cfg(target_os = "windows")]
-    fn set_workspace_name(state: &Entity<AppState>, cx: &mut VisualTestContext, name: &str) {
+    fn set_workspace_name(view: &Entity<AppShell>, cx: &mut VisualTestContext, name: &str) {
         let input = cx
-            .update(|_, app| state.read(app).new_workspace_name_input().cloned())
+            .update(|_, app| view.read(app).widgets().new_workspace_name_input().cloned())
             .expect("the dialog's name field");
         cx.update(|window, app| {
             input.update(app, |input, cx| {
@@ -5705,7 +6624,13 @@ mod tests {
         cx.simulate_keystrokes("i n v o i c e s");
         cx.run_until_parked();
         let typed = cx
-            .update(|_, app| state.read(app).new_workspace_name_input().cloned())
+            .update(|_, app| {
+                _view
+                    .read(app)
+                    .widgets()
+                    .new_workspace_name_input()
+                    .cloned()
+            })
             .expect("the name field");
         assert_eq!(
             cx.update(|_, app| typed.read(app).content().to_owned()),
@@ -5718,7 +6643,7 @@ mod tests {
         redraw(cx);
         // A painted debug selector stays registered, so the dismissal is
         // asserted through the state the dialog renders from.
-        assert!(!cx.update(|_, app| state.read(app).new_workspace_open()));
+        assert!(!cx.update(|_, app| _view.read(app).widgets().new_workspace_open()));
         assert!(
             !default.join("invoices").exists(),
             "a dismissed dialog creates no folder"
@@ -5736,7 +6661,7 @@ mod tests {
             });
         });
         redraw(cx);
-        set_workspace_name(&state, cx, "a/b");
+        set_workspace_name(&_view, cx, "a/b");
         click(cx, "new-workspace-create");
         redraw(cx);
         assert!(cx.debug_bounds("new-workspace-error").is_some());
@@ -5747,7 +6672,7 @@ mod tests {
         );
 
         // A valid name creates the workspace and asks for a relaunch.
-        set_workspace_name(&state, cx, "Invoices");
+        set_workspace_name(&_view, cx, "Invoices");
         let launched = record_launches(&state, cx);
         click(cx, "new-workspace-create");
         let created = parent.path().join("Invoices");
@@ -5779,8 +6704,10 @@ mod tests {
         std::fs::write(target_dir.path().join("notes.txt"), b"keep me").expect("seed file");
 
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace(target_dir.path().to_path_buf(), window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace(target_dir.path().to_path_buf(), window, cx, widgets);
+                })
             });
         });
         redraw(cx);
@@ -5797,8 +6724,9 @@ mod tests {
             );
         }
         let pending = cx.update(|_, app| {
-            state
+            _view
                 .read(app)
+                .widgets()
                 .pending_workspace_init()
                 .map(|path| path.to_path_buf())
         });
@@ -5813,12 +6741,14 @@ mod tests {
         assert_eq!(entry_names(target_dir.path()), vec!["notes.txt"]);
         // A registered debug selector never disappears from the scene, so the
         // closed confirmation is asserted through its state.
-        assert!(cx.update(|_, app| state.read(app).pending_workspace_init().is_none()));
+        assert!(cx.update(|_, app| _view.read(app).widgets().pending_workspace_init().is_none()));
 
         // Confirming bootstraps in place and requests a switch.
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace(target_dir.path().to_path_buf(), window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace(target_dir.path().to_path_buf(), window, cx, widgets);
+                })
             });
         });
         redraw(cx);
@@ -5855,8 +6785,10 @@ mod tests {
         let holder = tempfile::tempdir().expect("temp holder");
         let missing = holder.path().join("gone");
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace(missing.clone(), window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace(missing.clone(), window, cx, widgets);
+                })
             });
         });
         redraw(cx);
@@ -5919,9 +6851,11 @@ mod tests {
             .expect("bootstrap");
         let launched = record_launches(&state, cx);
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace(target_dir.path().to_path_buf(), window, cx);
-                state.open_pending_workspace_here(window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace(target_dir.path().to_path_buf(), window, cx, widgets);
+                    state.open_pending_workspace_here(window, cx, widgets);
+                })
             });
         });
         assert!(
@@ -5941,8 +6875,10 @@ mod tests {
 
         let missing = holder.path().join("gone");
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace(missing, window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace(missing, window, cx, widgets);
+                })
             });
         });
         redraw(cx);
@@ -5959,8 +6895,10 @@ mod tests {
 
         let second = holder.path().join("also-gone");
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace(second, window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace(second, window, cx, widgets);
+                })
             });
         });
         redraw(cx);
@@ -6001,7 +6939,7 @@ mod tests {
 
         // The panel's debug selector outlives its paint, so the close is read
         // from the menu state.
-        assert!(!cx.update(|_, app| state.read(app).workspace_menu_open()));
+        assert!(!cx.update(|_, app| _view.read(app).widgets().workspace_menu_open()));
         let opened = opened.lock().expect("open log").clone();
         assert_eq!(opened.len(), 1, "one folder is shown");
         assert!(same_directory(&opened[0], dirs[0].path()));
@@ -6020,8 +6958,10 @@ mod tests {
         // A path that no longer exists is reported and launches nothing.
         let missing = dirs[0].path().join("gone");
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace_in_new_window(missing, window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace_in_new_window(missing, window, cx, widgets);
+                })
             });
         });
         redraw(cx);
@@ -6038,8 +6978,15 @@ mod tests {
             .bootstrap_named("Ledger")
             .expect("bootstrap");
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace_in_new_window(target_dir.path().to_path_buf(), window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace_in_new_window(
+                        target_dir.path().to_path_buf(),
+                        window,
+                        cx,
+                        widgets,
+                    );
+                })
             });
         });
         // Redrawing would panic had the window been removed.
@@ -6116,7 +7063,7 @@ mod tests {
         let launched = launched.lock().expect("launch log").clone();
         assert_eq!(launched.len(), 1, "shift-click starts one instance");
         assert!(same_directory(&launched[0], &other_path));
-        assert!(!cx.update(|_, app| state.read(app).workspace_menu_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().workspace_menu_open()));
         assert_eq!(
             cx.update(|_, app| state.read(app).workspace_name().to_owned()),
             "Payments",
@@ -6190,8 +7137,15 @@ mod tests {
         let (_dirs, _view, state, cx) = workspace_shell(cx);
         let target_dir = tempfile::tempdir().expect("temp target");
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace_path(target_dir.path().to_path_buf(), window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace_path(
+                        target_dir.path().to_path_buf(),
+                        window,
+                        cx,
+                        widgets,
+                    );
+                })
             });
         });
         redraw(cx);
@@ -6234,7 +7188,7 @@ mod tests {
             });
         });
         redraw(cx);
-        set_workspace_name(&state, cx, "Invoices");
+        set_workspace_name(&_view, cx, "Invoices");
         let launched = record_launches(&state, cx);
         click(cx, "new-workspace-create-new");
         redraw(cx);
@@ -6264,8 +7218,15 @@ mod tests {
         target.bootstrap_named("Ledger").expect("bootstrap");
 
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace_path(target_dir.path().to_path_buf(), window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace_path(
+                        target_dir.path().to_path_buf(),
+                        window,
+                        cx,
+                        widgets,
+                    );
+                })
             });
         });
         redraw(cx);
@@ -6281,7 +7242,7 @@ mod tests {
         redraw(cx);
         // Paint bounds stay registered after the dialog closes, so the cancel
         // is asserted through the pending choice it clears.
-        assert!(cx.update(|_, app| state.read(app).pending_workspace_open().is_none()));
+        assert!(cx.update(|_, app| _view.read(app).widgets().pending_workspace_open().is_none()));
         assert!(launched.lock().expect("launch log").is_empty());
         assert_eq!(
             cx.update(|_, app| state.read(app).workspace_name().to_owned()),
@@ -6291,8 +7252,15 @@ mod tests {
         // Reopening and choosing the new window starts one instance and keeps
         // this window as it is.
         cx.update(|window, app| {
-            state.update(app, |state, cx| {
-                state.choose_workspace_path(target_dir.path().to_path_buf(), window, cx);
+            _view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_workspace_path(
+                        target_dir.path().to_path_buf(),
+                        window,
+                        cx,
+                        widgets,
+                    );
+                })
             });
         });
         redraw(cx);
@@ -6937,8 +7905,9 @@ mod tests {
             "a dirty unsaved draft asks before closing"
         );
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
-            assert!(app.pending_close().is_some());
+            assert!(widgets.pending_close().is_some());
             assert_eq!(
                 app.shell().draft().url,
                 "hi",
@@ -6951,9 +7920,10 @@ mod tests {
         redraw(cx);
 
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
             assert!(
-                app.pending_close().is_none(),
+                widgets.pending_close().is_none(),
                 "cancel dismisses the confirmation"
             );
             assert_eq!(app.tab_summaries().len(), 1, "cancel keeps the tab");
@@ -6967,8 +7937,9 @@ mod tests {
         redraw(cx);
 
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
-            assert!(app.pending_close().is_none());
+            assert!(widgets.pending_close().is_none());
             assert_eq!(app.tab_summaries().len(), 1, "one blank tab replaces it");
             assert_eq!(app.shell().draft().url, "", "confirm discards the draft");
             assert!(
@@ -7010,9 +7981,10 @@ mod tests {
         click(cx, "close-confirmation-close");
         redraw(cx);
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
             assert!(
-                app.pending_close().is_none(),
+                widgets.pending_close().is_none(),
                 "the corner cross dismisses the confirmation"
             );
             assert_eq!(app.tab_summaries().len(), 1, "the tab stays open");
@@ -7230,12 +8202,14 @@ mod tests {
     #[gpui::test]
     async fn an_overflowing_strip_hints_that_it_scrolls(cx: &mut TestAppContext) {
         let (_dir, view, cx) = shell_window(cx);
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                for _ in 0..10 {
-                    state.new_tab(cx);
-                }
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    for _ in 0..10 {
+                        state.new_tab(cx, widgets);
+                    }
+                })
             });
         });
         redraw(cx);
@@ -7307,7 +8281,7 @@ mod tests {
         cx.simulate_keystrokes("secondary-s");
         cx.run_until_parked();
         redraw(cx);
-        cx.update(|_, app| assert!(state.read(app).save_picker_open()));
+        cx.update(|_, app| assert!(view.read(app).widgets().save_picker_open()));
         cx.simulate_keystrokes("secondary-t");
         cx.run_until_parked();
         cx.update(|_, app| {
@@ -7335,9 +8309,13 @@ mod tests {
         cx.run_until_parked();
         redraw(cx);
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
             assert_eq!(app.tab_summaries().len(), 2, "the tab stays open");
-            assert!(app.pending_close().is_some(), "a dirty draft asks first");
+            assert!(
+                widgets.pending_close().is_some(),
+                "a dirty draft asks first"
+            );
         });
 
         // The tab shortcuts must not fire while the question is open.
@@ -7402,8 +8380,9 @@ mod tests {
         );
 
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
-            assert_eq!(app.tab_menu(), Some(last));
+            assert_eq!(widgets.tab_menu(), Some(last));
             assert_eq!(app.active_tab_position().0, last);
             let summaries = app.tab_summaries();
             assert!(
@@ -7442,8 +8421,9 @@ mod tests {
         cx.run_until_parked();
         redraw(cx);
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
-            assert_eq!(app.tab_menu(), None, "Escape closes the menu");
+            assert_eq!(widgets.tab_menu(), None, "Escape closes the menu");
             assert_eq!(app.tab_summaries().len(), 2, "Escape closes no tab");
         });
 
@@ -7473,9 +8453,10 @@ mod tests {
         redraw(cx);
 
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
             assert_eq!(
-                app.tab_menu(),
+                widgets.tab_menu(),
                 None,
                 "a mouse-down outside dismisses the menu"
             );
@@ -7505,10 +8486,11 @@ mod tests {
             "a range with dirty tabs asks once"
         );
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
             // Only the other tab is in the range, so it is the one that
             // would be discarded.
-            assert_eq!(app.pending_close_range(), Some((1, 1)));
+            assert_eq!(widgets.pending_close_range(), Some((1, 1)));
             assert_eq!(app.tab_summaries().len(), 2, "the tabs stay open");
         });
 
@@ -7547,8 +8529,9 @@ mod tests {
         redraw(cx);
 
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
-            assert!(!app.has_pending_close(), "cancel clears the question");
+            assert!(!widgets.has_pending_close(), "cancel clears the question");
             assert_eq!(app.tab_summaries().len(), 2, "cancel keeps every tab");
             assert_eq!(
                 app.shell().draft().url,
@@ -7572,7 +8555,13 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
         let state = shell_state(&view, cx);
-        cx.update(|_, app| state.update(app, |state, cx| state.open_saved_request(request.id, cx)));
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.open_saved_request(request.id, cx, widgets)
+                })
+            })
+        });
         redraw(cx);
         let chip = leaked(format!(
             "request-tab-chip-{}",
@@ -7649,8 +8638,9 @@ mod tests {
         redraw(cx);
 
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
-            assert!(!app.save_picker_open(), "Save closes the dialog");
+            assert!(!widgets.save_picker_open(), "Save closes the dialog");
             assert_eq!(
                 app.shell().draft().url,
                 "https://example.test/probex",
@@ -7755,7 +8745,9 @@ mod tests {
         // Activating it from the far end scrolls back, so the chip returns to
         // the viewport from the left.
         cx.update(|_, app| {
-            state.update(app, |state, cx| state.activate_tab(0, cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.activate_tab(0, cx, widgets))
+            });
         });
         cx.run_until_parked();
         redraw(cx);
@@ -8573,14 +9565,17 @@ mod tests {
         );
 
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.request_delete(
-                    crate::workspace::DeleteTarget::Collection {
-                        slug: added.id.clone(),
-                    },
-                    cx,
-                );
-                assert!(state.confirm_delete(cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.request_delete(
+                        DeleteTarget::Collection {
+                            slug: added.id.clone(),
+                        },
+                        cx,
+                        widgets,
+                    );
+                    assert!(state.confirm_delete(cx));
+                })
             });
         });
         redraw(cx);
@@ -8636,20 +9631,24 @@ mod tests {
 
         // The rename is a workspace save; the cached link shows the new name
         // on the next frame, so the search finds the row by it.
-        cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.begin_rename(
-                    crate::workspace::RenameTarget::Request {
-                        slug: collection.id.clone(),
-                        id: request.id,
-                    },
-                    cx,
-                );
-                assert!(state.commit_rename("Renamed", cx));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.begin_rename(
+                        crate::workspace::RenameTarget::Request {
+                            slug: collection.id.clone(),
+                            id: request.id,
+                        },
+                        window,
+                        cx,
+                        widgets,
+                    );
+                    assert!(state.commit_rename("Renamed", window, cx, widgets));
+                })
             });
         });
         redraw(cx);
-        set_sidebar_search(&state, cx, "renamed");
+        set_sidebar_search(&view, cx, "renamed");
         assert!(
             cx.debug_bounds(leaked(format!("history-row-{linked_id}")))
                 .is_some(),
@@ -8659,15 +9658,18 @@ mod tests {
         // Deleting the saved request drops the link in the same frame; the
         // entry itself stays and paints once the filter is cleared.
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.request_delete(
-                    crate::workspace::DeleteTarget::Request {
-                        slug: collection.id.clone(),
-                        id: request.id,
-                    },
-                    cx,
-                );
-                assert!(state.confirm_delete(cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.request_delete(
+                        DeleteTarget::Request {
+                            slug: collection.id.clone(),
+                            id: request.id,
+                        },
+                        cx,
+                        widgets,
+                    );
+                    assert!(state.confirm_delete(cx));
+                })
             });
         });
         redraw(cx);
@@ -8676,7 +9678,7 @@ mod tests {
             !ids.contains(&linked_id),
             "an unlinked run no longer matches the old name"
         );
-        set_sidebar_search(&state, cx, "");
+        set_sidebar_search(&view, cx, "");
         assert!(
             cx.debug_bounds(leaked(format!("history-row-{linked_id}")))
                 .is_some(),
@@ -8733,7 +9735,7 @@ mod tests {
         let expected: Vec<_> = appended.iter().map(|(id, _)| *id).collect();
         assert_eq!(shown, expected, "the model lists every run, newest first");
 
-        set_sidebar_search(&state, cx, "run-4");
+        set_sidebar_search(&view, cx, "run-4");
         let shown = cx.update(|_, app| state.read(app).navigation_history_ids());
         let expected: Vec<_> = appended
             .iter()
@@ -9274,7 +10276,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
         let state = shell_state(&view, cx);
-        let global_panel = cx.update(|_, app| state.read(app).global_panel().clone());
+        let global_panel = cx.update(|_, app| view.read(app).widgets().global_panel.clone());
         click(cx, "environment-chip");
 
         // The global set is always present, with no environment selected.
@@ -9321,7 +10323,8 @@ mod tests {
 
         // Selecting an environment loads its rows; edits go to its file only.
         click(cx, "environment-row-dev");
-        let environment_panel = cx.update(|_, app| state.read(app).environment_panel().clone());
+        let environment_panel =
+            cx.update(|_, app| view.read(app).widgets().environment_panel.clone());
         cx.update(|_, app| {
             assert_eq!(
                 environment_panel.read(app).variables(),
@@ -9375,8 +10378,8 @@ mod tests {
         let shell_store = store.clone();
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
-        let state = shell_state(&view, cx);
-        let global_panel = cx.update(|_, app| state.read(app).global_panel().clone());
+        let _state = shell_state(&view, cx);
+        let global_panel = cx.update(|_, app| view.read(app).widgets().global_panel.clone());
         click(cx, "environment-chip");
         click(cx, "environment-row-dev");
 
@@ -9422,7 +10425,8 @@ mod tests {
         cx.run_until_parked();
         // The frame's debug-bounds map keeps entries from earlier frames, so a
         // withdrawn marker is checked through the panel's state instead.
-        let environment_panel = cx.update(|_, app| state.read(app).environment_panel().clone());
+        let environment_panel =
+            cx.update(|_, app| view.read(app).widgets().environment_panel.clone());
         assert_eq!(
             cx.update(|_, app| environment_panel.read(app).global_keys().clone()),
             ["host", "renamed", "token"]
@@ -9462,8 +10466,11 @@ mod tests {
 
         let expected = theme::http_method(HttpMethod::Post);
         cx.update(|_, app| {
-            let state = state.read(app);
-            for panel in [state.global_panel(), state.environment_panel()] {
+            let _state = state.read(app);
+            for panel in [
+                view.read(app).widgets().global_panel.clone(),
+                view.read(app).widgets().environment_panel.clone(),
+            ] {
                 let panel = panel.read(app);
                 assert!(!panel.rows().is_empty());
                 assert_eq!(panel.accent(), expected);
@@ -9478,7 +10485,7 @@ mod tests {
     #[gpui::test]
     async fn variables_popover_closes_on_an_outside_click(cx: &mut TestAppContext) {
         let (_dir, view, cx) = shell_window(cx);
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
 
         click(cx, "environment-chip");
         redraw(cx);
@@ -9487,20 +10494,20 @@ mod tests {
         // A click inside the popover edits variables and leaves it open.
         click(cx, "defaults-add-variable");
         redraw(cx);
-        assert!(cx.update(|_, app| state.read(app).variables_popover_open()));
+        assert!(cx.update(|_, app| view.read(app).widgets().variables_popover_open()));
 
         // A click anywhere else dismisses it.
         click(cx, "sidebar-search");
         redraw(cx);
-        assert!(!cx.update(|_, app| state.read(app).variables_popover_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().variables_popover_open()));
 
         // The chip still toggles instead of closing and immediately reopening.
         click(cx, "environment-chip");
         redraw(cx);
-        assert!(cx.update(|_, app| state.read(app).variables_popover_open()));
+        assert!(cx.update(|_, app| view.read(app).widgets().variables_popover_open()));
         click(cx, "environment-chip");
         redraw(cx);
-        assert!(!cx.update(|_, app| state.read(app).variables_popover_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().variables_popover_open()));
     }
 
     /// The popover owns every press inside its frame. Its empty areas sit over
@@ -9509,7 +10516,7 @@ mod tests {
     #[gpui::test]
     async fn variables_popover_blocks_presses_inside_its_frame(cx: &mut TestAppContext) {
         let (_dir, view, cx) = shell_window(cx);
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
         // A narrow window keeps the card over the divider's column: at the
         // default test width the card's maximum width stops left of it.
         cx.simulate_resize(gpui::size(px(1000.), px(600.)));
@@ -9556,7 +10563,7 @@ mod tests {
             "a drag inside the popover must not reach the splitter"
         );
         assert!(
-            cx.update(|_, app| state.read(app).variables_popover_open()),
+            cx.update(|_, app| view.read(app).widgets().variables_popover_open()),
             "a press inside the popover is not a dismissal"
         );
     }
@@ -9632,11 +10639,11 @@ mod tests {
         store.save_workspace(&workspace).expect("save workspace");
 
         let (_session, view, cx) = session_window_recording(cx, store.clone(), Some(Some("dev")));
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
         click(cx, "environment-chip");
         redraw(cx);
         assert!(
-            cx.update(|_, app| state.read(app).global_panel().read(app).rows().len()) == 40,
+            cx.update(|_, app| view.read(app).widgets().global_panel.read(app).rows().len()) == 40,
             "every global row is present"
         );
 
@@ -9704,15 +10711,15 @@ mod tests {
         let shell_store = store.clone();
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
         click(cx, "environment-chip");
         click(cx, "environment-row-dev");
 
         // Only the environment is shown, so its rows are the whole chain.
         let environment = cx.update(|_, app| {
-            state
-                .read(app)
-                .environment_panel()
+            view.read(app)
+                .widgets()
+                .environment_panel
                 .read(app)
                 .focus_handles(app)
         });
@@ -9727,8 +10734,13 @@ mod tests {
         // Switching to the defaults swaps the chain. Tabbing past the last
         // visible field stops instead of entering the hidden environment set.
         click(cx, "variables-scope-defaults");
-        let globals =
-            cx.update(|_, app| state.read(app).global_panel().read(app).focus_handles(app));
+        let globals = cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .global_panel
+                .read(app)
+                .focus_handles(app)
+        });
         assert_eq!(globals.len(), 2, "one global row");
         cx.update(|window, _| window.focus(&globals[0]));
         cx.simulate_keystrokes("tab");
@@ -9770,7 +10782,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
         let state = shell_state(&view, cx);
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         let set_search = |cx: &mut VisualTestContext, text: &str| {
             let search = search.clone();
             let text = text.to_owned();
@@ -10156,7 +11168,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
         let state = shell_state(&view, cx);
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         let set_search = |cx: &mut VisualTestContext, text: &str| {
             let search = search.clone();
             let text = text.to_owned();
@@ -10248,7 +11260,7 @@ mod tests {
         click(cx, leaked(format!("move-{}", auth.id)));
         // The debug selector map keeps entries from earlier frames, so a closed
         // overlay is asserted through state rather than through `debug_bounds`.
-        assert!(cx.update(|_, app| state.read(app).move_picker().is_none()));
+        assert!(cx.update(|_, app| view.read(app).widgets().move_picker().is_none()));
         let moved = request_named(&state, cx, &slug, "Login");
         assert_eq!(moved.folder_id, Some(auth.id));
         assert_eq!(
@@ -10320,7 +11332,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
         let state = shell_state(&view, cx);
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         let set_search = |cx: &mut VisualTestContext, text: &str| {
             let search = search.clone();
             let text = text.to_owned();
@@ -10546,10 +11558,14 @@ mod tests {
         click(cx, leaked(format!("move-request-{slug}-{}", login.id)));
         assert!(cx.debug_bounds("move-picker").is_some());
         cx.update(|_, app| {
-            state.update(app, |state, cx| state.close_move_picker(cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.close_move_picker(cx, widgets)
+                })
+            });
         });
         redraw(cx);
-        assert!(cx.update(|_, app| state.read(app).move_picker().is_none()));
+        assert!(cx.update(|_, app| view.read(app).widgets().move_picker().is_none()));
 
         // The folder menu opens the inline rename.
         open_row_menu(cx, leaked(format!("row-menu-folder-{}", auth.id)));
@@ -10623,8 +11639,10 @@ mod tests {
         // Select Alpha without the row click's expansion toggle, which would
         // collapse the tree and move every row the test clicks.
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.select_collection(cx, Some(slug.clone()));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_collection(cx, Some(slug.clone()), widgets);
+                })
             });
         });
         redraw(cx);
@@ -10739,7 +11757,7 @@ mod tests {
         );
         // Auth's current parent is the root, so choosing it changes nothing.
         click(cx, "move-root");
-        assert!(cx.update(|_, app| state.read(app).move_picker().is_none()));
+        assert!(cx.update(|_, app| view.read(app).widgets().move_picker().is_none()));
         assert_eq!(
             cx.update(|_, app| state
                 .read(app)
@@ -10757,7 +11775,7 @@ mod tests {
         click(cx, leaked(format!("move-request-{slug}-{}", stable.id)));
         assert!(cx.debug_bounds("move-current").is_some());
         click(cx, "move-root");
-        assert!(cx.update(|_, app| state.read(app).move_picker().is_none()));
+        assert!(cx.update(|_, app| view.read(app).widgets().move_picker().is_none()));
         assert_eq!(request_named(&state, cx, &slug, "Stable").folder_id, None);
     }
 
@@ -10802,7 +11820,7 @@ mod tests {
         redraw(cx);
         cx.update(|_, app| {
             assert!(
-                state.read(app).move_picker().is_none(),
+                view.read(app).widgets().move_picker().is_none(),
                 "Escape closes the move picker"
             )
         });
@@ -10817,7 +11835,7 @@ mod tests {
         redraw(cx);
         cx.update(|_, app| {
             assert!(
-                state.read(app).move_picker().is_none(),
+                view.read(app).widgets().move_picker().is_none(),
                 "a click outside closes the move picker"
             )
         });
@@ -10835,7 +11853,7 @@ mod tests {
         open_row_menu(cx, leaked(format!("row-menu-request-{slug}-{}", login.id)));
         click(cx, leaked(format!("move-request-{slug}-{}", login.id)));
         click(cx, leaked(format!("move-{}-root", target.id)));
-        assert!(cx.update(|_, app| state.read(app).move_picker().is_none()));
+        assert!(cx.update(|_, app| view.read(app).widgets().move_picker().is_none()));
         assert!(
             cx.update(|_, app| state
                 .read(app)
@@ -11014,7 +12032,7 @@ mod tests {
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
         let state = shell_state(&view, cx);
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         let set_search = |cx: &mut VisualTestContext, text: &str| {
             let search = search.clone();
             let text = text.to_owned();
@@ -11948,6 +12966,7 @@ mod tests {
                 .is_some()
         );
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
             assert_eq!(
                 app.opened_request(),
@@ -11965,7 +12984,7 @@ mod tests {
                 "right-clicking a request leaves the active tab alone"
             );
             assert_eq!(
-                app.row_menu(),
+                widgets.row_menu(),
                 Some(&crate::workspace::RowMenuTarget::Request {
                     slug: slug.clone(),
                     id: refresh.id,
@@ -12029,7 +13048,7 @@ mod tests {
         );
         cx.update(|_, app| {
             assert_eq!(
-                state.read(app).row_menu(),
+                view.read(app).widgets().row_menu(),
                 Some(&crate::workspace::RowMenuTarget::Request {
                     slug: slug.clone(),
                     id: target.id,
@@ -12099,7 +13118,7 @@ mod tests {
         // missing panel cannot be asserted from them; check the state.
         cx.update(|_, app| {
             assert!(
-                state.read(app).row_menu().is_none(),
+                view.read(app).widgets().row_menu().is_none(),
                 "Escape closes a menu opened from the three-dot control"
             )
         });
@@ -12118,7 +13137,7 @@ mod tests {
     #[gpui::test]
     async fn outside_clicks_close_the_row_menu(cx: &mut TestAppContext) {
         let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
         let slug = collection.id.clone();
 
         right_click(cx, leaked(format!("collection-row-{slug}")));
@@ -12134,7 +13153,7 @@ mod tests {
         // closed panel cannot be asserted from them; check the state.
         cx.update(|_, app| {
             assert!(
-                state.read(app).row_menu().is_none(),
+                view.read(app).widgets().row_menu().is_none(),
                 "a right-click outside closes the row menu"
             )
         });
@@ -12147,7 +13166,7 @@ mod tests {
 
         cx.update(|_, app| {
             assert!(
-                state.read(app).row_menu().is_none(),
+                view.read(app).widgets().row_menu().is_none(),
                 "a left click outside closes the row menu"
             )
         });
@@ -12157,7 +13176,7 @@ mod tests {
     async fn a_search_result_row_still_opens_its_menu(cx: &mut TestAppContext) {
         let (_dir, view, cx, _store, collection, request) = seeded_shell(cx, "Demo", "Ping");
         let state = shell_state(&view, cx);
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         cx.update(|window, app| {
             search.update(app, |input, cx| {
                 input.set_content("Ping".to_owned(), window, cx);
@@ -12213,9 +13232,10 @@ mod tests {
         right_click(cx, "request-tab-chip-0");
         assert!(cx.debug_bounds("tab-menu").is_some());
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
-            assert!(app.tab_menu().is_some());
-            assert!(app.row_menu().is_none());
+            assert!(widgets.tab_menu().is_some());
+            assert!(widgets.row_menu().is_none());
             assert_eq!(app.opened_request(), None);
         });
 
@@ -12224,12 +13244,13 @@ mod tests {
 
         assert!(cx.debug_bounds("row-menu-panel").is_some());
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
             assert_eq!(
-                app.row_menu(),
+                widgets.row_menu(),
                 Some(&crate::workspace::RowMenuTarget::Collection { slug: slug.clone() })
             );
-            assert_eq!(app.tab_menu(), None);
+            assert_eq!(widgets.tab_menu(), None);
             assert_eq!(app.tab_summaries().len(), tabs_before);
             assert_eq!(app.opened_request(), None);
         });
@@ -12237,9 +13258,10 @@ mod tests {
         right_click(cx, "request-tab-chip-0");
         assert!(cx.debug_bounds("tab-menu").is_some());
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
-            assert!(app.row_menu().is_none());
-            assert_eq!(app.tab_menu(), Some(app.active_tab_position().0));
+            assert!(widgets.row_menu().is_none());
+            assert_eq!(widgets.tab_menu(), Some(app.active_tab_position().0));
             assert_eq!(app.tab_summaries().len(), tabs_before);
         });
     }
@@ -12289,7 +13311,7 @@ mod tests {
         redraw(cx);
         cx.update(|_, app| {
             assert!(
-                state.read(app).row_menu().is_none(),
+                view.read(app).widgets().row_menu().is_none(),
                 "activating Duplicate dismisses the request menu"
             )
         });
@@ -12314,7 +13336,7 @@ mod tests {
         redraw(cx);
         cx.update(|_, app| {
             assert!(
-                state.read(app).row_menu().is_none(),
+                view.read(app).widgets().row_menu().is_none(),
                 "activating Duplicate dismisses the folder menu"
             )
         });
@@ -12369,7 +13391,11 @@ mod tests {
         });
 
         cx.update(|_, app| {
-            state.update(app, |state, cx| state.activate_tab_id(source_tab, cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.activate_tab_id(source_tab, cx, widgets)
+                })
+            });
         });
         cx.update(|_, app| {
             let app = state.read(app);
@@ -12499,7 +13525,7 @@ mod tests {
         let state = shell_state(&view, cx);
         let slug = collection.id.clone();
         let filter = auth.id.to_string();
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         cx.update(|window, app| {
             search.update(app, |input, cx| {
                 input.set_content(filter.clone(), window, cx);
@@ -12602,7 +13628,7 @@ mod tests {
         });
 
         // Search reaches metadata that only the unloaded summary carries.
-        let search = cx.update(|_, app| state.read(app).sidebar_search().clone());
+        let search = cx.update(|_, app| view.read(app).widgets().sidebar_search.clone());
         cx.update(|window, app| {
             search.update(app, |input, cx| {
                 input.set_content("needle", window, cx);
@@ -12637,8 +13663,10 @@ mod tests {
         assert_eq!(names, ["Alpha", "Zeta"]);
 
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.select_request(cx, Some(zeta.id));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_request(cx, Some(zeta.id), widgets);
+                })
             });
         });
         let names = cx.update(|_, app| {
@@ -12702,7 +13730,7 @@ mod tests {
             );
         });
 
-        set_sidebar_search(&state, cx, "page=2");
+        set_sidebar_search(&view, cx, "page=2");
 
         assert!(
             cx.debug_bounds(leaked(format!("request-row-{}", paged.id)))
@@ -12741,9 +13769,9 @@ mod tests {
         let shell_store = store.clone();
         let (view, cx) =
             cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
 
-        set_sidebar_search(&state, cx, "page=2");
+        set_sidebar_search(&view, cx, "page=2");
 
         assert!(
             cx.debug_bounds(leaked(format!("request-row-{}", paged.id)))
@@ -12787,8 +13815,10 @@ mod tests {
                     .is_none(),
                 "the document starts unread"
             );
-            state.update(app, |state, cx| {
-                state.select_request(cx, Some(first.id));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_request(cx, Some(first.id), widgets);
+                })
             });
         });
         assert_eq!(
@@ -12799,8 +13829,10 @@ mod tests {
 
         // Opening another request leaves the first entry in memory.
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.select_request(cx, Some(second.id));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_request(cx, Some(second.id), widgets);
+                })
             });
         });
         assert_eq!(
@@ -12812,8 +13844,10 @@ mod tests {
         let path = store.request_file(&slug, first.id).expect("path");
         std::fs::write(&path, "not json").expect("corrupt the file");
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.select_request(cx, Some(first.id));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_request(cx, Some(first.id), widgets);
+                })
             });
         });
         assert_eq!(
@@ -12854,8 +13888,10 @@ mod tests {
         std::fs::write(&path, "{").expect("corrupt the file");
 
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.select_request(cx, Some(broken.id));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_request(cx, Some(broken.id), widgets);
+                })
             });
             let app = state.read(app);
             assert_eq!(app.opened_request(), None, "selection is cleared");
@@ -12911,27 +13947,33 @@ mod tests {
             }
         });
 
-        cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.begin_rename(
-                    crate::workspace::RenameTarget::Request {
-                        slug: slug.clone(),
-                        id: rename.id,
-                    },
-                    cx,
-                );
-                assert!(state.commit_rename("Sign in", cx));
-                state.open_move_picker(
-                    crate::workspace::MoveTarget::Request {
-                        slug: slug.clone(),
-                        id: move_me.id,
-                    },
-                    cx,
-                );
-                assert!(state.confirm_move(
-                    crate::workspace::MoveDestination::new(slug.clone(), Some(auth)),
-                    cx
-                ));
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.begin_rename(
+                        crate::workspace::RenameTarget::Request {
+                            slug: slug.clone(),
+                            id: rename.id,
+                        },
+                        window,
+                        cx,
+                        widgets,
+                    );
+                    assert!(state.commit_rename("Sign in", window, cx, widgets));
+                    state.open_move_picker(
+                        crate::workspace::MoveTarget::Request {
+                            slug: slug.clone(),
+                            id: move_me.id,
+                        },
+                        cx,
+                        widgets,
+                    );
+                    assert!(state.confirm_move(
+                        crate::workspace::MoveDestination::new(slug.clone(), Some(auth)),
+                        cx,
+                        widgets
+                    ));
+                })
             });
         });
         assert_eq!(
@@ -12951,15 +13993,18 @@ mod tests {
         );
 
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.request_delete(
-                    crate::workspace::DeleteTarget::Request {
-                        slug: slug.clone(),
-                        id: doomed.id,
-                    },
-                    cx,
-                );
-                assert!(state.confirm_delete(cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.request_delete(
+                        DeleteTarget::Request {
+                            slug: slug.clone(),
+                            id: doomed.id,
+                        },
+                        cx,
+                        widgets,
+                    );
+                    assert!(state.confirm_delete(cx));
+                })
             });
         });
         assert!(
@@ -12968,9 +14013,11 @@ mod tests {
         );
 
         let created = cx
-            .update(|_, app| {
-                state.update(app, |state, cx| {
-                    state.create_request_in(cx, &slug, None, "Fresh")
+            .update(|window, app| {
+                view.update(app, |shell, cx| {
+                    shell.with_state(cx, |state, cx, widgets| {
+                        state.create_request_in(window, cx, &slug, None, "Fresh", widgets)
+                    })
                 })
             })
             .expect("created request");
@@ -13009,8 +14056,10 @@ mod tests {
         let slug = collection.id.clone();
 
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.select_request(cx, Some(first.id));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_request(cx, Some(first.id), widgets);
+                })
             });
         });
         let editor = cx.update(|_, app| state.read(app).request_editor().clone());
@@ -13023,8 +14072,10 @@ mod tests {
         cx.run_until_parked();
 
         cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.select_request(cx, Some(second.id));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_request(cx, Some(second.id), widgets);
+                })
             });
         });
 
@@ -13172,12 +14223,18 @@ mod tests {
         // to the welcome screen without leaving a tab.
         for request in &requests {
             cx.update(|_, app| {
-                state.update(app, |state, cx| state.open_saved_request(request.id, cx));
+                view.update(app, |shell, cx| {
+                    shell.with_state(cx, |state, cx, widgets| {
+                        state.open_saved_request(request.id, cx, widgets)
+                    })
+                });
             });
         }
         for _ in &requests {
             cx.update(|_, app| {
-                state.update(app, |state, cx| state.close_active_tab(cx));
+                view.update(app, |shell, cx| {
+                    shell.with_state(cx, |state, cx, widgets| state.close_active_tab(cx, widgets))
+                });
             });
         }
         cx.update(|_, app| {
@@ -13367,13 +14424,19 @@ mod tests {
         let state = shell_state(&view, cx);
 
         cx.update(|_, app| {
-            state.update(app, |state, cx| state.open_saved_request(request.id, cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.open_saved_request(request.id, cx, widgets)
+                })
+            });
         });
         let tab = cx.update(|_, app| state.read(app).tab_summaries()[0].id);
         cx.update(|_, app| {
             // Closing it leaves the welcome screen and records the request as
             // recently opened.
-            state.update(app, |state, cx| state.close_tab(tab, cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.close_tab(tab, cx, widgets))
+            });
         });
         redraw(cx);
         let row = leaked(format!("welcome-recent-request-{}", request.id));
@@ -13411,9 +14474,10 @@ mod tests {
         cx.run_until_parked();
         redraw(cx);
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
             assert!(
-                !app.save_picker_open(),
+                !widgets.save_picker_open(),
                 "Ctrl+S must not open the save dialog over the welcome screen"
             );
             assert_eq!(app.content(), ContentView::Welcome);
@@ -13433,6 +14497,7 @@ mod tests {
         cx.simulate_keystrokes("secondary-w");
         cx.run_until_parked();
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
             assert_eq!(
                 app.content(),
@@ -13440,7 +14505,7 @@ mod tests {
                 "Ctrl+W must leave the welcome screen alone"
             );
             assert_eq!(app.tab_summaries().len(), 1);
-            assert!(!app.has_pending_close());
+            assert!(!widgets.has_pending_close());
         });
 
         cx.simulate_keystrokes("ctrl-tab");
@@ -13545,7 +14610,7 @@ mod tests {
 
         click(cx, "sidebar-new-collection");
         assert!(
-            cx.update(|_, app| state.read(app).collections_menu_open()),
+            cx.update(|_, app| view.read(app).widgets().collections_menu_open()),
             "the header control opens its menu"
         );
         assert!(
@@ -13562,27 +14627,27 @@ mod tests {
         click(cx, "collections-menu-import");
         // The panel's selector outlives its paint; the menu state is the
         // record of whether it is open.
-        assert!(!cx.update(|_, app| state.read(app).collections_menu_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().collections_menu_open()));
 
         // The header control toggles its menu closed again.
         redraw(cx);
         click(cx, "sidebar-new-collection");
-        assert!(cx.update(|_, app| state.read(app).collections_menu_open()));
+        assert!(cx.update(|_, app| view.read(app).widgets().collections_menu_open()));
         click(cx, "sidebar-new-collection");
-        assert!(!cx.update(|_, app| state.read(app).collections_menu_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().collections_menu_open()));
 
         // Opening the collections menu closes a row menu and vice versa.
         let row_menu = leaked(format!("row-menu-collection-{}", collection.id));
         redraw(cx);
         click(cx, row_menu);
-        assert!(cx.update(|_, app| state.read(app).row_menu().is_some()));
+        assert!(cx.update(|_, app| view.read(app).widgets().row_menu().is_some()));
         redraw(cx);
         click(cx, "sidebar-new-collection");
-        assert!(cx.update(|_, app| state.read(app).collections_menu_open()));
+        assert!(cx.update(|_, app| view.read(app).widgets().collections_menu_open()));
         // A painted selector outlives its paint, and the focus handle is
         // created on first open and kept, so only the state tells the truth.
         assert!(
-            cx.update(|_, app| state.read(app).row_menu().is_none()),
+            cx.update(|_, app| view.read(app).widgets().row_menu().is_none()),
             "at most one context menu is visible"
         );
         // The open menu hangs under the header and covers the rows beside it,
@@ -13616,10 +14681,10 @@ mod tests {
         );
         click(cx, deep_row_menu);
         assert!(
-            !cx.update(|_, app| state.read(app).collections_menu_open()),
+            !cx.update(|_, app| view.read(app).widgets().collections_menu_open()),
             "a row menu closes the collections menu"
         );
-        assert!(cx.update(|_, app| state.read(app).row_menu().is_some()));
+        assert!(cx.update(|_, app| view.read(app).widgets().row_menu().is_some()));
 
         // Choosing New closes the menu and starts the inline rename.
         redraw(cx);
@@ -13627,7 +14692,7 @@ mod tests {
         redraw(cx);
         click(cx, "collections-menu-new");
         redraw(cx);
-        assert!(!cx.update(|_, app| state.read(app).collections_menu_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().collections_menu_open()));
         assert!(
             cx.update(|_, app| state.read(app).workspace().rename_target.is_some()),
             "New collection starts its name editor"
@@ -13652,7 +14717,7 @@ mod tests {
         redraw(cx);
         assert!(cx.debug_bounds("curl-import-panel").is_some());
         assert!(
-            !cx.update(|_, app| state.read(app).collections_menu_open()),
+            !cx.update(|_, app| view.read(app).widgets().collections_menu_open()),
             "the menu closes behind the panel"
         );
         assert!(cx.debug_bounds("curl-import-name").is_some());
@@ -13661,12 +14726,16 @@ mod tests {
         assert!(cx.debug_bounds("curl-import-text").is_some());
 
         let (focused, name) = cx.update(|window, app| {
-            let state = state.read(app);
-            let area = state
+            let _state = state.read(app);
+            let area = view
+                .read(app)
+                .widgets()
                 .curl_import_text()
                 .expect("the panel opened")
                 .read(app);
-            let name = state
+            let name = view
+                .read(app)
+                .widgets()
                 .curl_import_name()
                 .expect("the panel opened")
                 .read(app);
@@ -13691,12 +14760,12 @@ mod tests {
         });
 
         // Cancel closes and keeps the draft for the next open.
-        set_curl_draft(&state, cx, "curl https://example.com/keep");
+        set_curl_draft(&view, cx, "curl https://example.com/keep");
         click(cx, "curl-import-cancel");
         redraw(cx);
         // Paint registers a selector for the life of the window, so whether
         // the panel is still mounted is read from the state.
-        assert!(cx.update(|_, app| !state.read(app).curl_import_open()));
+        assert!(cx.update(|_, app| !view.read(app).widgets().curl_import_open()));
         cx.update(|_, app| {
             assert_eq!(
                 state.read(app).workspace().collections.len(),
@@ -13710,8 +14779,9 @@ mod tests {
         });
         open_curl_panel(cx);
         cx.update(|_, app| {
-            let area = state
+            let area = view
                 .read(app)
+                .widgets()
                 .curl_import_text()
                 .expect("the panel reopened")
                 .read(app);
@@ -13722,7 +14792,7 @@ mod tests {
         cx.simulate_keystrokes("escape");
         redraw(cx);
         assert!(
-            cx.update(|_, app| !state.read(app).curl_import_open()),
+            cx.update(|_, app| !view.read(app).widgets().curl_import_open()),
             "Escape closes the panel"
         );
 
@@ -13731,15 +14801,15 @@ mod tests {
         click(cx, "sidebar-search");
         redraw(cx);
         assert!(
-            cx.update(|_, app| !state.read(app).curl_import_open()),
+            cx.update(|_, app| !view.read(app).widgets().curl_import_open()),
             "a click outside closes the panel"
         );
 
         // Escape also closes while the name field owns the keyboard.
         open_curl_panel(cx);
         let name_focus = cx.update(|_, app| {
-            state
-                .read(app)
+            view.read(app)
+                .widgets()
                 .curl_import_name()
                 .expect("the panel opened")
                 .read(app)
@@ -13750,7 +14820,7 @@ mod tests {
         cx.simulate_keystrokes("escape");
         redraw(cx);
         assert!(
-            cx.update(|_, app| !state.read(app).curl_import_open()),
+            cx.update(|_, app| !view.read(app).widgets().curl_import_open()),
             "Escape in the name field closes the panel"
         );
 
@@ -13773,7 +14843,7 @@ mod tests {
         redraw(cx);
         open_curl_panel(cx);
         set_curl_draft(
-            &state,
+            &view,
             cx,
             "curl 'https://api.example.com/v1/users?page=2' \
              -H 'Accept: application/json'\n\
@@ -13787,7 +14857,7 @@ mod tests {
         // gpui keeps a debug selector registered once it has been painted, so
         // the closing is asserted through the state the panel renders from.
         assert!(
-            cx.update(|_, app| !state.read(app).curl_import_open()),
+            cx.update(|_, app| !view.read(app).widgets().curl_import_open()),
             "a successful import closes the panel"
         );
 
@@ -13830,8 +14900,9 @@ mod tests {
         // The commands clear after a successful import.
         open_curl_panel(cx);
         cx.update(|_, app| {
-            let area = state
+            let area = view
                 .read(app)
+                .widgets()
                 .curl_import_text()
                 .expect("the panel reopened")
                 .read(app);
@@ -13873,12 +14944,8 @@ mod tests {
             "an existing destination hides the new-collection name"
         );
 
-        set_curl_draft(
-            &state,
-            cx,
-            "curl -X POST 'https://api.example.com/v1/users'",
-        );
-        set_curl_request_name(&state, cx, "Create user");
+        set_curl_draft(&view, cx, "curl -X POST 'https://api.example.com/v1/users'");
+        set_curl_request_name(&view, cx, "Create user");
         click(cx, "curl-import-submit");
         redraw(cx);
 
@@ -13924,12 +14991,12 @@ mod tests {
         redraw(cx);
         open_curl_panel(cx);
         set_curl_draft(
-            &state,
+            &view,
             cx,
             "curl 'https://api.example.com/v1/users'\n\
              curl -X POST 'https://api.example.com/v1/users'",
         );
-        set_curl_request_name(&state, cx, "Batch");
+        set_curl_request_name(&view, cx, "Batch");
         click(cx, "curl-import-submit");
         redraw(cx);
 
@@ -13973,7 +15040,7 @@ mod tests {
         redraw(cx);
         click(cx, "sidebar-new-collection");
         assert!(
-            cx.update(|_, app| !state.read(app).curl_import_open()),
+            cx.update(|_, app| !view.read(app).widgets().curl_import_open()),
             "opening the Collections menu closes the panel"
         );
         assert!(cx.debug_bounds("collections-menu-panel").is_some());
@@ -13983,7 +15050,7 @@ mod tests {
         redraw(cx);
         click(cx, "collections-menu-curl");
         assert!(
-            cx.update(|_, app| !state.read(app).curl_import_open()),
+            cx.update(|_, app| !view.read(app).widgets().curl_import_open()),
             "cURL import is disabled while a file import runs"
         );
         click(cx, "collections-menu-import");
@@ -13998,22 +15065,28 @@ mod tests {
         click(cx, "sidebar-new-collection");
         redraw(cx);
         open_curl_panel(cx);
-        cx.update(|_, app| state.update(app, |state, cx| state.choose_import_file(cx)));
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.choose_import_file(cx, widgets)
+                })
+            })
+        });
         redraw(cx);
         assert!(
-            cx.update(|_, app| !state.read(app).curl_import_open()),
+            cx.update(|_, app| !view.read(app).widgets().curl_import_open()),
             "starting a file import closes the panel"
         );
 
         // Import is disabled in the panel as well.
         open_curl_panel(cx);
-        set_curl_draft(&state, cx, "curl https://example.com/a");
+        set_curl_draft(&view, cx, "curl https://example.com/a");
         cx.update(|_, app| state.update(app, |state, cx| state.set_importing(true, cx)));
         redraw(cx);
         click(cx, "curl-import-submit");
         redraw(cx);
         assert!(
-            cx.update(|_, app| state.read(app).curl_import_open()),
+            cx.update(|_, app| view.read(app).widgets().curl_import_open()),
             "a disabled Import leaves the panel open"
         );
         cx.update(|_, app| {
@@ -14028,7 +15101,7 @@ mod tests {
         click(cx, "curl-import-submit");
         redraw(cx);
         assert!(
-            cx.update(|_, app| !state.read(app).curl_import_open()),
+            cx.update(|_, app| !view.read(app).widgets().curl_import_open()),
             "Import works again once the file import finishes"
         );
         cx.update(|_, app| {
@@ -14212,7 +15285,7 @@ mod tests {
         // The focus handle survives closing; the workspace target is the
         // state that says whether a row menu is open.
         assert!(
-            cx.update(|_, app| state.read(app).row_menu().is_none()),
+            cx.update(|_, app| view.read(app).widgets().row_menu().is_none()),
             "the row menu closes behind the confirmation"
         );
 
@@ -14220,7 +15293,7 @@ mod tests {
         click(cx, "export-cancel");
         // The confirmation's selector outlives its paint; the export target
         // is the state that mounts it.
-        assert!(cx.update(|_, app| state.read(app).export_target().is_none()));
+        assert!(cx.update(|_, app| view.read(app).widgets().export_target().is_none()));
         let target = dir.path().join("alpha.posthaste.json");
         assert!(!target.exists(), "a cancelled export writes no file");
         cx.update(|_, app| assert!(state.read(app).transfer_notice().is_none()));
@@ -14231,7 +15304,7 @@ mod tests {
         click(cx, export_item);
         redraw(cx);
         click(cx, "export-confirm-close");
-        assert!(cx.update(|_, app| state.read(app).export_target().is_none()));
+        assert!(cx.update(|_, app| view.read(app).widgets().export_target().is_none()));
         assert!(!target.exists(), "the corner cross writes no file");
 
         // Choosing a path writes the bundle.
@@ -14241,7 +15314,7 @@ mod tests {
         redraw(cx);
         click(cx, "export-choose-path");
         assert!(
-            cx.update(|_, app| state.read(app).export_target().is_none()),
+            cx.update(|_, app| view.read(app).widgets().export_target().is_none()),
             "the panel closes before the save dialog"
         );
         let chosen = target.clone();
@@ -14305,15 +15378,16 @@ mod tests {
             "the plain-text credentials warning is shown"
         );
         cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
             let app = state.read(app);
             assert_eq!(app.export_format(), ExportFormat::PostmanCollection);
-            assert_eq!(app.export_target(), Some(collection.id.as_str()));
+            assert_eq!(widgets.export_target(), Some(collection.id.as_str()));
         });
 
         let target = dir.path().join("alpha.postman_collection.json");
         click(cx, "export-choose-path");
         assert!(
-            cx.update(|_, app| state.read(app).export_target().is_none()),
+            cx.update(|_, app| view.read(app).widgets().export_target().is_none()),
             "the panel closes before the save dialog"
         );
         let chosen = target.clone();
@@ -14379,11 +15453,18 @@ mod tests {
             .join("missing-directory")
             .join("alpha.postman_collection.json");
         cx.update(|_, app| {
-            let _ = state.update(app, |state, cx| {
-                state.begin_export(collection.id.clone(), ExportFormat::PostmanCollection, cx);
-                // A missing directory makes the write fail without touching
-                // any permissions on the host.
-                state.export_to_path(&collection.id, &missing, cx)
+            let _ = view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.begin_export(
+                        collection.id.clone(),
+                        ExportFormat::PostmanCollection,
+                        cx,
+                        widgets,
+                    );
+                    // A missing directory makes the write fail without touching
+                    // any permissions on the host.
+                    state.export_to_path(&collection.id, &missing, cx)
+                })
             });
         });
 
@@ -14619,7 +15700,7 @@ mod tests {
 
         assert!(cx.debug_bounds("inspector-content").is_some());
         assert_eq!(
-            cx.update(|_, app| state.read(app).inspector_tab()),
+            cx.update(|_, app| view.read(app).widgets().inspector_tab()),
             Some(tab),
             "the dialog describes the active tab"
         );
@@ -14676,7 +15757,11 @@ mod tests {
         // Open and paint once without running the background executor, so the
         // dialog is observed between its first frame and the result.
         cx.update(|window, app| {
-            state.update(app, |state, cx| state.open_inspector(window, cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.open_inspector(window, cx, widgets)
+                })
+            });
         });
         redraw(cx);
         assert!(
@@ -14717,7 +15802,7 @@ mod tests {
             })
         };
         let closed = |cx: &mut VisualTestContext| {
-            cx.update(|_, app| state.read(app).inspector_tab().is_none())
+            cx.update(|_, app| view.read(app).widgets().inspector_tab().is_none())
         };
 
         // Escape closes and returns the keyboard to the URL field.
@@ -14725,7 +15810,7 @@ mod tests {
         cx.run_until_parked();
         redraw(cx);
         let inspector_focus = cx
-            .update(|_, app| state.read(app).inspector_focus().cloned())
+            .update(|_, app| view.read(app).widgets().inspector_focus.clone())
             .expect("the dialog holds a focus handle");
         assert!(cx.update(|window, _| inspector_focus.is_focused(window)));
         cx.simulate_keystrokes("escape");
@@ -14862,12 +15947,12 @@ mod tests {
             cx,
             posthaste_core::preferences::PreferencesStore::at(preferences_dir.path()),
         );
-        let state = shell_state(&view, cx);
+        let _state = shell_state(&view, cx);
 
         // A tall window gives every section room; the dialog needs no bar.
         cx.simulate_resize(gpui::size(px(1080.), px(1200.)));
         cx.run_until_parked();
-        open_settings(&state, cx);
+        open_settings(&view, cx);
         redraw(cx);
         assert!(cx.debug_bounds("settings-content").is_some());
         assert!(
@@ -14901,7 +15986,7 @@ mod tests {
             posthaste_core::preferences::PreferencesStore::at(preferences_dir.path()),
         );
         let state = shell_state(&view, cx);
-        open_settings(&state, cx);
+        open_settings(&view, cx);
 
         assert_eq!(
             settings_preferences(&state, cx).language,
@@ -14950,7 +16035,7 @@ mod tests {
         cx.simulate_resize(gpui::size(px(1920.), px(1600.)));
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
-        open_settings(&state, cx);
+        open_settings(&view, cx);
         assert!(cx.debug_bounds("settings-dialog").is_some());
 
         // Theme: selecting Light repaints the palette, and Dark returns to it.
@@ -15123,7 +16208,7 @@ mod tests {
         cx.simulate_resize(gpui::size(px(1920.), px(1600.)));
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
-        open_settings(&state, cx);
+        open_settings(&view, cx);
 
         for selector in [
             "settings-theme-dark",
@@ -15165,11 +16250,11 @@ mod tests {
         // the blank-field restore below runs from the field's blur.
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
-        open_settings(&state, cx);
+        open_settings(&view, cx);
 
         let font = cx.update(|_, app| {
-            state
-                .read(app)
+            view.read(app)
+                .widgets()
                 .settings_numbers()
                 .get(NumberSetting::Font)
                 .clone()
@@ -15218,7 +16303,7 @@ mod tests {
         cx.simulate_keystrokes("secondary-a backspace");
         redraw(cx);
         let focus = cx
-            .update(|_, app| state.read(app).settings_focus().cloned())
+            .update(|_, app| view.read(app).widgets().settings_focus.clone())
             .expect("the settings dialog holds a focus handle");
         cx.update(|window, _| window.focus(&focus));
         redraw(cx);
@@ -15231,7 +16316,7 @@ mod tests {
         redraw(cx);
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
-        assert!(!cx.update(|_, app| state.read(app).settings_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().settings_open()));
 
         crate::metrics::set_editor_font_size(previous_font);
     }
@@ -15249,7 +16334,7 @@ mod tests {
             (state.active_tab_position().0, state.shell().draft().clone())
         });
 
-        open_settings(&state, cx);
+        open_settings(&view, cx);
         assert!(cx.debug_bounds("settings-dialog").is_some());
         assert!(cx.debug_bounds("settings-dialog-backdrop").is_some());
         cx.update(|_, app| {
@@ -15262,10 +16347,10 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         redraw(cx);
-        assert!(!cx.update(|_, app| state.read(app).settings_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().settings_open()));
 
         // The shell shortcuts stay inert behind the dialog.
-        open_settings(&state, cx);
+        open_settings(&view, cx);
         let tabs = cx.update(|_, app| state.read(app).tab_summaries().len());
         cx.simulate_keystrokes("secondary-t");
         cx.run_until_parked();
@@ -15280,15 +16365,18 @@ mod tests {
                 &draft,
                 "typing does not reach the URL"
             );
-            assert!(state.settings_open(), "the dialog stays open");
+            assert!(
+                view.read(app).widgets().settings_open(),
+                "the dialog stays open"
+            );
         });
 
         // The close control dismisses it.
         click(cx, "settings-close");
-        assert!(!cx.update(|_, app| state.read(app).settings_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().settings_open()));
 
         // A click on the backdrop, away from the centered card, dismisses it.
-        open_settings(&state, cx);
+        open_settings(&view, cx);
         let bounds = cx
             .debug_bounds("settings-dialog-backdrop")
             .expect("the backdrop covers the window");
@@ -15300,7 +16388,7 @@ mod tests {
         );
         cx.run_until_parked();
         redraw(cx);
-        assert!(!cx.update(|_, app| state.read(app).settings_open()));
+        assert!(!cx.update(|_, app| view.read(app).widgets().settings_open()));
     }
 
     #[gpui::test]
@@ -15318,7 +16406,10 @@ mod tests {
         redraw(cx);
         cx.update(|_, app| {
             let state = state.read(app);
-            assert!(state.settings_open(), "Ctrl+, opens the dialog");
+            assert!(
+                view.read(app).widgets().settings_open(),
+                "Ctrl+, opens the dialog"
+            );
             assert_eq!(state.shell().draft(), &draft);
         });
     }
@@ -15340,7 +16431,10 @@ mod tests {
         redraw(cx);
         cx.update(|window, app| {
             let state = state.read(app);
-            assert!(state.settings_open(), "the control opens the dialog");
+            assert!(
+                view.read(app).widgets().settings_open(),
+                "the control opens the dialog"
+            );
             assert_eq!(state.active_tab_position().0, tab);
             assert_eq!(state.shell().draft(), &draft);
             assert!(
@@ -15360,7 +16454,7 @@ mod tests {
             posthaste_core::preferences::PreferencesStore::at(&preferences_root),
         );
         let state = shell_state(&view, cx);
-        open_settings(&state, cx);
+        open_settings(&view, cx);
         cx.update(|_, app| {
             state.update(app, |state, cx| {
                 state.update_preferences(cx, |preferences| {
@@ -15510,15 +16604,19 @@ mod tests {
 
         // An inline rename and an open row menu change a row's contents, not
         // its measured pitch.
-        cx.update(|_, app| {
-            state.update(app, |state, cx| {
-                state.begin_rename(
-                    crate::workspace::RenameTarget::Request {
-                        slug: demo.id.clone(),
-                        id: login.id,
-                    },
-                    cx,
-                );
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.begin_rename(
+                        crate::workspace::RenameTarget::Request {
+                            slug: demo.id.clone(),
+                            id: login.id,
+                        },
+                        window,
+                        cx,
+                        widgets,
+                    );
+                })
             });
         });
         redraw(cx);
@@ -15671,7 +16769,7 @@ mod tests {
             "the URL line stays inside the taller row"
         );
 
-        set_sidebar_search(&state, cx, "missing");
+        set_sidebar_search(&view, cx, "missing");
         assert!(cx.debug_bounds("history-no-matches").is_some());
         cx.update(|_, app| state.read(app).navigation_reset_rows_built());
         redraw(cx);
@@ -15740,7 +16838,11 @@ mod tests {
         );
 
         cx.update(|_, app| {
-            state.update(app, |state, cx| state.select_history(offscreen, cx));
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_history(offscreen, cx, widgets)
+                })
+            });
         });
         redraw(cx);
 

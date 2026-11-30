@@ -12,6 +12,7 @@ mod i18n;
 mod metrics;
 mod overlay;
 mod persistence;
+mod shell_widgets;
 #[cfg(test)]
 mod test_globals;
 #[cfg(test)]
