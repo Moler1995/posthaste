@@ -36,7 +36,7 @@ const SUBCLASS_ID: usize = 0x474E_4E54;
 /// Width of the resize band above the content, in logical pixels. Windows
 /// keeps the hidden caption's top frame inside the client area, so this band
 /// covers the chrome the shell leaves bare above its title bar controls.
-const TOP_BAND: f32 = 4.;
+pub(crate) const TOP_BAND: f32 = 4.;
 
 /// Width of the resize band on the left, right, and bottom edges, in logical
 /// pixels. It spans the system sizing frame plus the gutter the shell paints

@@ -35,14 +35,12 @@ pub(crate) const CONTROL_WIDTH: f32 = 46.;
 /// instead of drifting away from them.
 pub(crate) const DRAG_MIN: Pixels = px(CONTROL_WIDTH);
 
-/// Height of the invisible resize band along the top edge. Windows keeps the
-/// caption's top frame inside the client area when the title bar is hidden, so
-/// the top [`FRAME_BAND`] of the row is the platform's resize target; the
-/// controls start below it so the resize edge stays reachable.
-pub(crate) const FRAME_BAND: Pixels = px(4.);
-
 /// The minimize, maximize-or-restore, and close controls at the caption row's
 /// right edge.
+///
+/// They sit on the row's bottom edge. The stretch above them stays free for
+/// the resize edge and the drag area; the tab strip's add control follows the
+/// chips instead, so it does not share their height.
 pub(crate) fn controls(window: &Window) -> impl IntoElement {
     let maximized = window.is_maximized();
     div()
@@ -51,7 +49,6 @@ pub(crate) fn controls(window: &Window) -> impl IntoElement {
         .items_end()
         .flex_shrink_0()
         .h_full()
-        .pt(FRAME_BAND)
         .child(control(
             "caption-minimize",
             assets::MINIMIZE,
@@ -167,11 +164,10 @@ mod tests {
     }
 
     #[test]
-    fn the_controls_fill_the_band_below_the_resize_edge() {
-        assert_eq!(
-            layout::CAPTION - FRAME_BAND,
-            layout::CAPTION_CONTROL,
-            "the controls take the row's height minus the resize band, which is the height the tab strip's add control uses to line up with them"
+    fn the_controls_leave_the_resize_edge_clear() {
+        assert!(
+            layout::CAPTION - layout::CAPTION_CONTROL >= px(window_frame::TOP_BAND),
+            "the controls sit on the row's bottom edge, clear of the resize band above them"
         );
     }
 

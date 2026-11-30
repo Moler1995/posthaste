@@ -456,11 +456,14 @@ pub mod layout {
     /// external spacing.
     pub const TREE_ROW: Pixels = px(32.);
     /// Caption row: the tab strip's row on Windows, matching the sidebar's
-    /// brand row.
-    pub const CAPTION: Pixels = px(36.);
-    /// Height of the caption row's controls. The row's top frame band belongs to
-    /// the window's resize edge, so the window controls and the tab strip's add
-    /// control share the band below it and their glyphs line up.
+    /// brand row. Taller than the chips by more than the resize band, so the
+    /// tabs keep a hand's width of air above them while the window controls
+    /// stay at their usual height along the row's bottom edge.
+    pub const CAPTION: Pixels = px(40.);
+    /// Height of the caption row's window controls. They sit on the row's
+    /// bottom edge; the stretch above them is the resize edge and the drag
+    /// area's breathing room. The tab strip's add control takes the chips'
+    /// compact height instead, so it lines up with them rather than with these.
     pub const CAPTION_CONTROL: Pixels = px(32.);
     /// Rendered size of a line icon. Glyph controls draw their marks at this
     /// size from the same asset style (one stroke, round caps), so the caption

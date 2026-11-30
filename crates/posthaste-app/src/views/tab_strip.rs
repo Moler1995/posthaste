@@ -178,8 +178,8 @@ fn caption_band() -> AnyElement {
 
 /// Height of the bare caption above the chips: the row's height less the chips
 /// that sit on its bottom edge. The system's top resize edge covers the first
-/// [`caption::FRAME_BAND`](super::caption::FRAME_BAND) of it, so the pressable
-/// part starts below that.
+/// [`window_frame::TOP_BAND`](super::window_frame::TOP_BAND) of it, so the
+/// pressable part starts below that.
 #[cfg(target_os = "windows")]
 fn caption_band_height() -> Pixels {
     layout::CAPTION - layout::CONTROL_COMPACT
@@ -1031,10 +1031,10 @@ pub(crate) fn close_confirmation_modal(
 
 /// The trailing add control opens a blank tab.
 ///
-/// It is drawn like the caption's window controls — one glyph style, one
-/// rendered size, one color, and the same band below the row's resize edge — so
-/// the two sets read as a single row of controls rather than as a text "+"
-/// beside a set of icons.
+/// It follows the chips rather than the window controls: same height, same top
+/// edge, same baseline. A press on it reads as the end of the tab run, not as
+/// one more caption button, so the add control keeps the chips' compact size
+/// while the window controls keep theirs.
 fn add_control(shell: Entity<AppShell>) -> AnyElement {
     div()
         .id("new-tab")
@@ -1044,7 +1044,7 @@ fn add_control(shell: Entity<AppShell>) -> AnyElement {
         .items_center()
         .justify_center()
         .w(layout::CONTROL_COMPACT)
-        .h(layout::CAPTION_CONTROL)
+        .h(layout::CONTROL_COMPACT)
         .rounded(radius::CONTROL)
         .cursor_pointer()
         .bg(theme::interaction::transparent())

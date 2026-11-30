@@ -6343,34 +6343,42 @@ mod tests {
             "the row ends at the window's right edge minus the gutter"
         );
 
-        let band = caption::FRAME_BAND;
         for selector in ["caption-minimize", "caption-maximize", "caption-close"] {
             let bounds = cx
                 .debug_bounds(selector)
                 .unwrap_or_else(|| panic!("missing debug selector {selector}"));
             assert_eq!(
                 bounds.origin.y,
-                row.origin.y + band,
-                "{selector} must leave the top resize band to the window frame"
+                row.origin.y + layout::CAPTION - layout::CAPTION_CONTROL,
+                "{selector} sits on the row's bottom edge"
             );
             assert_eq!(
                 bounds.size.height,
-                layout::CAPTION - band,
-                "{selector} should fill the row below the resize band"
+                layout::CAPTION_CONTROL,
+                "{selector} keeps the caption control height"
+            );
+            assert!(
+                bounds.origin.y - row.origin.y >= px(window_frame::TOP_BAND),
+                "{selector} must stay below the top resize band"
             );
         }
 
         let add = cx.debug_bounds("new-tab").expect("add control");
-        let minimize = cx
-            .debug_bounds("caption-minimize")
-            .expect("caption controls");
+        let chip = cx
+            .debug_bounds("request-tab-chip-0")
+            .expect("the blank tab's chip");
         assert_eq!(
-            add.origin.y, minimize.origin.y,
-            "the add control shares the window controls' band, so the two sets of glyphs line up"
+            add.origin.y, chip.origin.y,
+            "the add control follows the chips: same top edge"
         );
         assert_eq!(
-            add.size.height, minimize.size.height,
-            "the add control and the window controls are the same height"
+            add.size.height, chip.size.height,
+            "the add control follows the chips: same height"
+        );
+        assert_eq!(
+            add.origin.y + add.size.height,
+            chip.origin.y + chip.size.height,
+            "the add control sits on the chips' baseline"
         );
         let drag = cx
             .debug_bounds("caption-drag")
@@ -8867,6 +8875,9 @@ mod tests {
             .debug_bounds("tab-strip-caption-band")
             .expect("the strip draws caption space above its chips");
         let add = cx.debug_bounds("new-tab").expect("the add control");
+        let chip = cx
+            .debug_bounds("request-tab-chip-0")
+            .expect("the blank tab's chip");
 
         assert_eq!(
             band.origin.y, strip.origin.y,
@@ -8880,6 +8891,14 @@ mod tests {
             band.origin.y + band.size.height,
             add.origin.y,
             "the band ends where the chips begin, so the empty top of the row drags the window"
+        );
+        assert_eq!(
+            add.origin.y, chip.origin.y,
+            "the add control starts with the chips"
+        );
+        assert_eq!(
+            add.size.height, chip.size.height,
+            "the add control keeps the chips' height"
         );
     }
 
