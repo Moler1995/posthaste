@@ -18,8 +18,8 @@ Latin text never depends on the platform's font substitution.
 
 | File | Weight | Size | SHA-256 |
 | --- | --- | --- | --- |
-| `PosthasteSansSC-Regular.ttf` | 400 | 2.39 MiB | `1d64ab61ee3600a9c025f90628b37cf573d0c202de26d7477d4a2004ba846586` |
-| `PosthasteSansSC-SemiBold.ttf` | 600 | 2.39 MiB | `ea69154f2802567de479835764b5bcdd16f871f4ec315f348684fca54b2eb8dc` |
+| `PosthasteSansSC-Regular.ttf` | 400 | 2.39 MiB | `e4ccca978c5a67d17d7e2a00f8b40254ed0ad6b5484dbfe24604074f26cdd449` |
+| `PosthasteSansSC-SemiBold.ttf` | 600 | 2.39 MiB | `29abfa0a2300729a0a465fda4f0824bd7cd0983c203573f32c9434370459faa3` |
 
 Release impact: the portable Windows executable grew from 36,752,896 to
 42,479,616 bytes (5.46 MiB), roughly the two subsets (4.78 MiB) plus ordinary
@@ -30,6 +30,12 @@ general punctuation, currency, arrows, mathematical operators, box drawing,
 geometric shapes, miscellaneous symbols, CJK punctuation, and halfwidth/fullwidth
 forms. Characters outside the subset fall back to an installed Han-capable
 family.
+
+The generator redraws U+2026 (`…`) as three periods on the baseline. Upstream
+centers it in the em box for Chinese typography, which reads as a raised mark
+after the Latin text in mixed interface labels such as "Export Posthaste…". The
+glyph is rebuilt from the face's own period and takes the three periods'
+combined advance, so it lays out exactly like `...` at that weight.
 
 ## Regenerating
 

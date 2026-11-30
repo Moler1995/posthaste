@@ -3,8 +3,8 @@
 
 The application ships `Posthaste Sans SC` at 400 and 600. This script instances
 the upstream variable font at those weights, subsets it to the characters the
-interface can draw, renames the family, and writes the two binaries plus the
-upstream licence next to them.
+interface can draw, redraws the ellipsis on the baseline, renames the family,
+and writes the two binaries plus the upstream licence next to them.
 
 Upstream: Noto Sans SC, SIL Open Font License 1.1.
 Source:   https://github.com/google/fonts/tree/main/ofl/notosanssc
@@ -27,6 +27,8 @@ import sys
 from pathlib import Path
 
 from fontTools import subset
+from fontTools.pens.transformPen import TransformPen
+from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 from fontTools.varLib import instancer
 
@@ -79,6 +81,30 @@ def requested_code_points() -> set[int]:
     return {ord(character) for character in code_points}
 
 
+def baseline_ellipsis(font: TTFont) -> None:
+    """Redraw U+2026 as three periods on the baseline.
+
+    The upstream face centers its ellipsis in the em box, which is the Chinese
+    convention and reads as a raised mark after Latin text in interface labels.
+    The glyph is rebuilt from three copies of the face's own period and takes
+    their combined advance, so it lays out exactly like `...` in that weight.
+    """
+    cmap = font.getBestCmap()
+    ellipsis = cmap.get(0x2026)
+    period = cmap.get(0x002E)
+    if ellipsis is None or period is None or ellipsis == period:
+        return
+    step, _ = font["hmtx"][period]
+    glyph_set = font.getGlyphSet()
+    pen = TTGlyphPen(glyph_set)
+    for index in range(3):
+        glyph_set[period].draw(TransformPen(pen, (1, 0, 0, 1, step * index, 0)))
+    glyph = pen.glyph()
+    glyph.recalcBounds(font["glyf"])
+    font["glyf"][ellipsis] = glyph
+    font["hmtx"][ellipsis] = (step * 3, glyph.xMin)
+
+
 def rename(font: TTFont, weight: int, subfamily: str, postscript: str) -> None:
     names = font["name"]
     values = {
@@ -121,6 +147,7 @@ def build_weight(source: Path, weight: int, subfamily: str, postscript: str, out
     subsetter = subset.Subsetter(options)
     subsetter.populate(unicodes=requested_code_points())
     subsetter.subset(instance)
+    baseline_ellipsis(instance)
 
     target = out / f"{postscript}.ttf"
     instance.save(target)
