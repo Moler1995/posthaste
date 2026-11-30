@@ -13,6 +13,8 @@
 //!   cursor, which gpui would otherwise reset to an arrow.
 //! - `WM_NCLBUTTONDOWN` starts the system's sizing loop directly, bypassing
 //!   gpui's input dispatch, which may consume the click.
+//! - `WM_MOVE` is held back while a caption drag runs, so the system can move
+//!   the window without gpui repainting the whole shell for every step.
 //!
 //! The caption itself ([`super::caption`]) uses the same direct approach for the
 //! move loop ([`begin_move`]) and for closing ([`request_close`]), so neither
@@ -21,6 +23,7 @@
 //! The subclass is installed once, on the window's own thread, and removes
 //! itself when the window is destroyed.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::zeroed;
 
@@ -40,6 +43,7 @@ const TOP_BAND: f32 = 4.;
 /// around its panels, so the cursor works from the very edge of the window.
 const SIDE_BAND: f32 = 16.;
 
+const WM_MOVE: u32 = 0x0003;
 const WM_CLOSE: u32 = 0x0010;
 const WM_NCHITTEST: u32 = 0x0084;
 const WM_SETCURSOR: u32 = 0x0020;
@@ -100,6 +104,7 @@ unsafe extern "system" {
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn ClientToScreen(hwnd: *mut c_void, point: *mut Point) -> i32;
     fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
     fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
@@ -245,6 +250,35 @@ pub(crate) fn install(window: &Window) {
     }
 }
 
+thread_local! {
+    /// Whether a caption drag owns the window right now. The system's move loop
+    /// sends a `WM_MOVE` for every pointer step; forwarding them makes gpui
+    /// rebuild the whole scene each time (see [`begin_move`]), so they are
+    /// swallowed until the loop returns.
+    static DRAG_IN_PROGRESS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Keeps [`DRAG_IN_PROGRESS`] set for the length of the move loop, including
+/// when the loop returns early.
+struct DragGuard;
+
+impl DragGuard {
+    fn enter() -> Self {
+        DRAG_IN_PROGRESS.with(|dragging| dragging.set(true));
+        Self
+    }
+}
+
+impl Drop for DragGuard {
+    fn drop(&mut self) {
+        DRAG_IN_PROGRESS.with(|dragging| dragging.set(false));
+    }
+}
+
+fn drag_in_progress() -> bool {
+    DRAG_IN_PROGRESS.with(Cell::get)
+}
+
 /// Hands the window to the system's move loop, as a press on a native caption
 /// does.
 ///
@@ -256,6 +290,14 @@ pub(crate) fn install(window: &Window) {
 /// `DefWindowProcW` is called directly instead of posting the message: the
 /// message would come back through this subclass and gpui's input dispatch, and
 /// gpui would treat it as an ordinary press before the loop ever started.
+///
+/// While the loop runs, every step of the window sends `WM_MOVE`. gpui answers
+/// each one through its moved callback by refreshing the window, and a refresh
+/// bypasses the view cache: the entire shell is rendered and repainted again
+/// (measured at roughly 37 ms per move in a debug build). The client content
+/// does not change when the window only moves, so the moves are swallowed and
+/// the final position is delivered once when the loop ends, keeping gpui's
+/// recorded origin and display current.
 pub(crate) fn begin_move(window: &Window) {
     let Some(hwnd) = hwnd_of(window) else {
         return;
@@ -263,9 +305,37 @@ pub(crate) fn begin_move(window: &Window) {
     // SAFETY: called on the window's own thread from its input handler; the
     // loop pumps this thread's message queue until the drag ends.
     unsafe {
+        let before = client_origin(hwnd);
+        let drag = DragGuard::enter();
         ReleaseCapture();
         DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+        drop(drag);
+        if let Some(after) = client_origin(hwnd)
+            && before != Some(after)
+        {
+            PostMessageW(hwnd, WM_MOVE, 0, move_lparam(after));
+        }
     }
+}
+
+/// The client area's top-left in screen coordinates, which is the point a
+/// `WM_MOVE` carries.
+unsafe fn client_origin(hwnd: *mut c_void) -> Option<(i32, i32)> {
+    unsafe {
+        let mut point = Point::default();
+        if ClientToScreen(hwnd, &mut point) == 0 {
+            return None;
+        }
+        Some((point.x, point.y))
+    }
+}
+
+/// Packs a screen point the way `WM_MOVE` carries it: the x coordinate in the
+/// low word and y in the high word. Negative coordinates (a monitor left of or
+/// above the primary one) stay in the signed word.
+fn move_lparam(origin: (i32, i32)) -> isize {
+    let (x, y) = origin;
+    (((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as isize
 }
 
 /// Closes the window the way the system close button does.
@@ -327,6 +397,10 @@ unsafe extern "system" fn subclass_proc(
                 }
                 result
             }
+            // A caption drag moves the window without changing anything it
+            // paints. gpui would refresh the whole scene for each step; hold
+            // the moves back until `begin_move` posts the final one.
+            WM_MOVE if drag_in_progress() => 0,
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, subclass_proc, SUBCLASS_ID);
                 DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -424,5 +498,21 @@ mod tests {
             assert_eq!(frame_of(frame.code()), Some(frame));
             assert!(!frame.cursor().is_null());
         }
+    }
+
+    #[test]
+    fn move_lparam_packs_the_client_origin_in_signed_words() {
+        let packed = move_lparam((320, 180)) as u32;
+        assert_eq!((packed & 0xffff) as i16, 320);
+        assert_eq!((packed >> 16) as u16 as i16, 180);
+    }
+
+    #[test]
+    fn move_lparam_keeps_negative_origins() {
+        // A monitor left of or above the primary one puts the client origin at
+        // a negative screen coordinate; both words are signed.
+        let packed = move_lparam((-1080, -40)) as u32;
+        assert_eq!((packed & 0xffff) as i16, -1080);
+        assert_eq!((packed >> 16) as u16 as i16, -40);
     }
 }
