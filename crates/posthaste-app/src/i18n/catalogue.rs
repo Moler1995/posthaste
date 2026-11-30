@@ -154,8 +154,8 @@ text_table! {
     // Variables.
     PlaceholderVariableName => "name" / "名称",
     PlaceholderVariableValue => "value" / "值",
-    EnvironmentNameHeader => "NAME" / "名称",
-    EnvironmentValueHeader => "VALUE" / "值",
+    EnvironmentNameHeader => "Name" / "名称",
+    EnvironmentValueHeader => "Value" / "值",
     EnvironmentNoVariables => "No variables yet" / "尚无变量",
     EnvironmentOverridesGlobal => "Overrides the global value" / "覆盖全局值",
     AssistClickToSet => "Click to set a value." / "点击以设置值。",
@@ -208,7 +208,7 @@ text_table! {
     InspectProblemEmptyUrl => "The URL is empty." / "地址为空。",
 
     // The response pane.
-    ResponseSectionLabel => "RESPONSE" / "响应",
+    ResponseSectionLabel => "Response" / "响应",
     ResponseIdleTitle => "Send a request to see the response" / "发送请求以查看响应",
     ResponseIdleDetail => "Nothing is sent until you press Send." / "按下发送之前不会发送任何内容。",
     ResponseNoResponseYet => "No response yet" / "尚无响应",
@@ -395,9 +395,9 @@ text_table! {
     ProtocolWebSocketShort => "WS" / "WS",
 
     // The WebSocket session pane. The region label follows the pane-header
-    // convention other panels use (RESPONSE, NAME, VALUE): an uppercase
-    // eyebrow, because it names a region rather than the technology.
-    WsSectionLabel => "WEBSOCKET" / "WEBSOCKET",
+    // convention other panels use (Response, Name, Value): sentence case, with
+    // `WebSocket` kept as the proper noun in both languages.
+    WsSectionLabel => "WebSocket" / "WebSocket",
     WsNoSession => "No session is open" / "尚未建立会话",
     WsNoSessionHint => "Connect from the command bar to open a WebSocket session." / "从命令栏连接以打开 WebSocket 会话。",
     WsConnecting => "Connecting…" / "正在连接…",

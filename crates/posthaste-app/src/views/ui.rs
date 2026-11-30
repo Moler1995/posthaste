@@ -622,7 +622,7 @@ impl EmptyStateScale {
     }
 }
 
-/// A composed empty or status state: an optional uppercase eyebrow, a title,
+/// A composed empty or status state: an optional eyebrow, a title,
 /// an optional one-line detail, and an optional action. Every region that has
 /// nothing to show — a pane before a response, an empty table, a stopped request
 /// — uses this builder so those states share one hierarchy instead of each
@@ -673,15 +673,15 @@ pub(crate) fn shortcut_hint(shortcut: Shortcut) -> impl IntoElement {
 }
 
 impl EmptyState {
-    /// The small uppercase label above the title. `color` carries the state's
-    /// hue: a method color while in flight, danger on failure, tertiary when
-    /// idle.
+    /// The small label above the title, rendered as the catalogue provides it.
+    /// `color` carries the state's hue: a method color while in flight, danger
+    /// on failure, tertiary when idle.
     pub(crate) fn eyebrow(mut self, label: impl Into<SharedString>, color: gpui::Rgba) -> Self {
         self.root = self.root.child(
             div()
                 .text_role(type_role::MICRO)
                 .text_color(color)
-                .child(label.into().to_uppercase()),
+                .child(label.into()),
         );
         self
     }
@@ -922,7 +922,7 @@ pub(crate) fn tab(label: impl Into<SharedString>, active: bool, accent: gpui::Rg
     }
 }
 
-/// An uppercase section label with an optional count beside it.
+/// A section label in sentence case with an optional count beside it.
 ///
 /// The count reads as metadata for the label rather than as another action, so
 /// it sits directly after the label instead of at the far right, next to the
@@ -936,7 +936,7 @@ pub(crate) fn section_header(label: &str, count: Option<usize>) -> Div {
         .gap(space::S6)
         .text_role(type_role::SECTION)
         .text_color(theme::text::secondary())
-        .child(label.to_uppercase());
+        .child(label.to_owned());
 
     match count {
         Some(count) => {

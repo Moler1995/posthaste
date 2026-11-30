@@ -15,8 +15,8 @@
 //! ```
 //!
 //! gpui 0.2.2 has no text-transform or letter-spacing support, so the section
-//! role supplies size, line height, and weight; callers pass already-uppercase
-//! copy where the design calls for it.
+//! role supplies size, line height, and weight; callers render the catalogue's
+//! copy as it is, in sentence case.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -327,7 +327,7 @@ pub mod type_role {
     pub const DISPLAY: TypeRole = TypeRole::new(20., 28., FontWeight::SEMIBOLD, false);
     /// Persistent pane-region label.
     pub const PANE_TITLE: TypeRole = TypeRole::new(16., 24., FontWeight::SEMIBOLD, false);
-    /// `HEADERS`, `BODY`, `HISTORY` — uppercase copy at the call site.
+    /// `Headers`, `Body`, `History` — sentence-case copy at the call site.
     pub const SECTION: TypeRole = TypeRole::new(12., 18., FontWeight::SEMIBOLD, false);
     /// Default UI text.
     pub const BODY: TypeRole = TypeRole::new(14., 22., FontWeight::NORMAL, false);

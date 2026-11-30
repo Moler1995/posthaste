@@ -106,5 +106,8 @@ removed, cropped to the stamp with a 4 % margin — used where the mark has to
 float on the app's own surface instead of sitting on an icon tile.
 
 Type in the lockups is a placeholder: Bahnschrift 700 / Consolas. No licensed face chosen.
+Interface section labels are set in the `SECTION` role and sentence case, rendered
+exactly as the localization catalogue stores them and in the same shape in both
+languages; the seal's inscription is the one intentional all-caps voice.
 Only the practical collision review above was done — Post Haste (Digital Rebellion)
 and EasyPost remain known collisions, and the project is not affiliated with either.
