@@ -45,7 +45,11 @@ the tests pass) and, where the automated launch applies, **runtime-checked**
    creation and painting.
 
 The launch log names the font families selected at startup, for example
-`resolved ui font family family=Segoe UI source=Preferred`. The families are
+`resolved font families interface=Posthaste Sans SC source=Bundled
+companion_registered=true mono=Consolas mono_source=Preferred
+han_fallback="Microsoft YaHei UI"`. The interface family is the bundled
+companion; when it cannot be registered the log reports the failure and names
+the platform UI face it substituted. The code family and the Han fallback are
 chosen from what the host actually has installed, so a host without the
 preferred faces still starts and renders with the next available family.
 
@@ -58,7 +62,7 @@ Cmd on macOS.
 | # | Check | What to observe |
 | --- | --- | --- |
 | 1 | Window creation and painting | The window opens at a usable size and shows the full interface; no blank or half-painted frame after a second. |
-| 2 | UI and code fonts | Interface text uses the platform's UI face and code uses a monospace face; neither has visible metrics glitches. |
+| 2 | UI and code fonts | Interface text uses the bundled companion (`Posthaste Sans SC`, the startup log says `source=Bundled`) and code uses a monospace face; neither has visible metrics glitches. |
 | 3 | Chinese text | A request name and a response body containing Chinese render as glyphs, not missing-glyph boxes. |
 | 4 | Window chrome and controls | The title bar shows the workspace, recents, and settings; minimize, maximize/restore, and close work. On Windows the in-app bar also drags, snaps, and resizes from every edge and corner. Linux and macOS use native decorations. |
 | 5 | Display scaling | At a non-100% scale factor (or after moving the window between displays), text and controls stay sharp and correctly sized. |
@@ -69,6 +73,7 @@ Cmd on macOS.
 | 10 | HTTP request and JSON response | Send a request and see status, timing, size, headers, and a collapsible JSON tree in the response viewer. |
 | 11 | WebSocket session | Connect to an echo endpoint, send a text frame, and receive it in the frame log. |
 | 12 | Language and theme switching | Switch the interface between English and 简体中文 and between dark, light, and system; every visible string and color follows without a restart. |
+| 13 | Chinese typography | English labels keep an even texture at 400 and 600 weights (the route gate's verdict), Chinese labels at 600 weight stay readable rather than too light or artificially bold, and both look right in dark, light, and warm. Characters outside GB2312 (for example a rare surname or an emoji) render through the Han fallback named in the startup log. |
 
 ## Recording a result
 

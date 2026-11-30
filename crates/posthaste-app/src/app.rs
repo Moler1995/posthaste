@@ -5,8 +5,8 @@ use std::cell::Cell;
 use async_channel::{Receiver, Sender, TrySendError};
 use bytes::Bytes;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Rgba, ScrollHandle, Task,
-    WeakEntity, Window, point, px,
+    AppContext as _, Context, Entity, FocusHandle, Rgba, ScrollHandle, Task, WeakEntity, Window,
+    point, px,
 };
 use posthaste_core::cookies::{CookieJar, has_manual_cookie_header};
 use posthaste_core::error::PosthasteError;
@@ -54,6 +54,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::draft::DraftChange;
 use crate::history::{HistoryState, unix_millis_now};
 use crate::i18n::{self, Key, MessageKey, counted};
 use crate::metrics;
@@ -63,8 +64,8 @@ use crate::theme::{self, Mode};
 use crate::views::environment_panel::EnvironmentPanel;
 use crate::views::navigation::NavigationModel;
 use crate::views::request_editor::RequestEditor;
-use crate::views::response_pane::{preview_body, preview_stored_body};
-use crate::views::response_viewer::ResponseViewer;
+use crate::views::response_pane::preview_stored_body;
+use crate::views::response_viewer::{ResponsePresentation, ResponseViewer};
 use crate::views::script_preview::JarCookieNote;
 use crate::views::text_area::TextArea;
 use crate::views::text_input::TextInput;
@@ -177,7 +178,8 @@ pub enum ExecutionState {
     },
     Completed {
         request: RequestId,
-        response: ResponseRecord,
+        /// Built once when the run finishes; the viewer shares this value.
+        response: Arc<ResponsePresentation>,
     },
     Failed {
         request: RequestId,
@@ -203,7 +205,15 @@ impl ExecutionState {
         matches!(self, Self::InFlight { .. })
     }
 
-    pub fn response(&self) -> Option<&ResponseRecord> {
+    pub fn response(&self) -> Option<&ResponsePresentation> {
+        match self {
+            Self::Completed { response, .. } => Some(response),
+            _ => None,
+        }
+    }
+
+    /// The shared presentation, for handing to the viewer without a copy.
+    pub fn presentation(&self) -> Option<&Arc<ResponsePresentation>> {
         match self {
             Self::Completed { response, .. } => Some(response),
             _ => None,
@@ -488,7 +498,7 @@ impl ShellState {
 
     // Exposed for the response viewer and future history wiring.
     #[allow(dead_code)]
-    pub fn current_response(&self) -> Option<&ResponseRecord> {
+    pub fn current_response(&self) -> Option<&ResponsePresentation> {
         self.execution.response()
     }
 
@@ -508,6 +518,12 @@ impl ShellState {
     /// Replaces the request shown in the request pane.
     pub fn set_draft(&mut self, request: RequestSpec) {
         self.draft = request;
+    }
+
+    /// Applies one editor field change to the draft and reports whether the
+    /// request's accent (method or protocol) changed with it.
+    pub fn apply_draft_change(&mut self, change: DraftChange) -> bool {
+        change.apply_to(&mut self.draft)
     }
 
     /// Restores the empty placeholder draft.
@@ -535,7 +551,10 @@ impl ShellState {
         let ExecutionState::InFlight { request } = self.execution else {
             return false;
         };
-        self.execution = ExecutionState::Completed { request, response };
+        self.execution = ExecutionState::Completed {
+            request,
+            response: Arc::new(ResponsePresentation::from_record(response)),
+        };
         true
     }
 
@@ -621,6 +640,19 @@ pub struct TabSummary {
     pub can_close_to_left: bool,
 }
 
+impl RequestTab {
+    /// Clears the pending-save flag and returns the draft to write. The draft
+    /// is read and cloned here, at write time; the keystroke path only sets the
+    /// flag.
+    fn take_pending_save(&mut self) -> Option<RequestSpec> {
+        if !self.pending_save {
+            return None;
+        }
+        self.pending_save = false;
+        Some(self.shell.draft().clone())
+    }
+}
+
 /// One open request context: its own draft, selection, execution, undoable
 /// editor, and response viewer. Tabs share nothing but the workspace.
 pub struct RequestTab {
@@ -630,8 +662,9 @@ pub struct RequestTab {
     pub response: Entity<ResponseViewer>,
     /// The WebSocket pane presented when the draft's protocol is WebSocket.
     pub ws_panel: Entity<WebSocketPanel>,
-    /// The selected request's latest edit waiting for the debounced save.
-    pending_save: Option<RequestSpec>,
+    /// Whether the selected request has an edit waiting for the debounced
+    /// save. The write reads the draft itself, so this holds no second copy.
+    pending_save: bool,
     /// Incremented on every edit so stale debounce timers become no-ops.
     edit_generation: u64,
     /// Whether the current draft is on disk, edited, or failed to save.
@@ -1124,7 +1157,7 @@ fn build_tab(
         editor,
         response,
         ws_panel,
-        pending_save: None,
+        pending_save: false,
         edit_generation: 0,
         save_state: RequestSaveState::NoTarget,
         origin: DocumentOrigin::new(),
@@ -1316,7 +1349,7 @@ fn restore_tab_presentation(
             };
             tab.shell.execution = ExecutionState::Completed {
                 request: tab.shell.draft().id,
-                response,
+                response: Arc::new(ResponsePresentation::from_record(response)),
             };
             show_stored_body(&tab.response, stored, entry.request.method, cx);
             return;
@@ -1359,7 +1392,7 @@ fn show_stored_body(
     let preview = preview_stored_body(stored);
     let body = Bytes::from(stored.body.clone());
     viewer.update(cx, |viewer, cx| {
-        viewer.show(
+        viewer.show_parts(
             stored.headers.clone(),
             stored.cookies.clone(),
             preview,
@@ -2955,14 +2988,14 @@ impl AppState {
         self.apply_preferences(cx);
     }
 
-    /// Records the window frame and split ratio when the window is closing and
-    /// writes both documents synchronously.
+    /// Persists everything a quit would otherwise lose, synchronously. The
+    /// window-close handler registered by window construction calls this.
     ///
     /// The session document is written here as well as the preferences: a quit
     /// can happen before the session debounce fires, and an unwritten draft
     /// that lives only in the tab must still be restored next launch. Autosave
     /// off is not a discard, so no confirmation stands in the way.
-    pub(crate) fn record_layout_on_close(&mut self, frame: WindowFrame, split_ratio: f32) {
+    pub(crate) fn prepare_shutdown(&mut self, frame: WindowFrame, split_ratio: f32) {
         self.preferences.layout.window = Some(frame);
         self.preferences.layout.split_ratio = Some(split_ratio);
         self.preferences.clamp();
@@ -3589,7 +3622,7 @@ impl AppState {
                     if tab.save_state == RequestSaveState::Edited && tab.opened_request().is_some()
                     {
                         tab.edit_generation = tab.edit_generation.wrapping_add(1);
-                        tab.pending_save = Some(tab.shell.draft().clone());
+                        tab.pending_save = true;
                         schedules.push((tab.id, tab.edit_generation));
                     }
                 }
@@ -3601,7 +3634,7 @@ impl AppState {
                 // the preference now keeps unsaved.
                 for tab in &mut self.tabs {
                     tab.edit_generation = tab.edit_generation.wrapping_add(1);
-                    tab.pending_save = None;
+                    tab.pending_save = false;
                 }
             }
         }
@@ -3830,7 +3863,7 @@ impl AppState {
             let pending = {
                 let tab = &mut self.tabs[index];
                 tab.edit_generation = tab.edit_generation.wrapping_add(1);
-                tab.pending_save.take()
+                tab.take_pending_save()
             };
             if let Some(spec) = pending {
                 self.write_tab_request(index, &spec);
@@ -4072,10 +4105,6 @@ impl AppState {
 
     /// The assisted field's floating card for the active request, mounted by
     /// the shell after the panes so overflow clipping cannot hide it.
-    pub fn variable_overlay(&self, window: &Window, cx: &App) -> Option<AnyElement> {
-        self.request_editor().read(cx).variable_overlay(window, cx)
-    }
-
     /// The key/value rows for the selected variable target.
     /// The rows for the global variables, shown whenever the popover is open.
     pub fn global_panel(&self) -> &Entity<EnvironmentPanel> {
@@ -5578,7 +5607,7 @@ impl AppState {
         let pending = {
             let tab = &mut self.tabs[index];
             tab.edit_generation = tab.edit_generation.wrapping_add(1);
-            tab.pending_save.take()
+            tab.take_pending_save()
         };
         if let Some(spec) = pending
             && self.autosave_enabled
@@ -5664,9 +5693,7 @@ impl AppState {
     /// read as the present state. Pending covers every tab, not just the
     /// active one, plus variable writes, which no tab chip represents.
     pub(crate) fn workspace_save_indicator(&self) -> WorkspaceSaveIndicator {
-        if !self.pending_variables.is_empty()
-            || self.tabs.iter().any(|tab| tab.pending_save.is_some())
-        {
+        if !self.pending_variables.is_empty() || self.tabs.iter().any(|tab| tab.pending_save) {
             return WorkspaceSaveIndicator::Pending;
         }
         match &self.workspace.save_status {
@@ -6146,7 +6173,7 @@ impl AppState {
             let body = bytes::Bytes::from(stored.body.clone());
             let method = entry.request.method;
             self.response_viewer().update(cx, |viewer, cx| {
-                viewer.show(headers, cookies, preview, body, method, cx);
+                viewer.show_parts(headers, cookies, preview, body, method, cx);
             });
         }
     }
@@ -6213,21 +6240,21 @@ impl AppState {
         cx.notify();
     }
 
-    /// Mirrors an editor edit into the draft of the tab that owns the editor
-    /// and, for a selected saved request, schedules a debounced save. An edit
-    /// from a tab that already closed is ignored. An unselected draft stays in
-    /// memory only.
-    fn apply_editor_change(&mut self, tab_id: TabId, spec: RequestSpec, cx: &mut Context<Self>) {
+    /// Applies one editor field change to the draft of the tab that owns the
+    /// editor and, for a selected saved request, schedules a debounced save. An
+    /// edit from a tab that already closed is ignored. An unselected draft
+    /// stays in memory only.
+    fn apply_editor_change(&mut self, tab_id: TabId, change: DraftChange, cx: &mut Context<Self>) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
         let active = index == self.active;
-        let selected = self.tabs[index].opened_request() == Some(spec.id);
+        // The id is one of the fields an edit never changes, so it can answer
+        // this before the change is applied.
+        let selected = self.tabs[index].opened_request() == Some(self.tabs[index].shell.draft().id);
         // The accent a request-scoped surface shows is resolved from the pair,
         // so a protocol change recolors it just as a method change does.
-        let previous = self.tabs[index].shell.draft();
-        let accent_changed = previous.method != spec.method || previous.protocol != spec.protocol;
-        self.tabs[index].shell.set_draft(spec.clone());
+        let accent_changed = self.tabs[index].shell.apply_draft_change(change);
         self.refresh_tab_revert_available(index);
         // An edit that restores every default value makes the tab blank again,
         // where its old number may already belong to another tab.
@@ -6246,10 +6273,10 @@ impl AppState {
                 tab.save_state = RequestSaveState::Edited;
                 tab.edit_generation = tab.edit_generation.wrapping_add(1);
                 if autosave {
-                    tab.pending_save = Some(spec);
+                    tab.pending_save = true;
                     Some(tab.edit_generation)
                 } else {
-                    tab.pending_save = None;
+                    tab.pending_save = false;
                     None
                 }
             } else {
@@ -6413,7 +6440,7 @@ impl AppState {
         let pending = {
             let tab = self.active_tab_mut();
             tab.edit_generation = tab.edit_generation.wrapping_add(1);
-            tab.pending_save.take()
+            tab.take_pending_save()
         };
         // Request-field flushes exist only for autosave. With it disabled the
         // draft is written by Ctrl+S or the save dialog, never by navigation.
@@ -6451,7 +6478,7 @@ impl AppState {
                 }
                 drafts.insert(id, self.tabs[index].shell.draft().clone());
                 self.tabs[index].edit_generation = self.tabs[index].edit_generation.wrapping_add(1);
-                self.tabs[index].pending_save = None;
+                self.tabs[index].pending_save = false;
             }
             return drafts;
         }
@@ -6461,16 +6488,13 @@ impl AppState {
             .iter()
             .enumerate()
             .filter_map(|(index, tab)| {
-                tab.pending_save
-                    .as_ref()
-                    .filter(|spec| ids.contains(&spec.id))
-                    .cloned()
-                    .map(|spec| (index, spec))
+                let id = tab.opened_request()?;
+                (tab.pending_save && ids.contains(&id)).then(|| (index, tab.shell.draft().clone()))
             })
             .collect();
         for (index, spec) in pending {
             self.tabs[index].edit_generation = self.tabs[index].edit_generation.wrapping_add(1);
-            self.tabs[index].pending_save = None;
+            self.tabs[index].pending_save = false;
             self.write_tab_request(index, &spec);
         }
         drafts
@@ -6522,7 +6546,7 @@ impl AppState {
         {
             let tab = self.active_tab_mut();
             tab.edit_generation = tab.edit_generation.wrapping_add(1);
-            tab.pending_save = None;
+            tab.pending_save = false;
         }
         self.write_selected_request(&draft);
         self.drain_write_reports(cx);
@@ -6746,7 +6770,7 @@ impl AppState {
             tab.revert_available = false;
             tab.edited_since_open = false;
             tab.revert_confirmation_open = false;
-            tab.pending_save = None;
+            tab.pending_save = false;
             tab.edit_generation = tab.edit_generation.wrapping_add(1);
             tab.editor.clone()
         };
@@ -6818,7 +6842,7 @@ impl AppState {
         {
             let tab = self.active_tab_mut();
             tab.edit_generation = tab.edit_generation.wrapping_add(1);
-            tab.pending_save = None;
+            tab.pending_save = false;
             tab.edited_since_open = false;
         }
         self.shell_mut().set_draft(restored.clone());
@@ -6922,7 +6946,7 @@ impl AppState {
         if generation != self.tabs[index].edit_generation {
             return;
         }
-        let pending = self.tabs[index].pending_save.take();
+        let pending = self.tabs[index].take_pending_save();
         if let Some(spec) = pending {
             self.write_tab_request(index, &spec);
             self.schedule_session_write(cx);
@@ -7412,7 +7436,7 @@ impl AppState {
         if renamed {
             self.workspace.rename_target = None;
             if let RenameTarget::Request { id, .. } = &target {
-                self.sync_draft_after_rename(*id, cx);
+                self.sync_draft_after_rename(*id);
             }
         }
         cx.notify();
@@ -7461,11 +7485,10 @@ impl AppState {
     /// Keeps every tab showing a renamed request in step with the new name.
     ///
     /// A save writes the whole draft back to its file, so a draft still holding
-    /// the old name would revert the rename. The editor entities hold their own
-    /// copy of the request and emit all of it on every field edit, so they need
-    /// the new name too; otherwise changing the method after a rename writes
-    /// the old name back.
-    fn sync_draft_after_rename(&mut self, id: RequestId, cx: &mut Context<Self>) {
+    /// the old name would revert the rename. The editor holds no copy of the
+    /// name: a field edit names only the field it changed, so the draft's name
+    /// is never rewritten by one.
+    fn sync_draft_after_rename(&mut self, id: RequestId) {
         let Some(name) = self
             .workspace
             .find_request(id)
@@ -7473,7 +7496,6 @@ impl AppState {
         else {
             return;
         };
-        let mut editors = Vec::new();
         for tab in &mut self.tabs {
             let shows_request = tab.opened_request() == Some(id);
             if !shows_request {
@@ -7483,19 +7505,14 @@ impl AppState {
                 let mut draft = tab.shell.draft().clone();
                 draft.name = name.clone();
                 tab.shell.set_draft(draft);
-                editors.push(tab.editor.clone());
             }
-            if let Some(pending) = tab.pending_save.as_mut() {
-                pending.name = name.clone();
-            }
+            // A pending save reads the draft when it commits, so renaming the
+            // draft above is enough; there is no second copy to update.
             if let Some(baseline) = tab.origin.baseline_mut() {
                 baseline.name = name.clone();
             }
             // A rename changes no restore field: revert keeps the name. The
             // cached answer therefore still describes this draft and baseline.
-        }
-        for editor in editors {
-            editor.update(cx, |editor, _| editor.rename(&name));
         }
     }
 
@@ -7626,7 +7643,7 @@ impl AppState {
                 tab.edited_since_open = false;
                 // A scheduled write still targets the deleted request.
                 tab.edit_generation = tab.edit_generation.wrapping_add(1);
-                tab.pending_save = None;
+                tab.pending_save = false;
                 tab.save_state = RequestSaveState::NoTarget;
             } else if let DocumentOrigin::Snapshot { source, .. } = &mut tab.origin
                 && source.is_some_and(|id| self.workspace.find_request(id).is_none())
@@ -8365,14 +8382,19 @@ impl AppState {
                 } else {
                     self.tabs[index].presented_run = None;
                 }
-                let headers = response.headers.clone();
-                let cookies = response.cookies.clone();
-                let preview = preview_body(&response);
-                let body = response.body.clone();
                 self.tabs[index].shell.complete_request(response);
+                // The execution state now owns the shared presentation. Hand
+                // the viewer the same value instead of rebuilding the preview
+                // and cloning the headers, cookies, and body.
+                let presentation = self.tabs[index]
+                    .shell
+                    .execution()
+                    .presentation()
+                    .cloned()
+                    .expect("a completed request has a presentation");
                 let viewer = self.tabs[index].response.clone();
                 viewer.update(cx, |viewer, cx| {
-                    viewer.show(headers, cookies, preview, body, method, cx);
+                    viewer.show(presentation, method, cx);
                 });
             }
             Err(PosthasteError::Cancelled) => {
@@ -8844,17 +8866,193 @@ mod tests {
     use crate::workspace::SaveStatus;
     use bytes::Bytes;
     use posthaste_core::model::{
-        ApiKeyLocation, FolderId, HttpMethod, KeyValue, RequestAuth, RequestBody, RequestProtocol,
+        ApiKeyLocation, FolderId, HttpMethod, KeyValue, MultipartPart, RequestAuth, RequestBody,
+        RequestProtocol,
     };
     use std::time::Duration;
 
     impl AppState {
         /// Applies an edit as the active tab's editor would, for tests that
         /// exercise reducers without a focused editor entity.
-        fn edit_active_draft(&mut self, spec: RequestSpec, cx: &mut Context<Self>) {
+        fn edit_active_draft(&mut self, edited: RequestSpec, cx: &mut Context<Self>) {
             let id = self.active_tab().id;
-            self.apply_editor_change(id, spec, cx);
+            let changes = draft_changes(self.active_tab().shell.draft(), &edited);
+            for change in changes {
+                self.apply_editor_change(id, change, cx);
+            }
         }
+    }
+
+    /// The editor field changes that turn `current` into `edited`. Identity
+    /// fields and the name are not editor fields, so they are never emitted.
+    fn draft_changes(current: &RequestSpec, edited: &RequestSpec) -> Vec<DraftChange> {
+        let mut changes = Vec::new();
+        if current.method != edited.method {
+            changes.push(DraftChange::Method(edited.method));
+        }
+        if current.url != edited.url {
+            changes.push(DraftChange::Url(edited.url.clone()));
+        }
+        if current.protocol != edited.protocol {
+            changes.push(DraftChange::Protocol(edited.protocol));
+        }
+        if current.subprotocols != edited.subprotocols {
+            changes.push(DraftChange::Subprotocols(edited.subprotocols.clone()));
+        }
+        if current.headers != edited.headers {
+            changes.push(DraftChange::Headers(edited.headers.clone()));
+        }
+        if current.query != edited.query {
+            changes.push(DraftChange::Query(edited.query.clone()));
+        }
+        if current.timeout_ms != edited.timeout_ms {
+            changes.push(DraftChange::Timeout(edited.timeout_ms));
+        }
+        if current.auth != edited.auth {
+            changes.push(DraftChange::Auth(edited.auth.clone()));
+        }
+        if current.body != edited.body {
+            changes.push(match &edited.body {
+                RequestBody::Json(text) => DraftChange::BodyText {
+                    json: true,
+                    text: text.clone().into(),
+                },
+                RequestBody::Text(text) => DraftChange::BodyText {
+                    json: false,
+                    text: text.clone().into(),
+                },
+                RequestBody::Form(rows) => DraftChange::BodyForm(rows.clone()),
+                RequestBody::File { path } => DraftChange::BodyFile(path.clone()),
+                RequestBody::Multipart(parts) => DraftChange::BodyMultipart(parts.clone()),
+                RequestBody::None => DraftChange::BodyNone,
+            });
+        }
+        changes
+    }
+
+    /// The completeness guard for the editor→draft delta. Every editable field
+    /// is changed one at a time; each edit must produce exactly its own
+    /// `DraftChange`, and the identity fields must produce none. A new
+    /// `RequestSpec` field that the diff forgets would show up here as a
+    /// silent no-op.
+    #[test]
+    fn the_diff_reports_exactly_the_edited_field() {
+        let mut base = RequestSpec::new("Editable");
+        base.method = HttpMethod::Post;
+        base.url = "https://old.test".into();
+        base.protocol = RequestProtocol::Http;
+        base.subprotocols = vec!["chat".into()];
+        base.headers = vec![KeyValue::new("Accept", "application/json")];
+        base.query = vec![KeyValue::new("page", "1")];
+        base.body = RequestBody::Json(r#"{"a":1}"#.into());
+        base.timeout_ms = Some(1000);
+        base.auth = RequestAuth::Bearer {
+            token: "old".into(),
+        };
+
+        type FieldEdit = (&'static str, fn(&mut RequestSpec), fn(&DraftChange) -> bool);
+        let edits: Vec<FieldEdit> = vec![
+            (
+                "method",
+                |spec| spec.method = HttpMethod::Patch,
+                |change| matches!(change, DraftChange::Method(HttpMethod::Patch)),
+            ),
+            (
+                "url",
+                |spec| spec.url = "https://new.test".into(),
+                |change| matches!(change, DraftChange::Url(url) if url == "https://new.test"),
+            ),
+            (
+                "protocol",
+                |spec| spec.protocol = RequestProtocol::WebSocket,
+                |change| matches!(change, DraftChange::Protocol(RequestProtocol::WebSocket)),
+            ),
+            (
+                "subprotocols",
+                |spec| spec.subprotocols = vec!["a".into(), "b".into()],
+                |change| matches!(change, DraftChange::Subprotocols(list) if list == &["a", "b"]),
+            ),
+            (
+                "headers",
+                |spec| spec.headers = vec![KeyValue::new("X-New", "1")],
+                |change| matches!(change, DraftChange::Headers(rows) if rows.len() == 1),
+            ),
+            (
+                "query",
+                |spec| spec.query = vec![KeyValue::new("page", "2")],
+                |change| matches!(change, DraftChange::Query(rows) if rows.len() == 1),
+            ),
+            (
+                "timeout",
+                |spec| spec.timeout_ms = None,
+                |change| matches!(change, DraftChange::Timeout(None)),
+            ),
+            (
+                "auth",
+                |spec| {
+                    spec.auth = RequestAuth::Basic {
+                        username: "u".into(),
+                        password: "p".into(),
+                    }
+                },
+                |change| matches!(change, DraftChange::Auth(RequestAuth::Basic { .. })),
+            ),
+            (
+                "json body",
+                |spec| spec.body = RequestBody::Json(r#"{"b":2}"#.into()),
+                |change| matches!(change, DraftChange::BodyText { json: true, .. }),
+            ),
+            (
+                "text body",
+                |spec| spec.body = RequestBody::Text("plain".into()),
+                |change| matches!(change, DraftChange::BodyText { json: false, .. }),
+            ),
+            (
+                "form body",
+                |spec| spec.body = RequestBody::Form(vec![KeyValue::new("field", "value")]),
+                |change| matches!(change, DraftChange::BodyForm(rows) if rows.len() == 1),
+            ),
+            (
+                "file body",
+                |spec| {
+                    spec.body = RequestBody::File {
+                        path: "a.bin".into(),
+                    }
+                },
+                |change| matches!(change, DraftChange::BodyFile(path) if path == "a.bin"),
+            ),
+            (
+                "multipart body",
+                |spec| spec.body = RequestBody::Multipart(vec![MultipartPart::text("k", "v")]),
+                |change| matches!(change, DraftChange::BodyMultipart(parts) if parts.len() == 1),
+            ),
+            (
+                "no body",
+                |spec| spec.body = RequestBody::None,
+                |change| matches!(change, DraftChange::BodyNone),
+            ),
+        ];
+
+        for (field, edit, is_own_change) in edits {
+            let mut edited = base.clone();
+            edit(&mut edited);
+            let changes = draft_changes(&base, &edited);
+            assert_eq!(changes.len(), 1, "editing {field} emits exactly one change");
+            assert!(
+                is_own_change(&changes[0]),
+                "editing {field} emits its own change, got {:?}",
+                changes[0]
+            );
+        }
+
+        let mut identity = base.clone();
+        identity.schema_version += 1;
+        identity.name = "Renamed".into();
+        identity.folder_id = Some(FolderId::new());
+        assert!(
+            draft_changes(&base, &identity).is_empty(),
+            "identity fields are not editor fields"
+        );
     }
 
     fn response(status: u16, body: &str) -> ResponseRecord {
@@ -10507,9 +10705,11 @@ mod tests {
 
         cx.update(|app| {
             state.update(app, |state, cx| {
-                let mut spec = state.tabs[1].shell.draft().clone();
-                spec.url = "https://second-edited".into();
-                state.apply_editor_change(second, spec, cx);
+                state.apply_editor_change(
+                    second,
+                    DraftChange::Url("https://second-edited".into()),
+                    cx,
+                );
             });
         });
         let (first_draft, first_state, second_draft, second_state) = cx.update(|app| {
@@ -10546,10 +10746,8 @@ mod tests {
         // An edit delivered after its tab closed is ignored.
         cx.update(|app| {
             state.update(app, |state, cx| {
-                let mut spec = state.tabs[1].shell.draft().clone();
-                spec.url = "https://late".into();
                 state.tabs.pop();
-                state.apply_editor_change(second, spec, cx);
+                state.apply_editor_change(second, DraftChange::Url("https://late".into()), cx);
             });
         });
         assert_eq!(
@@ -11448,21 +11646,24 @@ mod tests {
     fn completion_exposes_the_response_and_allows_another_send() {
         let mut shell = ShellState::default();
         let request = shell.draft().id;
-        let response = response(404, "missing");
+        let record = response(404, "missing");
 
         assert!(shell.begin_request(request));
-        assert!(shell.complete_request(response.clone()));
+        assert!(shell.complete_request(record.clone()));
 
+        // The completion builds one shared presentation from the record; the
+        // execution state and the viewer both read that value.
+        let presentation = ResponsePresentation::from_record(record);
         assert_eq!(
             shell.execution(),
             &ExecutionState::Completed {
                 request,
-                response: response.clone()
+                response: Arc::new(presentation.clone())
             }
         );
-        assert_eq!(shell.current_response(), Some(&response));
+        assert_eq!(shell.current_response(), Some(&presentation));
         assert!(shell.can_send());
-        assert!(!shell.complete_request(response));
+        assert!(!shell.complete_request(response(404, "missing")));
     }
 
     #[test]
@@ -12059,13 +12260,15 @@ mod tests {
                     duration: std::time::Duration::from_millis(12),
                     size: 11,
                     headers: vec![("content-type".into(), "application/json".into())],
-                    body: Some(crate::views::response_pane::preview_body(
+                    body: Some(
                         state
                             .read(app)
                             .shell()
                             .current_response()
                             .expect("response")
-                    )),
+                            .preview
+                            .clone()
+                    ),
                 }
             );
         });
@@ -12402,13 +12605,15 @@ mod tests {
                     duration: std::time::Duration::from_millis(12),
                     size: 11,
                     headers: vec![("content-type".into(), "application/json".into())],
-                    body: Some(crate::views::response_pane::preview_body(
+                    body: Some(
                         state
                             .read(app)
                             .shell()
                             .current_response()
                             .expect("response")
-                    )),
+                            .preview
+                            .clone()
+                    ),
                 }
             );
         });
@@ -14960,14 +15165,12 @@ mod tests {
                 );
                 assert!(state.commit_rename("Sales", cx));
 
-                // The editor keeps its own copy of the request and emits all of
-                // it for a field edit. Before the fix that copy still named the
-                // request "New Request", so changing the method wrote the old
-                // name back over the rename.
-                let mut spec = state.shell().draft().clone();
-                spec.method = HttpMethod::Post;
+                // An edit names only the field it changed. Before the fix the
+                // editor emitted the whole request from its own copy, which
+                // still named the request "New Request", so changing the method
+                // wrote the old name back over the rename.
                 let tab_id = state.active_tab().id;
-                state.apply_editor_change(tab_id, spec, cx);
+                state.apply_editor_change(tab_id, DraftChange::Method(HttpMethod::Post), cx);
                 state.save_now(cx);
             });
         });
@@ -16481,7 +16684,7 @@ mod tests {
                 "the restored draft matches the baseline"
             );
             assert!(
-                state.active_tab().pending_save.is_none(),
+                !state.active_tab().pending_save,
                 "the debounce was discarded"
             );
         });
@@ -16552,10 +16755,7 @@ mod tests {
             let state = state.read(app);
             assert_eq!(state.shell().draft().url, edited.url);
             assert_eq!(state.save_state(), &RequestSaveState::Edited);
-            assert!(
-                state.active_tab().pending_save.is_some(),
-                "cancel keeps the autosave"
-            );
+            assert!(state.active_tab().pending_save, "cancel keeps the autosave");
             assert!(state.can_revert(), "the edit is still there to discard");
         });
 
@@ -16844,7 +17044,7 @@ mod tests {
                 // The editor leaves its URL field to the shell, so the host
                 // paints it here to give the test something to type into.
                 let url = editor.read(cx).url_input();
-                let overlay = self.state.read(cx).variable_overlay(window, cx);
+                let overlay = crate::views::variable_overlay(self.state.read(cx), window, cx);
                 gpui::div()
                     .size_full()
                     .flex()
@@ -17035,7 +17235,7 @@ mod tests {
                 .find(|tab| tab.opened_request() == Some(source_id))
                 .expect("source tab");
             assert_eq!(source_tab.shell.draft().url, edited_url);
-            assert_eq!(source_tab.pending_save, None);
+            assert!(!source_tab.pending_save);
             assert_eq!(source_tab.save_state, RequestSaveState::Clean);
             let other_tab = state
                 .tabs
@@ -17048,7 +17248,7 @@ mod tests {
                 "the unrelated tab keeps its draft"
             );
             assert!(
-                other_tab.pending_save.is_some(),
+                other_tab.pending_save,
                 "the unrelated tab keeps its pending save"
             );
             assert!(state.history().is_empty(), "duplication sends nothing");
@@ -17133,7 +17333,7 @@ mod tests {
                 edited_url,
                 "the source tab keeps the live draft"
             );
-            assert_eq!(source_tab.pending_save, None);
+            assert!(!source_tab.pending_save);
             assert_eq!(state.opened_request(), Some(copy.id));
         });
     }
@@ -17843,7 +18043,7 @@ mod tests {
                     tab.blank_number = 4;
                     tab.shell.execution = ExecutionState::Completed {
                         request: draft.id,
-                        response: response(200, "ok"),
+                        response: Arc::new(ResponsePresentation::from_record(response(200, "ok"))),
                     };
                 }
                 state.push_test_tab(ShellState::default(), cx);
@@ -20649,7 +20849,7 @@ mod tests {
                 state.edit_active_draft(edited.clone(), cx);
                 assert_eq!(*state.save_state(), RequestSaveState::Edited);
                 assert!(
-                    state.active_tab().pending_save.is_none(),
+                    !state.active_tab().pending_save,
                     "no debounce is armed while autosave is off"
                 );
             });
@@ -20828,7 +21028,7 @@ mod tests {
         };
         cx.update(|app| {
             state.update(app, |state, _| {
-                state.record_layout_on_close(frame, 0.6);
+                state.prepare_shutdown(frame, 0.6);
             });
         });
 

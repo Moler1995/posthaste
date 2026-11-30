@@ -109,12 +109,17 @@ try {
     try {
         Copy-Item -LiteralPath $exe -Destination (Join-Path $Staging 'posthaste.exe')
         Copy-Item -LiteralPath (Join-Path $Root 'README.md') -Destination (Join-Path $Staging 'README.md')
+        Copy-Item -LiteralPath (Join-Path $Root 'resources/fonts/OFL.txt') -Destination (Join-Path $Staging 'OFL.txt')
 
-        $hash = (Get-FileHash -LiteralPath (Join-Path $Staging 'posthaste.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+        $archiveFiles = @('posthaste.exe', 'OFL.txt')
+        $sums = foreach ($name in $archiveFiles) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $Staging $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+        }
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText(
             (Join-Path $Staging 'SHA256SUMS'),
-            "$hash  posthaste.exe`n",
+            (($sums -join "`n") + "`n"),
             $utf8NoBom
         )
 
@@ -134,7 +139,9 @@ try {
 
         $keepStaging = $true
         Write-Host "Created $archive"
-        Write-Host "  posthaste.exe  $hash"
+        foreach ($line in $sums) {
+            Write-Host "  $line"
+        }
         Write-Host "  staging kept at $Staging"
     } finally {
         if (-not $keepStaging -and (Test-Path -LiteralPath $Staging)) {

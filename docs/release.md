@@ -35,18 +35,20 @@ The script:
    `GPUI_FXC_PATH`, then `fxc.exe` on `PATH`, then builds `tools/fxc-shim`;
 2. reads the version from `Cargo.toml` via `cargo metadata`;
 3. runs the `dist` profile for `x86_64-pc-windows-gnu`;
-4. stages `posthaste.exe` and `README.md`, writes `SHA256SUMS`, and creates
-   `dist/posthaste-<version>-windows-x86_64.zip`.
+4. stages `posthaste.exe`, `README.md`, and `OFL.txt`, writes `SHA256SUMS`, and
+   creates `dist/posthaste-<version>-windows-x86_64.zip`.
 
 The archive contains exactly these files:
 
 ```
 posthaste.exe
 README.md
+OFL.txt
 SHA256SUMS
 ```
 
-`SHA256SUMS` uses the standard `<lowercase-sha256>  posthaste.exe` form.
+`SHA256SUMS` lists every file except itself, one per line, in the standard
+`<lowercase-sha256>  <name>` form.
 
 ## Shader compilation without the Windows SDK
 

@@ -19,7 +19,7 @@ impl<'a> AuthView<'a> {
         Self {
             kind: editor.auth_kind,
             location: editor.auth_location,
-            accent: theme::protocol_accent(editor.spec.protocol, editor.spec.method),
+            accent: theme::protocol_accent(editor.protocol, editor.method),
             fields: &editor.auth_fields,
             generation,
         }

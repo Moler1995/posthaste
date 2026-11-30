@@ -17,7 +17,7 @@ pub(super) struct OptionsView<'a> {
 impl<'a> OptionsView<'a> {
     pub(super) fn build(editor: &'a RequestEditor, generation: u64) -> Self {
         Self {
-            websocket: editor.spec.protocol == RequestProtocol::WebSocket,
+            websocket: editor.protocol == RequestProtocol::WebSocket,
             timeout_error: editor.timeout_error.as_deref(),
             timeout_input: &editor.timeout_input,
             subprotocols_input: &editor.subprotocols_input,

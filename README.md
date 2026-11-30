@@ -97,7 +97,8 @@ Prebuilt archives are attached to [GitHub Releases](https://github.com/Moler1995
 No release has been published yet; until the first one, build from source below.
 
 The release archive is a portable Windows x86_64 zip containing
-`posthaste.exe`, `README.md`, and `SHA256SUMS`. It needs no installer. The
+`posthaste.exe`, `README.md`, `OFL.txt` (the bundled font's licence), and
+`SHA256SUMS`. It needs no installer. The
 executable is currently unsigned, so Windows SmartScreen may warn on first
 launch; see [Signing status](CONTRIBUTING.md#signing-status).
 

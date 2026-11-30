@@ -21,7 +21,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use gpui::{FontWeight, Pixels, Styled, px};
+use gpui::{Font, FontFallbacks, FontWeight, Pixels, Styled, font, px};
 use posthaste_core::preferences::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 
 /// Fallback UI face, used until the host's installed families are known and
@@ -94,6 +94,8 @@ const MONO_FONT_SECOND_TIER: &[&str] = &["DejaVu Sans Mono", "Liberation Mono"];
 /// Where a selected family came from. Reported in the startup log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FamilySource {
+    /// The face bundled with the application.
+    Bundled,
     /// The platform's native or most preferred face.
     Preferred,
     /// A documented fallback face.
@@ -101,6 +103,20 @@ pub enum FamilySource {
     /// Any installed family that is not an icon or symbol face.
     Other,
 }
+
+/// Installed Han families, most native first. The first one present draws
+/// characters outside the bundled companion's coverage.
+const HAN_FALLBACK_PREFERENCES: &[&str] = &[
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "WenQuanYi Micro Hei",
+    "WenQuanYi Zen Hei",
+];
 
 /// A resolved font family and where it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,40 +174,76 @@ fn looks_like_an_icon_face(family: &str) -> bool {
 /// Process-wide families, installed once from the host's font database.
 static UI_FAMILY: OnceLock<&'static str> = OnceLock::new();
 static MONO_FAMILY: OnceLock<&'static str> = OnceLock::new();
+static UI_FALLBACKS: OnceLock<FontFallbacks> = OnceLock::new();
+static MONO_FALLBACKS: OnceLock<FontFallbacks> = OnceLock::new();
+
+/// Picks the interface family: the bundled companion when the text system
+/// reported it, otherwise the platform's preferred UI face.
+fn choose_interface_family(available: &[String]) -> FamilyChoice {
+    if available
+        .iter()
+        .any(|family| family.eq_ignore_ascii_case(crate::fonts::FAMILY))
+    {
+        return FamilyChoice {
+            family: crate::fonts::FAMILY.to_owned(),
+            source: FamilySource::Bundled,
+        };
+    }
+    select_family(available, UI_FONT_PREFERENCES, UI_FONT_SECOND_TIER).unwrap_or_else(|| {
+        FamilyChoice {
+            family: UI_FONT_FALLBACK.to_owned(),
+            source: FamilySource::Other,
+        }
+    })
+}
+
+/// Every installed Han family from the preference list, in preference order.
+/// The first one is the launch's Han fallback.
+fn installed_han_families(available: &[String]) -> Vec<String> {
+    HAN_FALLBACK_PREFERENCES
+        .iter()
+        .filter(|wanted| {
+            available
+                .iter()
+                .any(|family| family.eq_ignore_ascii_case(wanted))
+        })
+        .map(|wanted| (*wanted).to_owned())
+        .collect()
+}
 
 /// Resolves the interface and code families from the host's installed
-/// families and logs the result. Call once per launch, before the first
-/// window renders. Later calls are ignored.
+/// families and logs the result. Call once per launch, after the bundled face
+/// is registered, before the first window renders. Later calls are ignored.
 pub fn install_fonts(available: &[String]) {
-    for (slot, preferences, second_tier, fallback, label) in [
-        (
-            &UI_FAMILY,
-            UI_FONT_PREFERENCES,
-            UI_FONT_SECOND_TIER,
-            UI_FONT_FALLBACK,
-            "ui",
-        ),
-        (
-            &MONO_FAMILY,
-            MONO_FONT_PREFERENCES,
-            MONO_FONT_SECOND_TIER,
-            MONO_FONT_FALLBACK,
-            "mono",
-        ),
-    ] {
-        let choice = select_family(available, preferences, second_tier);
-        let (family, source) = match choice {
-            Some(choice) => (choice.family, choice.source),
-            None => (fallback.to_owned(), FamilySource::Other),
-        };
-        let family: &'static str = Box::leak(family.into_boxed_str());
-        let _ = slot.set(family);
-        tracing::info!(
-            family = %family,
-            source = ?source,
-            "resolved {label} font family"
-        );
-    }
+    let interface = choose_interface_family(available);
+    let mono = select_family(available, MONO_FONT_PREFERENCES, MONO_FONT_SECOND_TIER).unwrap_or(
+        FamilyChoice {
+            family: MONO_FONT_FALLBACK.to_owned(),
+            source: FamilySource::Other,
+        },
+    );
+    let han = installed_han_families(available);
+
+    let ui_family: &'static str = Box::leak(interface.family.clone().into_boxed_str());
+    let _ = UI_FAMILY.set(ui_family);
+    let mono_family: &'static str = Box::leak(mono.family.clone().into_boxed_str());
+    let _ = MONO_FAMILY.set(mono_family);
+
+    // Both chains are built here, once, from the host's Han families. The
+    // same list serves interface and code text: what is missing from the
+    // companion is a Han glyph, and the first installed Han family draws it.
+    let _ = UI_FALLBACKS.set(FontFallbacks::from_fonts(han.clone()));
+    let _ = MONO_FALLBACKS.set(FontFallbacks::from_fonts(han.clone()));
+
+    tracing::info!(
+        interface = %interface.family,
+        source = ?interface.source,
+        companion_registered = interface.source == FamilySource::Bundled,
+        mono = %mono.family,
+        mono_source = ?mono.source,
+        han_fallback = han.first().map(String::as_str).unwrap_or("none"),
+        "resolved font families"
+    );
 }
 
 /// The interface family for this launch.
@@ -202,6 +254,29 @@ pub fn ui_font() -> &'static str {
 /// The code family for this launch.
 pub fn mono_font() -> &'static str {
     MONO_FAMILY.get().copied().unwrap_or(MONO_FONT_FALLBACK)
+}
+
+/// The explicit fallback chain for interface or code text. Empty before
+/// [`install_fonts`] runs, which is the test and headless case.
+fn fallbacks(is_mono: bool) -> FontFallbacks {
+    let slot = if is_mono {
+        &MONO_FALLBACKS
+    } else {
+        &UI_FALLBACKS
+    };
+    slot.get().cloned().unwrap_or_default()
+}
+
+/// Builds the complete font for a role: family, weight, and fallback chain.
+pub fn role_font(role: TypeRole) -> Font {
+    let mut face = font(if role.is_mono() {
+        mono_font()
+    } else {
+        ui_font()
+    });
+    face.weight = role.weight();
+    face.fallbacks = Some(fallbacks(role.is_mono()));
+    face
 }
 
 /// A named typographic role.
@@ -335,15 +410,13 @@ pub trait TypeStyle: Styled + Sized {
     /// Applies a role's size, line height, weight, and (for code) family.
     fn text_role(self, role: TypeRole) -> Self {
         let role = resolved_role(role, editor_font_size());
-        let styled = self
+        // One `font()` call sets family, weight, and fallbacks together. A
+        // later `font_family()` or `font_weight()` would leave the other
+        // fields from the earlier call in place, which is how a role ends up
+        // with a family that no longer matches its weight.
+        self.font(role_font(role))
             .text_size(role.size())
             .line_height(role.line_height())
-            .font_weight(role.weight());
-        if role.is_mono() {
-            styled.font_family(mono_font())
-        } else {
-            styled.font_family(ui_font())
-        }
     }
 }
 
@@ -712,6 +785,66 @@ mod tests {
 
         assert!(!ui_font().is_empty());
         assert!(!mono_font().is_empty());
+    }
+
+    #[test]
+    fn the_bundled_face_wins_when_the_text_system_reports_it() {
+        let available = names(&["Segoe UI", "Consolas", crate::fonts::FAMILY]);
+        let choice = choose_interface_family(&available);
+        assert_eq!(choice.family, crate::fonts::FAMILY);
+        assert_eq!(choice.source, FamilySource::Bundled);
+    }
+
+    #[test]
+    fn without_the_bundled_face_the_platform_family_leads() {
+        let available = names(&["Segoe UI", "Consolas"]);
+        let choice = choose_interface_family(&available);
+        assert_ne!(choice.source, FamilySource::Bundled);
+        assert_ne!(choice.family, crate::fonts::FAMILY);
+    }
+
+    #[test]
+    fn the_han_fallback_chain_follows_its_preference_order() {
+        let available = names(&["PingFang SC", "Microsoft YaHei", "Segoe UI"]);
+        assert_eq!(
+            installed_han_families(&available),
+            names(&["Microsoft YaHei", "PingFang SC"])
+        );
+    }
+
+    #[test]
+    fn the_companion_is_never_in_its_own_fallback_chain() {
+        // The bundled face is the primary; repeating it as a fallback would
+        // ask the text system to resolve a character in the face that just
+        // failed to draw it.
+        assert!(
+            !HAN_FALLBACK_PREFERENCES
+                .iter()
+                .any(|family| family.eq_ignore_ascii_case(crate::fonts::FAMILY))
+        );
+
+        let chain = FontFallbacks::from_fonts(installed_han_families(&names(&[
+            crate::fonts::FAMILY,
+            "Microsoft YaHei",
+        ])));
+        assert!(!chain.fallback_list().is_empty());
+        assert!(
+            !chain
+                .fallback_list()
+                .iter()
+                .any(|family| family.eq_ignore_ascii_case(crate::fonts::FAMILY))
+        );
+    }
+
+    #[test]
+    fn a_role_font_carries_its_family_and_weight_together() {
+        let body = role_font(type_role::BODY);
+        assert_eq!(body.family.to_string(), ui_font());
+        assert_eq!(body.weight, type_role::BODY.weight());
+
+        let code = role_font(type_role::CODE);
+        assert_eq!(code.family.to_string(), mono_font());
+        assert_eq!(code.weight, type_role::CODE.weight());
     }
 
     #[test]

@@ -32,8 +32,8 @@ impl<'a> CookiesView<'a> {
             scope,
             persistence: editor.cookies.persistence_state(),
             selection: editor.cookies_selection,
-            accent: theme::protocol_accent(editor.spec.protocol, editor.spec.method),
-            method: editor.spec.method,
+            accent: theme::protocol_accent(editor.protocol, editor.method),
+            method: editor.method,
             form_error: editor.cookie_form_error.as_deref(),
             add_open: editor.cookies_add_open,
             clear_open: editor.cookies_clear_open,
@@ -1089,7 +1089,7 @@ mod tests {
         cx.update(|_, app| {
             editor.update(app, |editor, cx| {
                 // The URL is set before the tab so its host seeds the form.
-                editor.spec.url = "https://api.example.com/profile".to_owned();
+                editor.url = "https://api.example.com/profile".to_owned();
                 editor.open_cookies(cx);
             });
         });
@@ -1155,7 +1155,7 @@ mod tests {
 
         cx.update(|_, app| {
             editor.update(app, |editor, cx| {
-                editor.spec.url = "http://api.example.com/profile".to_owned();
+                editor.url = "http://api.example.com/profile".to_owned();
                 editor.open_cookies(cx);
             });
         });
@@ -1198,7 +1198,7 @@ mod tests {
 
         cx.update(|_, app| {
             editor.update(app, |editor, cx| {
-                editor.spec.url = "https://{{host}}/profile".to_owned();
+                editor.url = "https://{{host}}/profile".to_owned();
                 assert!(
                     draft_url(editor.request_url_text()).is_none(),
                     "the unresolved draft has no request URL"
@@ -1234,7 +1234,7 @@ mod tests {
 
         cx.update(|_, app| {
             editor.update(app, |editor, cx| {
-                editor.spec.url = "https://api.example.com/profile".to_owned();
+                editor.url = "https://api.example.com/profile".to_owned();
                 editor.open_cookies(cx);
             });
         });
@@ -1249,7 +1249,7 @@ mod tests {
         let (editor, jar, cx) = cookie_editor(cx);
         cx.update(|_, app| {
             editor.update(app, |editor, cx| {
-                editor.spec.url = "https://api.example.com/profile".to_owned();
+                editor.url = "https://api.example.com/profile".to_owned();
                 editor.open_cookies(cx);
             });
         });
@@ -1294,7 +1294,7 @@ mod tests {
         let (editor, jar, cx) = cookie_editor(cx);
         cx.update(|_, app| {
             editor.update(app, |editor, cx| {
-                editor.spec.url = "https://api.example.com/".to_owned();
+                editor.url = "https://api.example.com/".to_owned();
                 editor.open_cookies(cx);
             });
         });
@@ -1315,7 +1315,7 @@ mod tests {
         let (editor, jar, cx) = cookie_editor(cx);
         cx.update(|_, app| {
             editor.update(app, |editor, cx| {
-                editor.spec.url = "https://api.example.com/".to_owned();
+                editor.url = "https://api.example.com/".to_owned();
                 editor.open_cookies(cx);
             });
         });
@@ -1505,7 +1505,10 @@ mod tests {
         assert_eq!(changes.get(), 0, "no cookie action emits a request change");
         cx.update(|_, app| {
             let editor = editor.read(app);
-            assert_eq!(editor.spec(), &spec, "the draft is unchanged");
+            let unchanged = editor.spec();
+            assert_eq!(unchanged.url, spec.url, "the draft URL is unchanged");
+            assert_eq!(unchanged.headers, spec.headers, "the headers are unchanged");
+            assert_eq!(unchanged.timeout_ms, spec.timeout_ms);
             assert_eq!(editor.url_error, url_error_before);
             assert_eq!(editor.body_error, body_error_before);
         });

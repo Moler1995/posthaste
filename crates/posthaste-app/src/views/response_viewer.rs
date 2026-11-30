@@ -29,7 +29,7 @@ use posthaste_core::binary::{
     header_disposition,
 };
 use posthaste_core::cookies::CookieJar;
-use posthaste_core::model::{HttpMethod, ResponseCookie};
+use posthaste_core::model::{HttpMethod, ResponseCookie, ResponseRecord};
 use serde_json::Value;
 
 use super::code_lines::{
@@ -41,7 +41,7 @@ use super::event_stream::{
     FRAMES_TEXT_LIMIT, FrameStream, Frames, FramesProduct, MAX_FRAMES, build_frames,
     is_event_stream, sniff_event_stream,
 };
-use super::response_pane::BodyPreview;
+use super::response_pane::{BodyPreview, preview_body};
 use super::scrollbar::{
     ScrollSource, ScrollbarAxis, ScrollbarSpec, Scrollbars, scroll_frame, scrollbar,
     scrollbar_thumb,
@@ -690,16 +690,36 @@ pub(crate) enum CopyTarget {
     TreePath(usize),
 }
 
-/// The completed response currently presented by the viewer. Status, duration,
-/// and size live in the response pane's header rather than here.
-#[derive(Debug, Clone)]
-struct Completed {
-    headers: Vec<(String, String)>,
-    /// Metadata for the cookies the final response set. History entries carry
-    /// attributes only, which is why the table can show rows without values.
-    cookies: Vec<ResponseCookie>,
-    preview: BodyPreview,
-    body: Bytes,
+/// Everything presented about one completed response, built once when the run
+/// finishes and shared by `Arc` with the execution state and the viewer. The
+/// body is already refcounted; sharing this value removes the second copy of
+/// the headers, cookies, and preview each used to make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponsePresentation {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub cookies: Vec<ResponseCookie>,
+    pub body: Bytes,
+    pub duration: Duration,
+    pub truncated: bool,
+    pub preview: BodyPreview,
+}
+
+impl ResponsePresentation {
+    /// Builds the shared value from the record the transport produced. The
+    /// preview is derived here, once, instead of in each consumer.
+    pub fn from_record(response: ResponseRecord) -> Self {
+        let preview = preview_body(&response);
+        Self {
+            status: response.status,
+            headers: response.headers,
+            cookies: response.cookies,
+            body: response.body,
+            duration: response.duration,
+            truncated: response.truncated,
+            preview,
+        }
+    }
 }
 
 /// What the response pane shows while a body is still arriving. The bytes
@@ -951,7 +971,7 @@ pub struct ResponseViewer {
     /// Focused by a press on a cookie cell, so the copy shortcut reaches the
     /// selection.
     cookies_focus: FocusHandle,
-    completed: Option<Completed>,
+    completed: Option<Arc<ResponsePresentation>>,
     /// Bumped whenever the presented response is set, replaced, appended to,
     /// or cleared. Derived display facts key their cache on it.
     response_generation: u64,
@@ -1316,11 +1336,11 @@ impl ResponseViewer {
             .unwrap_or_else(|| self.binary_text_lines.clone())
     }
 
-    /// Replaces the presented response, discarding the parse result and
-    /// resetting the view, expansion, and search state. `method` is the request
-    /// method that produced this response.
-    #[allow(clippy::too_many_arguments)]
-    pub fn show(
+    /// Presents a response assembled from parts whose preview is already
+    /// derived, as history does with its own smaller stored prefix. The status,
+    /// duration, and truncated flag are unused by the viewer; the pane header
+    /// reads them from the execution state.
+    pub fn show_parts(
         &mut self,
         headers: Vec<(String, String)>,
         cookies: Vec<ResponseCookie>,
@@ -1329,8 +1349,34 @@ impl ResponseViewer {
         method: HttpMethod,
         cx: &mut Context<Self>,
     ) {
-        let event_stream =
-            is_event_stream(&headers) || sniff_event_stream(&preview.text) == Some(true);
+        self.show(
+            Arc::new(ResponsePresentation {
+                status: 0,
+                headers,
+                cookies,
+                body,
+                duration: Duration::ZERO,
+                truncated: false,
+                preview,
+            }),
+            method,
+            cx,
+        );
+    }
+
+    /// Replaces the presented response, discarding the parse result and
+    /// resetting the view, expansion, and search state. `method` is the request
+    /// method that produced this response. The presentation is built once by
+    /// the caller and shared here by `Arc`.
+    pub fn show(
+        &mut self,
+        presentation: Arc<ResponsePresentation>,
+        method: HttpMethod,
+        cx: &mut Context<Self>,
+    ) {
+        let event_stream = is_event_stream(&presentation.headers)
+            || sniff_event_stream(&presentation.preview.text) == Some(true);
+        let preview = &presentation.preview;
         let json_like = !event_stream && starts_json(&preview.text);
         let opens_formatted = json_like && preview.text.len() <= FORMAT_DEFAULT_LIMIT;
         // A stream the reader was following becomes this body in place; the
@@ -1364,12 +1410,7 @@ impl ResponseViewer {
         self.vscroll = None;
         self.vscroll_drag = None;
         self.streaming = None;
-        self.completed = Some(Completed {
-            headers,
-            cookies,
-            preview,
-            body,
-        });
+        self.completed = Some(presentation);
         // The arrival already decided whether the preview looks like JSON; the
         // snapshot reuses that answer instead of scanning the body again.
         self.json_like = Some((self.response_generation, json_like));
@@ -4943,7 +4984,7 @@ pub(crate) fn cookie_flags(cookie: &ResponseCookie) -> String {
 /// visibility at every use. The snapshot reads them once and borrows the
 /// response, so a renderer cannot see two different answers in one frame.
 pub(crate) struct ResponseSnapshot<'a> {
-    completed: &'a Completed,
+    completed: &'a ResponsePresentation,
     section: ResponseSection,
     mode: ViewMode,
     event_stream: bool,
@@ -4959,7 +5000,7 @@ pub(crate) struct ResponseSnapshot<'a> {
 
 impl<'a> ResponseSnapshot<'a> {
     fn build(viewer: &'a ResponseViewer) -> Self {
-        let Some(completed) = viewer.completed.as_ref() else {
+        let Some(completed) = viewer.completed.as_deref() else {
             unreachable!("the snapshot is built after render checks for a response");
         };
         let looks_json = viewer.looks_json();
@@ -6225,7 +6266,7 @@ mod tests {
         let retained = response.body.clone();
         cx.update(|_, app| {
             viewer.update(app, |viewer, cx| {
-                viewer.show(headers, cookies, preview, retained, HttpMethod::Get, cx);
+                viewer.show_parts(headers, cookies, preview, retained, HttpMethod::Get, cx);
             });
         });
         redraw(cx);
@@ -6757,7 +6798,7 @@ mod tests {
         ];
         cx.update(|_, app| {
             viewer.update(app, |viewer, cx| {
-                viewer.show(headers, Vec::new(), preview, retained, HttpMethod::Get, cx);
+                viewer.show_parts(headers, Vec::new(), preview, retained, HttpMethod::Get, cx);
             });
         });
         redraw(cx);
@@ -6894,7 +6935,7 @@ mod tests {
         ];
         cx.update(|_, app| {
             viewer.update(app, |viewer, cx| {
-                viewer.show(
+                viewer.show_parts(
                     Vec::new(),
                     cookies,
                     preview,
@@ -6939,7 +6980,7 @@ mod tests {
         ];
         cx.update(|_, app| {
             viewer.update(app, |viewer, cx| {
-                viewer.show(
+                viewer.show_parts(
                     Vec::new(),
                     cookies,
                     preview,
@@ -6967,7 +7008,7 @@ mod tests {
         let preview = preview_body(&response);
         cx.update(|_, app| {
             viewer.update(app, |viewer, cx| {
-                viewer.show(
+                viewer.show_parts(
                     Vec::new(),
                     Vec::new(),
                     preview,
@@ -7193,7 +7234,7 @@ mod tests {
         let bytes = Bytes::copy_from_slice(preview.text.as_bytes());
         cx.update(|_, app| {
             viewer.update(app, |viewer, cx| {
-                viewer.show(
+                viewer.show_parts(
                     stored.headers.clone(),
                     stored.cookies.clone(),
                     preview,
@@ -9514,7 +9555,7 @@ mod tests {
         let retained = response.body.clone();
         cx.update(|_, app| {
             viewer.update(app, |viewer, cx| {
-                viewer.show(headers, Vec::new(), preview, retained, HttpMethod::Get, cx);
+                viewer.show_parts(headers, Vec::new(), preview, retained, HttpMethod::Get, cx);
             });
         });
         redraw(cx);
@@ -10241,7 +10282,7 @@ mod tests {
         let preview = preview_stored_body(&stored);
         cx.update(|_, app| {
             viewer.update(app, |viewer, cx| {
-                viewer.show(
+                viewer.show_parts(
                     headers,
                     Vec::new(),
                     preview,

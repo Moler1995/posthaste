@@ -277,7 +277,7 @@ fn describe(
             duration: response.duration,
             size: response.body.len(),
             headers: response.headers.clone(),
-            body: build_body.then(|| preview_body(response)),
+            body: build_body.then(|| response.preview.clone()),
         },
         ExecutionState::Failed { request, message } => ResponseView::Failed {
             request: *request,

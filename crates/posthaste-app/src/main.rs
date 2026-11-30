@@ -5,6 +5,8 @@
 
 mod app;
 mod assets;
+mod draft;
+mod fonts;
 mod history;
 mod i18n;
 mod metrics;
@@ -83,9 +85,16 @@ fn main() {
             let mut preferences_store = PreferencesStore::resolve();
             let preferences = preferences_store.load().preferences;
             metrics::set_editor_font_size(preferences.editing.font_size);
+            // Register the bundled face first: resolution below can only pick
+            // it once the platform text system reports the family. A failed
+            // registration is logged and the platform UI face is used instead.
+            let companion_registered = fonts::register(cx.text_system());
             // Pick text families the host actually has before the first frame,
             // so a missing preferred face cannot reach font resolution.
             metrics::install_fonts(&cx.text_system().all_font_names());
+            if !companion_registered {
+                tracing::warn!("the bundled interface face is unavailable; using platform fonts");
+            }
             match preferences.appearance.theme {
                 ThemeChoice::Dark => theme::set_mode(theme::Mode::Dark),
                 ThemeChoice::Light => theme::set_mode(theme::Mode::Light),
@@ -125,7 +134,16 @@ fn main() {
                 cx.new(|cx| views::AppShell::new_with_workspace(window, cx, workspace.clone()))
             });
             match opened {
-                Ok(_) => {}
+                Ok(opened) => {
+                    // The shell persists the frame and split when the window
+                    // closes; registration belongs to window construction, not
+                    // to the shell's own state setup.
+                    if let Err(error) = opened.update(cx, |_, window, cx| {
+                        views::AppShell::register_shutdown_hook(window, cx);
+                    }) {
+                        tracing::warn!(%error, "could not register the shutdown hook");
+                    }
+                }
                 Err(error) if smoke_exit => {
                     eprintln!("posthaste smoke: window creation failed: {error:?}");
                     std::process::exit(3);

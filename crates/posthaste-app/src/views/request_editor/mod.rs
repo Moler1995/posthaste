@@ -1,8 +1,9 @@
 //! Editable request state and the input widgets that back the request pane.
 //!
 //! `RequestEditor` owns the focusable entities. [`crate::app::AppState`] remains
-//! the source of truth for the draft and workspace persistence: every change
-//! emits the updated [`RequestSpec`] through the `on_change` callback.
+//! the source of truth for the draft and workspace persistence: every edit
+//! emits a [`DraftChange`] naming the field it changed through the `on_change`
+//! callback.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -38,6 +39,7 @@ use super::script_preview::{JarCookieNote, ScriptPreview};
 use super::scrollbar::{ScrollSource, Scrollbars, scroll_frame};
 use super::text_area::{Syntax, TextArea};
 use super::text_input::TextInput;
+use crate::draft::DraftChange;
 use crate::i18n::{self, Key, MessageKey, counted};
 use crate::metrics::{TypeRole, TypeStyle as _, layout, radius, space, type_role};
 use crate::theme;
@@ -333,7 +335,7 @@ pub(crate) struct Row {
     value_text: String,
 }
 
-type ChangeHandler = Box<dyn Fn(RequestSpec, &mut Window, &mut App) + 'static>;
+type ChangeHandler = Box<dyn Fn(DraftChange, &mut Window, &mut App) + 'static>;
 type AssignVariableHandler = Box<dyn Fn(String, String, &mut Window, &mut App) + 'static>;
 /// Tells whoever reports the jar's state that a cookie was added, removed, or
 /// cleared through this editor's dialog. The response viewer's Cookies table
@@ -366,7 +368,22 @@ struct FileFacts {
 
 /// Editable state for the request pane.
 pub struct RequestEditor {
-    spec: RequestSpec,
+    /// The selected request's method and protocol. The draft owns them; these
+    /// mirror the values the editor presents so accents and tabs resolve
+    /// without reading the draft.
+    method: HttpMethod,
+    protocol: RequestProtocol,
+    /// The URL without its query. The URL field and the query table are edited
+    /// separately, and blur projects their join back into the field.
+    url: String,
+    /// The Options tab's parsed values, mirrored from the inputs so validation
+    /// and rendering read one shape.
+    timeout_ms: Option<u64>,
+    subprotocols: Vec<String>,
+    /// The client-added headers the Headers tab shows, derived from the fields
+    /// above whenever they change. Painted from the cache so a large body is
+    /// not cloned on every frame.
+    generated: Vec<GeneratedHeader>,
     /// The URL Send would use: the draft with `{{placeholders}}` resolved. The
     /// app pushes it because resolution needs the active variables, which this
     /// editor does not hold. `None` until the first push.
@@ -716,7 +733,12 @@ impl RequestEditor {
         let script_view = cx.new(|cx| ScriptPreview::new(script_editor, cx));
 
         let mut editor = Self {
-            spec,
+            method: spec.method,
+            protocol: spec.protocol,
+            url: spec.url,
+            timeout_ms: spec.timeout_ms,
+            subprotocols: spec.subprotocols,
+            generated: Vec::new(),
             resolved_url: None,
             url_input,
             timeout_input,
@@ -813,7 +835,7 @@ impl RequestEditor {
     /// not invoke it.
     pub fn set_on_change(
         &mut self,
-        handler: impl Fn(RequestSpec, &mut Window, &mut App) + 'static,
+        handler: impl Fn(DraftChange, &mut Window, &mut App) + 'static,
     ) {
         self.on_change = Some(Box::new(handler));
     }
@@ -872,7 +894,7 @@ impl RequestEditor {
     pub fn toggle_script_preview(&mut self, cx: &mut Context<Self>) {
         // The HTTP preview describes a request a handshake never sends, so a
         // WebSocket draft neither shows the control nor opens the dialog.
-        if self.script_preview.is_none() && self.spec.protocol == RequestProtocol::WebSocket {
+        if self.script_preview.is_none() && self.protocol == RequestProtocol::WebSocket {
             return;
         }
         match self.script_preview {
@@ -1012,7 +1034,7 @@ impl RequestEditor {
     /// app pushed one, otherwise the raw draft text. A bare editor (unit tests
     /// construct one) has nothing else to offer.
     fn request_url_text(&self) -> &str {
-        self.resolved_url.as_deref().unwrap_or(&self.spec.url)
+        self.resolved_url.as_deref().unwrap_or(&self.url)
     }
 
     /// Pushes the merged variable names into every template-capable field.
@@ -1115,19 +1137,17 @@ impl RequestEditor {
         None
     }
 
-    /// Keeps the editor's copy of the request in step with a rename made in the
-    /// sidebar, so the next field edit does not emit the old name.
-    pub fn rename(&mut self, name: &str) {
-        self.spec.name = name.to_owned();
-    }
-
     /// Replaces the editor contents with `spec`.
     pub fn load(&mut self, spec: &RequestSpec, cx: &mut Context<Self>) {
         self.loading.set(true);
         let mut spec = spec.clone();
         spec.normalize_query();
         let spec = &spec;
-        self.spec = spec.clone();
+        self.method = spec.method;
+        self.protocol = spec.protocol;
+        self.url = spec.url.clone();
+        self.timeout_ms = spec.timeout_ms;
+        self.subprotocols = spec.subprotocols.clone();
         self.body_mode = BodyMode::from_body(&spec.body);
         self.body_text = match &spec.body {
             RequestBody::Json(text) | RequestBody::Text(text) => text.clone(),
@@ -1238,9 +1258,26 @@ impl RequestEditor {
         cx.notify();
     }
 
+    /// The draft this editor's fields describe, assembled for tests and for the
+    /// read-only validation pass. The editor holds no second draft: every field
+    /// comes from the value the editor is currently presenting.
+    fn current_spec(&self) -> RequestSpec {
+        let mut spec = RequestSpec::new("Request");
+        spec.method = self.method;
+        spec.protocol = self.protocol;
+        spec.url = self.url.clone();
+        spec.subprotocols = self.subprotocols.clone();
+        spec.headers = self.key_values(RowKind::Header);
+        spec.query = self.key_values(RowKind::Query);
+        spec.body = self.body_for_mode(self.body_mode);
+        spec.timeout_ms = self.timeout_ms;
+        spec.auth = self.auth_from_fields();
+        spec
+    }
+
     #[cfg(test)]
-    pub fn spec(&self) -> &RequestSpec {
-        &self.spec
+    pub fn spec(&self) -> RequestSpec {
+        self.current_spec()
     }
 
     /// The URL field, rendered by the pane in its primary row.
@@ -1274,26 +1311,26 @@ impl RequestEditor {
     }
 
     pub(crate) fn method(&self) -> HttpMethod {
-        self.spec.method
+        self.method
     }
 
     pub(crate) fn protocol(&self) -> RequestProtocol {
-        self.spec.protocol
+        self.protocol
     }
 
     /// Switches the draft's protocol. Fields belonging to the other protocol
-    /// stay in `spec`, so a round trip loses nothing; only the presented tabs
-    /// change.
+    /// stay in the editor, so a round trip loses nothing; only the presented
+    /// tabs change.
     pub(crate) fn set_protocol(
         &mut self,
         protocol: RequestProtocol,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.spec.protocol == protocol {
+        if self.protocol == protocol {
             return;
         }
-        self.spec.protocol = protocol;
+        self.protocol = protocol;
         self.method_menu_open = false;
         if protocol == RequestProtocol::WebSocket {
             if self.tab == RequestTab::Body {
@@ -1304,7 +1341,7 @@ impl RequestEditor {
         }
         self.sync_accents(cx);
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_change(DraftChange::Protocol(protocol), window, cx);
         cx.notify();
     }
 
@@ -1463,7 +1500,7 @@ impl RequestEditor {
 
     /// What the dialog can say about what Send would attach from the jar.
     fn cookie_scope(&self) -> CookieScope {
-        if has_manual_cookie_header(&self.spec) {
+        if has_manual_cookie_header(&self.current_spec()) {
             CookieScope::ManualHeader
         } else if draft_url(self.request_url_text()).is_some() {
             CookieScope::Url
@@ -1621,13 +1658,13 @@ impl RequestEditor {
     }
 
     pub fn set_method(&mut self, method: HttpMethod, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spec.method == method {
+        if self.method == method {
             return;
         }
-        self.spec.method = method;
+        self.method = method;
         self.sync_accents(cx);
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_change(DraftChange::Method(method), window, cx);
         cx.notify();
     }
 
@@ -1635,7 +1672,7 @@ impl RequestEditor {
     /// halos stay in the request's color family: the method hue for HTTP and
     /// the fixed WebSocket hue for a handshake draft.
     fn sync_accents(&self, cx: &mut Context<Self>) {
-        let accent = theme::protocol_accent(self.spec.protocol, self.spec.method);
+        let accent = theme::protocol_accent(self.protocol, self.method);
         self.url_input
             .update(cx, |input, cx| input.set_accent(accent, cx));
         self.timeout_input
@@ -1672,12 +1709,13 @@ impl RequestEditor {
             return;
         }
         self.body_mode = mode;
-        self.spec.body = self.body_for_mode(mode);
+        let body = self.body_for_mode(mode);
+        let change = Self::body_change(&body);
         let syntax = mode.syntax();
         self.body_input
             .update(cx, |input, cx| input.set_syntax(syntax, cx));
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_change(change, window, cx);
         cx.notify();
     }
 
@@ -1700,12 +1738,18 @@ impl RequestEditor {
             // editor's copy first, then replace the text quietly as one undo
             // step and report the change once from here.
             self.body_text = pretty.clone();
-            self.spec.body = RequestBody::Json(pretty.clone());
             self.body_input.update(cx, |input, cx| {
-                input.replace_content_quiet(pretty, cx);
+                input.replace_content_quiet(pretty.clone(), cx);
             });
             self.refresh_validation();
-            self.emit_change(window, cx);
+            self.emit_change(
+                DraftChange::BodyText {
+                    json: true,
+                    text: SharedString::new(pretty),
+                },
+                window,
+                cx,
+            );
             cx.notify();
         }
     }
@@ -1766,14 +1810,11 @@ impl RequestEditor {
     pub fn set_file_body(&mut self, relative: String, window: &mut Window, cx: &mut Context<Self>) {
         self.file_path = relative;
         self.body_mode = BodyMode::File;
-        self.spec.body = RequestBody::File {
-            path: self.file_path.clone(),
-        };
         self.body_input
             .update(cx, |input, cx| input.set_syntax(Syntax::Plain, cx));
         self.refresh_file_facts();
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_change(DraftChange::BodyFile(self.file_path.clone()), window, cx);
         cx.notify();
     }
 
@@ -1844,9 +1885,8 @@ impl RequestEditor {
         let id = row.id;
         let key_focus = row.key.read(cx).focus_handle().clone();
         self.multipart_rows.push(row);
-        self.sync_rows(RowKind::Multipart);
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_rows(RowKind::Multipart, window, cx);
         window.focus(&key_focus);
         cx.notify();
         id
@@ -1867,9 +1907,8 @@ impl RequestEditor {
             row.value
                 .update(cx, |input, _| input.set_content_quiet(value));
         }
-        self.sync_rows(kind);
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_rows(kind, window, cx);
         cx.notify();
     }
 
@@ -1878,12 +1917,11 @@ impl RequestEditor {
         let id = row.id;
         let key_focus = row.key.read(cx).focus_handle().clone();
         self.rows_mut(kind).push(row);
-        self.sync_rows(kind);
         if kind == RowKind::Query {
             self.project_url(window, cx);
         }
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_rows(kind, window, cx);
         // Adding a row is always followed by naming it, so the caret lands in
         // the new key cell instead of leaving the empty row behind the keyboard.
         window.focus(&key_focus);
@@ -1899,12 +1937,11 @@ impl RequestEditor {
         cx: &mut Context<Self>,
     ) {
         self.rows_mut(kind).retain(|row| row.id != id);
-        self.sync_rows(kind);
         if kind == RowKind::Query {
             self.project_url(window, cx);
         }
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_rows(kind, window, cx);
         cx.notify();
     }
 
@@ -1918,12 +1955,11 @@ impl RequestEditor {
         if let Some(row) = self.rows_mut(kind).iter_mut().find(|row| row.id == id) {
             row.enabled = !row.enabled;
         }
-        self.sync_rows(kind);
         if kind == RowKind::Query {
             self.project_url(window, cx);
         }
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_rows(kind, window, cx);
         cx.notify();
     }
 
@@ -1959,7 +1995,7 @@ impl RequestEditor {
                 BodyMode::None | BodyMode::File => {}
             },
             RequestTab::Options => {
-                if self.spec.protocol == RequestProtocol::WebSocket {
+                if self.protocol == RequestProtocol::WebSocket {
                     handles.push(self.subprotocols_input.read(cx).focus_handle().clone());
                 }
                 handles.push(self.timeout_input.read(cx).focus_handle().clone());
@@ -2210,7 +2246,7 @@ impl RequestEditor {
         let assign_weak = cx.weak_entity();
         let overlay = cx.weak_entity();
         let loading = self.loading.clone();
-        let accent = theme::protocol_accent(self.spec.protocol, self.spec.method);
+        let accent = theme::protocol_accent(self.protocol, self.method);
         let input = cx.new(move |cx| {
             TextInput::new(content, placeholder, cx)
                 .with_accent(accent)
@@ -2252,12 +2288,19 @@ impl RequestEditor {
     /// express keep their place, and the field itself is left exactly as typed.
     fn url_changed(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let (base, parsed) = split_url_query(&text);
-        let rows = merge_query_rows(parsed, &self.spec.query);
-        self.spec.url = base;
+        let rows = merge_query_rows(parsed, &self.key_values(RowKind::Query));
+        self.url = base.clone();
         self.mirror_query_rows(rows, cx);
         self.url_touched = true;
         self.refresh_validation();
-        self.emit_change(window, cx);
+        // Text that carries a query changes two fields: the base URL and the
+        // query table mirrored from it.
+        self.emit_change(DraftChange::Url(base), window, cx);
+        self.emit_change(
+            DraftChange::Query(self.key_values(RowKind::Query)),
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -2279,7 +2322,7 @@ impl RequestEditor {
         if self.url_input.read(cx).is_focused(window) {
             return;
         }
-        let text = join_url_query(&self.spec.url, &self.spec.query);
+        let text = join_url_query(&self.url, &self.key_values(RowKind::Query));
         // Re-projecting identical text would reset the field's undo history and
         // drop the variable assignment card, which it also would have done for
         // a click on a placeholder that opened the card by focusing its value
@@ -2309,15 +2352,14 @@ impl RequestEditor {
                 }
             }
         } else {
-            self.query_rows = self.rows_from(rows.clone(), RowKind::Query, cx);
+            self.query_rows = self.rows_from(rows, RowKind::Query, cx);
         }
-        self.spec.query = rows;
     }
 
     fn timeout_changed(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            self.spec.timeout_ms = None;
+            self.timeout_ms = None;
             self.timeout_error = None;
         } else {
             match trimmed.parse::<u64>() {
@@ -2325,7 +2367,7 @@ impl RequestEditor {
                     self.timeout_error = Some(i18n::t(Key::EditorTimeoutOutOfRange).to_owned());
                 }
                 Ok(ms) => {
-                    self.spec.timeout_ms = Some(ms);
+                    self.timeout_ms = Some(ms);
                     self.timeout_error = None;
                 }
                 Err(_) => {
@@ -2333,7 +2375,7 @@ impl RequestEditor {
                 }
             }
         }
-        self.emit_change(window, cx);
+        self.emit_change(DraftChange::Timeout(self.timeout_ms), window, cx);
         cx.notify();
     }
 
@@ -2341,21 +2383,41 @@ impl RequestEditor {
     /// dropped before they reach the draft, so what is stored is exactly what
     /// the next handshake offers.
     fn subprotocols_changed(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.spec.subprotocols = parse_subprotocols(&text);
-        self.emit_change(window, cx);
+        self.subprotocols = parse_subprotocols(&text);
+        self.emit_change(
+            DraftChange::Subprotocols(self.subprotocols.clone()),
+            window,
+            cx,
+        );
         cx.notify();
     }
 
     fn body_changed(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.body_text = text;
-        match self.body_mode {
-            BodyMode::Json => self.spec.body = RequestBody::Json(self.body_text.clone()),
-            BodyMode::Text => self.spec.body = RequestBody::Text(self.body_text.clone()),
-            BodyMode::None | BodyMode::Form | BodyMode::Multipart | BodyMode::File => {}
-        }
+        let change = match self.body_mode {
+            BodyMode::Json => Some(DraftChange::BodyText {
+                json: true,
+                text: {
+                    #[cfg(any(test, debug_assertions))]
+                    crate::draft::note_body_copy(self.body_text.len());
+                    SharedString::new(self.body_text.clone())
+                },
+            }),
+            BodyMode::Text => Some(DraftChange::BodyText {
+                json: false,
+                text: {
+                    #[cfg(any(test, debug_assertions))]
+                    crate::draft::note_body_copy(self.body_text.len());
+                    SharedString::new(self.body_text.clone())
+                },
+            }),
+            BodyMode::None | BodyMode::Form | BodyMode::Multipart | BodyMode::File => None,
+        };
         self.body_touched = true;
         self.refresh_validation();
-        self.emit_change(window, cx);
+        if let Some(change) = change {
+            self.emit_change(change, window, cx);
+        }
         cx.notify();
     }
 
@@ -2394,9 +2456,9 @@ impl RequestEditor {
             AuthField::Value => &mut self.auth_text.value,
         };
         *target = text;
-        self.spec.auth = self.auth_from_fields();
+        let auth = self.auth_from_fields();
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_change(DraftChange::Auth(auth), window, cx);
         cx.notify();
     }
 
@@ -2410,9 +2472,9 @@ impl RequestEditor {
             return;
         }
         self.auth_kind = kind;
-        self.spec.auth = self.auth_from_fields();
+        let auth = self.auth_from_fields();
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_change(DraftChange::Auth(auth), window, cx);
         cx.notify();
     }
 
@@ -2427,9 +2489,9 @@ impl RequestEditor {
         }
         self.auth_location = location;
         if self.auth_kind == AuthKind::ApiKey {
-            self.spec.auth = self.auth_from_fields();
+            let auth = self.auth_from_fields();
             self.refresh_validation();
-            self.emit_change(window, cx);
+            self.emit_change(DraftChange::Auth(auth), window, cx);
         }
         cx.notify();
     }
@@ -2450,12 +2512,11 @@ impl RequestEditor {
                 row.value_text = text;
             }
         }
-        self.sync_rows(kind);
         if kind == RowKind::Query {
             self.project_url(window, cx);
         }
         self.refresh_validation();
-        self.emit_change(window, cx);
+        self.emit_rows(kind, window, cx);
         cx.notify();
     }
 
@@ -2468,30 +2529,16 @@ impl RequestEditor {
         }
     }
 
-    fn sync_rows(&mut self, kind: RowKind) {
-        let rows: Vec<KeyValue> = self
-            .rows(kind)
+    /// The rows of `kind` as stored key/value pairs, in table order.
+    fn key_values(&self, kind: RowKind) -> Vec<KeyValue> {
+        self.rows(kind)
             .iter()
             .map(|row| KeyValue {
                 key: row.key_text.clone(),
                 value: row.value_text.clone(),
                 enabled: row.enabled,
             })
-            .collect();
-        match kind {
-            RowKind::Header => self.spec.headers = rows,
-            RowKind::Query => self.spec.query = rows,
-            RowKind::Form => {
-                if self.body_mode == BodyMode::Form {
-                    self.spec.body = RequestBody::Form(rows);
-                }
-            }
-            RowKind::Multipart => {
-                if self.body_mode == BodyMode::Multipart {
-                    self.spec.body = RequestBody::Multipart(self.multipart_parts());
-                }
-            }
-        }
+            .collect()
     }
 
     /// The multipart rows as stored parts, preserving each row's text/file kind.
@@ -2545,8 +2592,13 @@ impl RequestEditor {
         // parses as a relative URL, and a JSON body may take values from
         // variables. A missing name blocks the send before the URL or body is
         // read, so leave the field alone rather than blame the wrong text.
-        let (resolved, missing) =
-            resolve_request_lossy(&self.spec, &self.variable_catalog.variables());
+        let spec = self.current_spec();
+        #[cfg(any(test, debug_assertions))]
+        if matches!(self.body_mode, BodyMode::Json | BodyMode::Text) {
+            crate::draft::note_body_copy(self.body_text.len());
+        }
+        self.generated = generated_headers_with_file_length(&spec, self.upload_file_length());
+        let (resolved, missing) = resolve_request_lossy(&spec, &self.variable_catalog.variables());
         if !missing.is_empty() {
             return;
         }
@@ -2558,12 +2610,53 @@ impl RequestEditor {
         }
     }
 
-    fn emit_change(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn emit_change(&self, change: DraftChange, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading.get() {
             return;
         }
         if let Some(handler) = self.on_change.as_ref() {
-            handler(self.spec.clone(), window, cx);
+            handler(change, window, cx);
+        }
+    }
+
+    /// The change that names a table's current rows. A form or multipart table
+    /// only edits the body while its mode is active; a row edit made while the
+    /// table is hidden keeps the editor's copy and reports nothing.
+    fn row_change(&self, kind: RowKind) -> Option<DraftChange> {
+        match kind {
+            RowKind::Header => Some(DraftChange::Headers(self.key_values(kind))),
+            RowKind::Query => Some(DraftChange::Query(self.key_values(kind))),
+            RowKind::Form if self.body_mode == BodyMode::Form => {
+                Some(DraftChange::BodyForm(self.key_values(kind)))
+            }
+            RowKind::Multipart if self.body_mode == BodyMode::Multipart => {
+                Some(DraftChange::BodyMultipart(self.multipart_parts()))
+            }
+            RowKind::Form | RowKind::Multipart => None,
+        }
+    }
+
+    fn emit_rows(&self, kind: RowKind, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(change) = self.row_change(kind) {
+            self.emit_change(change, window, cx);
+        }
+    }
+
+    /// The change describing an already-built body, by variant.
+    fn body_change(body: &RequestBody) -> DraftChange {
+        match body {
+            RequestBody::None => DraftChange::BodyNone,
+            RequestBody::Json(text) => DraftChange::BodyText {
+                json: true,
+                text: SharedString::new(text.clone()),
+            },
+            RequestBody::Text(text) => DraftChange::BodyText {
+                json: false,
+                text: SharedString::new(text.clone()),
+            },
+            RequestBody::Form(rows) => DraftChange::BodyForm(rows.clone()),
+            RequestBody::File { path } => DraftChange::BodyFile(path.clone()),
+            RequestBody::Multipart(parts) => DraftChange::BodyMultipart(parts.clone()),
         }
     }
 }
@@ -2683,11 +2776,19 @@ fn tab_scroll_region(
 impl RequestEditor {
     /// The cached length of the body's upload file, when the facts describe
     /// that exact file.
+    /// Recomputes the read-only header rows from the fields as they stand.
+    /// Called when the upload file's facts change, since its length is one of
+    /// them; every other change already goes through `refresh_validation`.
+    fn refresh_generated_headers(&mut self) {
+        let spec = self.current_spec();
+        self.generated = generated_headers_with_file_length(&spec, self.upload_file_length());
+    }
+
     fn upload_file_length(&self) -> Option<u64> {
-        let RequestBody::File { path } = &self.spec.body else {
+        if self.body_mode != BodyMode::File {
             return None;
-        };
-        (self.file_facts.recorded == path.trim() && self.file_facts.exists)
+        }
+        (self.file_facts.recorded == self.file_path.trim() && self.file_facts.exists)
             .then_some(self.file_facts.len)
     }
 
@@ -2723,6 +2824,7 @@ impl RequestEditor {
             facts.modified = metadata.modified().ok();
         }
         self.file_facts = facts;
+        self.refresh_generated_headers();
     }
 
     /// Refreshes the file facts when the window is brought forward, since a

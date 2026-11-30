@@ -23,6 +23,8 @@ pub(crate) mod scrollbar;
 mod settings;
 pub(crate) mod shortcuts;
 mod sidebar;
+#[cfg(test)]
+mod source_guard;
 pub(crate) mod status_bar;
 pub(crate) mod tab_strip;
 pub mod text_area;
@@ -288,36 +290,6 @@ impl AppShell {
             })
             .unwrap_or(DEFAULT_SPLIT_RATIO);
 
-        // The frame and split are written when the window closes, before the
-        // process can exit. The session is written in the same step so a draft
-        // that autosave deliberately left unwritten still restores.
-        let weak_shell = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            let Some(shell) = weak_shell.upgrade() else {
-                return true;
-            };
-            let (state, split_ratio) = {
-                let shell = shell.read(cx);
-                (shell.state.clone(), shell.split_ratio)
-            };
-            let window_bounds = window.window_bounds();
-            let restore = window_bounds.get_bounds();
-            let frame = WindowFrame {
-                x: f32::from(restore.origin.x),
-                y: f32::from(restore.origin.y),
-                width: f32::from(restore.size.width),
-                height: f32::from(restore.size.height),
-                maximized: matches!(
-                    window_bounds,
-                    WindowBounds::Maximized(_) | WindowBounds::Fullscreen(_)
-                ),
-            };
-            state.update(cx, |state, _| {
-                state.record_layout_on_close(frame, split_ratio);
-            });
-            true
-        });
-
         Self {
             state,
             focus_handle,
@@ -344,6 +316,40 @@ impl AppShell {
             theme::set_mode(mode);
             cx.refresh_windows();
         }
+    }
+
+    /// Registers the window-close handler that writes the frame and split
+    /// before the process exits. Window construction in `main.rs` calls this;
+    /// the shell no longer registers it from `from_state`. The session is
+    /// written in the same step so a draft that autosave deliberately left
+    /// unwritten still restores.
+    pub fn register_shutdown_hook(window: &mut Window, cx: &mut Context<Self>) {
+        let weak_shell = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(shell) = weak_shell.upgrade() else {
+                return true;
+            };
+            let (state, split_ratio) = {
+                let shell = shell.read(cx);
+                (shell.state.clone(), shell.split_ratio)
+            };
+            let window_bounds = window.window_bounds();
+            let restore = window_bounds.get_bounds();
+            let frame = WindowFrame {
+                x: f32::from(restore.origin.x),
+                y: f32::from(restore.origin.y),
+                width: f32::from(restore.size.width),
+                height: f32::from(restore.size.height),
+                maximized: matches!(
+                    window_bounds,
+                    WindowBounds::Maximized(_) | WindowBounds::Fullscreen(_)
+                ),
+            };
+            state.update(cx, |state, _| {
+                state.prepare_shutdown(frame, split_ratio);
+            });
+            true
+        });
     }
 
     #[cfg(test)]
@@ -717,7 +723,7 @@ impl Render for AppShell {
         // The focused field's completion card follows its anchor. It belongs
         // to the field rather than to the overlay host, which holds only the
         // docked surfaces, so it paints directly above the panes.
-        .children(app.variable_overlay(window, cx))
+        .children(variable_overlay(app, window, cx))
         // Every docked overlay paints in host order: anchored menus and
         // popovers first, then window-level dialogs above them.
         .children(window_overlays(
@@ -728,6 +734,16 @@ impl Render for AppShell {
             active_editor.clone(),
         ))
     }
+}
+
+/// The focused field's variable completion card. It belongs to the field, not
+/// to the overlay host, so it is built here from the state the field reads.
+pub(crate) fn variable_overlay(
+    app: &AppState,
+    window: &Window,
+    cx: &gpui::App,
+) -> Option<gpui::AnyElement> {
+    app.request_editor().read(cx).variable_overlay(window, cx)
 }
 
 /// The window-level overlays, painted bottom to top in host order.

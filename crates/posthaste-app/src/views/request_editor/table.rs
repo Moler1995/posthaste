@@ -10,7 +10,7 @@ pub(super) struct TableView<'a> {
     /// The request's method/protocol hue, shared by the row controls.
     pub(super) accent: Rgba,
     /// The read-only headers the client adds; only the Headers tab has any.
-    pub(super) generated: Vec<GeneratedHeader>,
+    pub(super) generated: &'a [GeneratedHeader],
     /// A multipart import failure shown under the table.
     pub(super) file_notice: Option<&'a str>,
     /// The workspace generation this view was built from.
@@ -23,11 +23,11 @@ impl<'a> TableView<'a> {
         Self {
             kind,
             rows: editor.rows(kind),
-            accent: theme::protocol_accent(editor.spec.protocol, editor.spec.method),
+            accent: theme::protocol_accent(editor.protocol, editor.method),
             generated: if kind == RowKind::Header {
                 editor.generated_headers()
             } else {
-                Default::default()
+                &[]
             },
             file_notice: if kind == RowKind::Multipart {
                 editor.file_notice.as_deref()
@@ -312,7 +312,7 @@ impl RequestEditor {
         // the column labels to head and nothing to say, so the table leaves
         // the add action alone instead of showing an empty card.
         let has_rows = !rows.is_empty();
-        let generated = (!view.generated.is_empty()).then_some(view.generated.as_slice());
+        let generated = (!view.generated.is_empty()).then_some(view.generated);
         let card = has_rows.then(|| {
             div()
                 .debug_selector(move || format!("{selector}-card"))
@@ -351,8 +351,8 @@ impl RequestEditor {
     /// The upload file's length comes from the cached facts, so painting the
     /// tab checks no file; a path the facts do not describe supplies no length
     /// rather than a fresh metadata call.
-    fn generated_headers(&self) -> Vec<GeneratedHeader> {
-        generated_headers_with_file_length(&self.spec, self.upload_file_length())
+    fn generated_headers(&self) -> &[GeneratedHeader] {
+        &self.generated
     }
 }
 
@@ -598,12 +598,12 @@ mod tests {
         cx.update(|window, app| {
             editor.update(app, |editor, cx| {
                 editor.set_workspace(Some(WorkspaceStore::at(dir.path())), cx);
-                editor.spec.url = "http://127.0.0.1:8765/upload".to_owned();
+                editor.url = "http://127.0.0.1:8765/upload".to_owned();
                 editor.import_upload(&source, window, cx);
                 editor.set_tab(RequestTab::Headers, cx);
             });
         });
-        let headers = cx.update(|_, app| editor.read(app).generated_headers());
+        let headers = cx.update(|_, app| editor.read(app).generated_headers().to_vec());
         assert!(
             headers
                 .iter()
@@ -652,7 +652,7 @@ mod tests {
                 input.set_content("Content-Type", window, cx)
             });
         });
-        let headers = cx.update(|_, app| editor.read(app).generated_headers());
+        let headers = cx.update(|_, app| editor.read(app).generated_headers().to_vec());
         let content_type = headers
             .iter()
             .find(|header| header.name == "Content-Type")
@@ -709,9 +709,10 @@ mod tests {
         cx.update(|_, app| {
             editor.update(app, |editor, cx| {
                 editor.set_tab(RequestTab::Headers, cx);
-                editor.spec.url = "http://127.0.0.1:8765/items".into();
-                editor.spec.body = RequestBody::Json(r#"{"ok":true}"#.into());
+                editor.url = "http://127.0.0.1:8765/items".into();
+                editor.body_text = r#"{"ok":true}"#.into();
                 editor.body_mode = BodyMode::Json;
+                editor.refresh_validation();
                 cx.notify();
             });
         });
@@ -804,10 +805,10 @@ mod tests {
         cx.update(|_, app| {
             editor.update(app, |editor, cx| {
                 editor.set_tab(RequestTab::Headers, cx);
-                editor.spec.url = "https://example.com".into();
-                editor.spec.auth = RequestAuth::Bearer {
-                    token: "secret".into(),
-                };
+                editor.url = "https://example.com".into();
+                editor.auth_kind = AuthKind::Bearer;
+                editor.auth_text.token = "secret".into();
+                editor.refresh_validation();
                 cx.notify();
             });
         });
@@ -824,18 +825,18 @@ mod tests {
         // A query API key adds no header row.
         cx.update(|_, app| {
             editor.update(app, |editor, cx| {
-                editor.spec.auth = RequestAuth::ApiKey {
-                    key: "api_key".into(),
-                    value: "secret".into(),
-                    location: ApiKeyLocation::Query,
-                };
+                editor.auth_kind = AuthKind::ApiKey;
+                editor.auth_location = ApiKeyLocation::Query;
+                editor.auth_text.key = "api_key".into();
+                editor.auth_text.value = "secret".into();
+                editor.refresh_validation();
                 cx.notify();
             });
         });
         cx.run_until_parked();
         cx.update(|window, app| window.draw(app).clear());
         let names = cx.update(|_, app| {
-            posthaste_core::http::generated_headers(editor.read(app).spec(), None)
+            posthaste_core::http::generated_headers(&editor.read(app).spec(), None)
                 .into_iter()
                 .map(|header| header.name)
                 .collect::<Vec<_>>()

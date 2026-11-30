@@ -23,7 +23,7 @@ impl<'a> BodyView<'a> {
     pub(super) fn build(editor: &'a RequestEditor, generation: u64) -> Self {
         Self {
             mode: editor.body_mode,
-            accent: theme::protocol_accent(editor.spec.protocol, editor.spec.method),
+            accent: theme::protocol_accent(editor.protocol, editor.method),
             input: &editor.body_input,
             error: editor.body_error(),
             file: FileView {
@@ -830,15 +830,45 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn one_keystroke_copies_the_body_fewer_times_than_the_baseline(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = editor_view(cx);
+        let body = cx.update(|_, app| editor.read(app).body_input());
+        let large = "x".repeat(1024 * 1024);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.url = "https://example.test".into();
+                editor.set_tab(RequestTab::Body, cx);
+                editor.set_body_mode(BodyMode::Text, window, cx);
+            });
+            body.update(app, |body, cx| {
+                body.replace_content(large.clone(), window, cx);
+            });
+            let handle = body.read(app).focus_handle();
+            window.focus(handle);
+        });
+        paint_twice(cx);
+
+        crate::draft::take_body_bytes_copied();
+        cx.simulate_input("y");
+        let copied = crate::draft::take_body_bytes_copied();
+        let baseline = crate::draft::KEYSTROKE_COPY_BASELINE * large.len();
+        assert!(copied > 0, "the counter saw the keystroke");
+        assert!(
+            copied <= baseline,
+            "one keystroke copied {copied} body bytes; the baseline is {baseline}"
+        );
+    }
+
+    #[gpui::test]
     async fn format_body_ignores_empty_invalid_and_non_json_bodies(cx: &mut gpui::TestAppContext) {
         let (editor, cx) = editor_view(cx);
         let body = cx.update(|_, app| editor.read(app).body_input());
         // Validation reports one problem at a time, and an empty URL comes
         // first; give the draft a valid one so the body error can surface.
         cx.update(|_, app| {
-            editor.update(app, |editor, _| {
-                editor.spec.url = "https://example.test".into()
-            });
+            editor.update(app, |editor, _| editor.url = "https://example.test".into());
         });
 
         // Empty JSON stays empty and reports nothing.
