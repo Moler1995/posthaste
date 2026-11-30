@@ -325,15 +325,16 @@ pub fn render(
     has_previous: bool,
 ) -> impl IntoElement {
     let view = presentation(shell, history, streaming);
-    let header = response_header(&view);
     let accent = theme::http_method(shell.draft().method);
+    let roles = theme::accent_roles(accent);
+    let header = response_header(&view, roles);
     let content: AnyElement = match view {
         ResponseView::History { outcome, .. } => match outcome {
             HistoryOutcomeView::Response { .. } | HistoryOutcomeView::Session { .. } => {
                 viewer.into_any_element()
             }
-            HistoryOutcomeView::Failed { message } => failure_body(state.clone(), message),
-            HistoryOutcomeView::Cancelled => cancelled_body(state.clone()),
+            HistoryOutcomeView::Failed { message } => failure_body(state.clone(), message, roles),
+            HistoryOutcomeView::Cancelled => cancelled_body(state.clone(), roles),
         },
         // The header already says no response exists yet, so the body says it
         // once, centered. The command bar owns the Send button; the hints name
@@ -353,8 +354,8 @@ pub fn render(
         ResponseView::InFlight { .. } => in_flight_body(accent),
         ResponseView::Streaming { .. } => viewer.into_any_element(),
         ResponseView::Completed { .. } => viewer.into_any_element(),
-        ResponseView::Failed { message, .. } => failure_body(state, message),
-        ResponseView::Cancelled { .. } => cancelled_body(state),
+        ResponseView::Failed { message, .. } => failure_body(state, message, roles),
+        ResponseView::Cancelled { .. } => cancelled_body(state, roles),
     };
 
     div()
@@ -389,7 +390,7 @@ pub fn render(
 /// state, so the region never loses its heading while a request is idle or in
 /// flight. It shares the request editor's section-row height and hairline, so
 /// the two panes' first rows align across the divider.
-fn response_header(view: &ResponseView) -> AnyElement {
+fn response_header(view: &ResponseView, roles: theme::AccentRoles) -> AnyElement {
     let mut history_banner: Option<AnyElement> = None;
     // The readouts hug the trailing edge, so a growing status badge extends
     // left instead of pushing the duration and size aside.
@@ -498,7 +499,7 @@ fn response_header(view: &ResponseView) -> AnyElement {
         .items_center()
         .gap(space::S12)
         .border_b_1()
-        .border_color(theme::border::subtle())
+        .border_color(roles.border_subtle())
         .child(
             div()
                 .text_role(type_role::SECTION)
@@ -600,8 +601,9 @@ fn send_action(
     selector: &'static str,
     label: &'static str,
     state: Entity<AppState>,
+    roles: theme::AccentRoles,
 ) -> impl IntoElement {
-    super::ui::ghost_button(selector, label)
+    super::ui::ghost_button_with(selector, label, roles)
         .debug_selector(move || selector.to_owned())
         .on_click(move |_, _, cx| {
             state.update(cx, |state, cx| state.toggle_send(cx));
@@ -684,7 +686,7 @@ fn in_flight_with_previous(viewer: Entity<ResponseViewer>, accent: gpui::Rgba) -
         .into_any_element()
 }
 
-fn failure_body(state: Entity<AppState>, message: String) -> AnyElement {
+fn failure_body(state: Entity<AppState>, message: String, roles: theme::AccentRoles) -> AnyElement {
     state_body(
         empty_state("response-failed", EmptyStateScale::Pane)
             .eyebrow(i18n::t(Key::ResponseFailedEyebrow), theme::status::danger())
@@ -699,19 +701,20 @@ fn failure_body(state: Entity<AppState>, message: String) -> AnyElement {
                     .rounded(radius::ROW)
                     .bg(theme::status::danger_subtle())
                     .text_role(type_role::BODY)
-                    .text_color(theme::text::primary())
+                    .text_color(roles.ink_primary())
                     .child(message),
             )
             .action(send_action(
                 "response-send-again",
                 i18n::t(Key::ResponseSendAgain),
                 state,
+                roles,
             ))
             .into_any_element(),
     )
 }
 
-fn cancelled_body(state: Entity<AppState>) -> AnyElement {
+fn cancelled_body(state: Entity<AppState>, roles: theme::AccentRoles) -> AnyElement {
     state_body(
         empty_state("response-cancelled", EmptyStateScale::Pane)
             .eyebrow(i18n::t(Key::HistoryCancelled), theme::text::tertiary())
@@ -721,6 +724,7 @@ fn cancelled_body(state: Entity<AppState>) -> AnyElement {
                 "response-send-again",
                 i18n::t(Key::ResponseSendAgain),
                 state,
+                roles,
             ))
             .into_any_element(),
     )
@@ -763,7 +767,10 @@ mod tests {
 
     impl Render for HeaderHost {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().child(response_header(&self.view))
+            div().size_full().child(response_header(
+                &self.view,
+                theme::accent_roles(theme::accent::base()),
+            ))
         }
     }
 

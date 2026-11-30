@@ -81,6 +81,18 @@ pub(crate) fn focus_ring_shadow(accent: gpui::Rgba) -> Vec<BoxShadow> {
     }]
 }
 
+/// The outline a request-scoped field draws. Under the pointer it is the
+/// accent at hairline strength; once focused it takes the full-strength hue
+/// and is paired with [`focus_ring_shadow`]. Outside a request the neutral
+/// `border::strong` and `accent::base` roles keep the same reading.
+pub(crate) fn field_outline(roles: theme::AccentRoles, focused: bool) -> gpui::Rgba {
+    if focused {
+        roles.accent()
+    } else {
+        roles.border_strong()
+    }
+}
+
 fn button(
     kind: ButtonKind,
     id: impl Into<gpui::ElementId>,
@@ -149,13 +161,14 @@ pub(crate) fn accent_button(
     label: impl Into<SharedString>,
     accent: gpui::Rgba,
 ) -> Stateful<Div> {
+    let roles = theme::accent_roles(accent);
     filled_button(
         id,
         label,
-        accent,
-        theme::method_button::hover_for(accent),
-        theme::method_button::pressed_for(accent),
-        theme::text::on_accent(),
+        roles.fill(),
+        roles.fill_hover(),
+        roles.fill_pressed(),
+        roles.on_fill(),
     )
 }
 
@@ -172,13 +185,21 @@ pub(crate) fn method_label(method: HttpMethod) -> Div {
 /// A request's tag in the method column: the method in its own hue, or `WS`
 /// in the WebSocket hue.
 pub(crate) fn protocol_label(protocol: RequestProtocol, method: HttpMethod) -> Div {
-    match protocol {
-        RequestProtocol::Http => method_label(method),
-        RequestProtocol::WebSocket => div()
-            .flex_none()
-            .text_color(theme::protocol_accent(protocol, method))
-            .child("WS"),
-    }
+    protocol_tag(protocol, method, theme::protocol_accent(protocol, method))
+}
+
+/// The same tag on a selected row. The raw hue sits on a wash of itself there,
+/// so the label takes the family's lifted selection ink instead.
+pub(crate) fn protocol_label_selected(protocol: RequestProtocol, method: HttpMethod) -> Div {
+    let roles = theme::accent_roles(theme::protocol_accent(protocol, method));
+    protocol_tag(protocol, method, roles.selection_ink())
+}
+
+fn protocol_tag(protocol: RequestProtocol, method: HttpMethod, color: gpui::Rgba) -> Div {
+    div().flex_none().text_color(color).child(match protocol {
+        RequestProtocol::Http => method.as_str(),
+        RequestProtocol::WebSocket => "WS",
+    })
 }
 
 /// A neutral action on a raised surface.
@@ -277,6 +298,103 @@ pub(crate) fn icon_button_compact(
         .w(layout::TREE_CHEVRON)
         .h(layout::TREE_CHEVRON)
         .text_role(type_role::MICRO)
+}
+
+// ---------------------------------------------------------------------------
+// Request-scoped controls. These match the neutral builders above, but every
+// color comes from one accent's role family ([`theme::AccentRoles`]) so a
+// request's secondary, ghost, quiet, overlay, and icon actions belong to the
+// method hue instead of the shell's neutrals.
+// ---------------------------------------------------------------------------
+
+/// A secondary action on a request's raised surface.
+pub(crate) fn secondary_button_with(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    roles: theme::AccentRoles,
+) -> Stateful<Div> {
+    filled_button(
+        id,
+        label,
+        roles.raised(),
+        roles.raised_hover(),
+        roles.raised_pressed(),
+        roles.ink_primary(),
+    )
+}
+
+/// A low-emphasis action inside a request: row actions, copy controls.
+pub(crate) fn ghost_button_with(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    roles: theme::AccentRoles,
+) -> Stateful<Div> {
+    filled_button(
+        id,
+        label,
+        theme::interaction::transparent(),
+        roles.hover_wash(),
+        roles.pressed_wash(),
+        roles.ink_primary(),
+    )
+}
+
+/// An action on a request-scoped floating panel such as the script preview or
+/// a resolved-request inspector.
+pub(crate) fn overlay_button_with(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    roles: theme::AccentRoles,
+) -> Stateful<Div> {
+    filled_button(
+        id,
+        label,
+        roles.rest_wash(),
+        roles.hover_wash(),
+        roles.pressed_wash(),
+        roles.ink_primary(),
+    )
+}
+
+/// A quiet outlined action inside a request, such as adding a table row.
+pub(crate) fn quiet_button_with(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    roles: theme::AccentRoles,
+) -> Stateful<Div> {
+    filled_button(
+        id,
+        label,
+        theme::interaction::transparent(),
+        roles.hover_wash(),
+        roles.pressed_wash(),
+        roles.ink_primary(),
+    )
+    .border_1()
+    .border_color(roles.border_subtle())
+}
+
+/// A compact glyph control inside a request.
+pub(crate) fn icon_button_with(
+    id: impl Into<gpui::ElementId>,
+    glyph: impl IntoElement,
+    roles: theme::AccentRoles,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(layout::CONTROL_COMPACT)
+        .h(layout::CONTROL_COMPACT)
+        .rounded(radius::CONTROL)
+        .cursor_pointer()
+        .bg(theme::interaction::transparent())
+        .text_role(type_role::GLYPH)
+        .text_color(roles.ink_primary())
+        .hover(move |style| style.bg(roles.hover_wash()))
+        .active(move |style| style.bg(roles.pressed_wash()))
+        .child(glyph)
 }
 
 /// The dismiss control every floating view carries in its top-right corner.
@@ -716,10 +834,62 @@ pub(crate) fn segment(
         .child(label.into())
 }
 
+/// One fixed-width option inside a [`segmented_control`], scoped to a request.
+///
+/// It matches [`segment`], but the selected label and the pressed and hover
+/// fills come from the accent's role family so the mode row belongs to the
+/// request being edited.
+pub(crate) fn segment_with(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    roles: theme::AccentRoles,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .h(px(22.))
+        .px(space::S8)
+        .rounded(radius::ROW)
+        .cursor_pointer()
+        .bg(if selected {
+            roles.raised()
+        } else {
+            theme::interaction::transparent()
+        })
+        .text_role(type_role::MICRO)
+        .text_color(if selected {
+            roles.ink_primary()
+        } else {
+            theme::text::tertiary()
+        })
+        .hover(move |style| {
+            style
+                .bg(if selected {
+                    roles.raised_hover()
+                } else {
+                    roles.hover_wash()
+                })
+                .text_color(roles.ink_primary())
+        })
+        .active(move |style| {
+            style.bg(if selected {
+                roles.raised_pressed()
+            } else {
+                roles.pressed_wash()
+            })
+        })
+        .child(label.into())
+}
+
 /// A section tab. The active tab's 2 px accent bar hangs 1 px below the tab's
 /// box so it lands on the divider under the row: the boundary is drawn once,
 /// by the divider, and the accent marks the active tab on top of it.
 pub(crate) fn tab(label: impl Into<SharedString>, active: bool, accent: gpui::Rgba) -> Div {
+    let roles = theme::accent_roles(accent);
     let tab = div()
         .relative()
         .flex()
@@ -730,11 +900,11 @@ pub(crate) fn tab(label: impl Into<SharedString>, active: bool, accent: gpui::Rg
         .cursor_pointer()
         .text_role(type_role::CONTROL)
         .text_color(if active {
-            theme::text::primary()
+            roles.ink_primary()
         } else {
             theme::text::secondary()
         })
-        .hover(|style| style.text_color(theme::text::primary()))
+        .hover(move |style| style.text_color(roles.ink_primary()))
         .child(label.into());
 
     if active {
@@ -807,16 +977,27 @@ pub(crate) fn meta_count(count: usize) -> Div {
         )
 }
 
-/// Rest and hover backgrounds for a list row. A selected row keeps its accent
-/// wash on hover, so the selection never disappears under the pointer.
-/// Row backgrounds for a selection tinted with `accent`. Unselected rows ignore
-/// the accent so hover and rest stay neutral.
+/// Rest and hover backgrounds for a request-scoped list row.
+///
+/// Both states follow the row's accent: an unselected row takes the accent's
+/// quiet hover wash, and a selected row keeps a stronger selection wash that
+/// deepens — instead of reverting to the hover wash — while the pointer is over
+/// it, so the selection never disappears. Rows outside a request use
+/// [`row_shell`], which stays neutral.
 pub(crate) fn row_backgrounds_for(selected: bool, accent: gpui::Rgba) -> (gpui::Rgba, gpui::Rgba) {
+    let roles = theme::accent_roles(accent);
     if selected {
-        (
-            theme::accent::subtle_for(accent),
-            theme::accent::subtle_for(accent),
-        )
+        (roles.selection_wash(), roles.selection_hover_wash())
+    } else {
+        (theme::interaction::transparent(), roles.hover_wash())
+    }
+}
+
+/// Rest and hover backgrounds for a neutral row in global chrome. The shell
+/// must not change color with the active request.
+fn neutral_row_backgrounds(selected: bool) -> (gpui::Rgba, gpui::Rgba) {
+    if selected {
+        (theme::accent::subtle(), theme::accent::subtle())
     } else {
         (
             theme::interaction::transparent(),
@@ -825,15 +1006,12 @@ pub(crate) fn row_backgrounds_for(selected: bool, accent: gpui::Rgba) -> (gpui::
     }
 }
 
-/// A 30 px list row with hover, selection, and a left accent bar.
-pub(crate) fn row_shell(selected: bool) -> Div {
-    row_shell_for(selected, theme::accent::base())
-}
-
-/// A list row whose selection bar and wash follow `accent`, such as the request
-/// method hue.
-pub(crate) fn row_shell_for(selected: bool, accent: gpui::Rgba) -> Div {
-    let (rest, hovered) = row_backgrounds_for(selected, accent);
+fn row_with_backgrounds(
+    selected: bool,
+    rest: gpui::Rgba,
+    hovered: gpui::Rgba,
+    bar: gpui::Rgba,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -842,13 +1020,40 @@ pub(crate) fn row_shell_for(selected: bool, accent: gpui::Rgba) -> Div {
         .rounded(radius::ROW)
         .border_l(px(2.))
         .border_color(if selected {
-            accent
+            bar
         } else {
             theme::interaction::transparent()
         })
         .bg(rest)
         .cursor_pointer()
         .hover(move |style| style.bg(hovered))
+}
+
+/// A 30 px neutral list row with hover, selection, and a left accent bar. Use
+/// it for the shell's own rows — sidebar tools and section headers — never for
+/// a row that states which request it is.
+pub(crate) fn row_shell(selected: bool) -> Div {
+    let (rest, hovered) = neutral_row_backgrounds(selected);
+    row_with_backgrounds(selected, rest, hovered, theme::accent::base())
+}
+
+/// A list row whose selection bar and washes follow `accent`, such as the
+/// request method hue.
+pub(crate) fn row_shell_for(selected: bool, accent: gpui::Rgba) -> Div {
+    row_shell_with(theme::accent_roles(accent), selected)
+}
+
+/// A list row drawn from an accent's whole role family, for a view that
+/// already resolved [`theme::AccentRoles`]. Its selection bar, wash, and hover
+/// wash all derive from the one accent.
+pub(crate) fn row_shell_with(roles: theme::AccentRoles, selected: bool) -> Div {
+    let (rest, hovered) = row_backgrounds_for(selected, roles.accent());
+    let bar = if selected {
+        roles.selection_bar()
+    } else {
+        theme::accent::base()
+    };
+    row_with_backgrounds(selected, rest, hovered, bar)
 }
 
 /// A compact success or danger badge. The label truncates rather than growing
@@ -1602,40 +1807,84 @@ mod tests {
     }
 
     #[test]
+    fn a_request_field_outline_follows_its_accent() {
+        let accent = theme::http_method(HttpMethod::Put);
+        let roles = theme::accent_roles(accent);
+
+        assert_eq!(
+            field_outline(roles, true),
+            accent,
+            "a focused field takes the request's full-strength hue"
+        );
+        assert_eq!(
+            field_outline(roles, false),
+            roles.border_strong(),
+            "a hovered field takes the accent at hairline strength"
+        );
+        assert_ne!(
+            field_outline(roles, false),
+            theme::border::strong(),
+            "inside a request the hover outline is tinted, not neutral"
+        );
+    }
+
+    #[test]
     fn a_selected_row_stays_distinguishable_while_hovered() {
         let base = theme::accent::base();
+        let roles = theme::accent_roles(base);
         let (selected_rest, selected_hover) = row_backgrounds_for(true, base);
         let (unselected_rest, unselected_hover) = row_backgrounds_for(false, base);
 
         assert_eq!(selected_rest, theme::accent::subtle());
-        assert_eq!(
-            selected_hover, selected_rest,
-            "hover must not replace the selected wash"
+        assert_eq!(selected_hover, roles.selection_hover_wash());
+        assert!(
+            selected_hover.a > selected_rest.a,
+            "hover must deepen the selected wash, not replace it"
         );
         assert_ne!(selected_hover, unselected_hover);
-        assert_ne!(selected_hover, unselected_rest);
-        assert_eq!(unselected_hover, theme::interaction::hover_wash());
+        assert_ne!(selected_rest, unselected_hover);
+        assert_eq!(unselected_rest, theme::interaction::transparent());
+        assert_eq!(
+            unselected_hover,
+            roles.hover_wash(),
+            "an unselected row hovers in its accent's family"
+        );
     }
 
     #[test]
     fn a_selected_row_takes_the_accent_it_is_given() {
         let accent = theme::http_method(HttpMethod::Post);
+        let roles = theme::accent_roles(accent);
         let (selected_rest, selected_hover) = row_backgrounds_for(true, accent);
 
+        assert_eq!(selected_rest, roles.selection_wash());
         assert_eq!(selected_rest, theme::accent::subtle_for(accent));
-        assert_eq!(
-            selected_hover, selected_rest,
-            "hover must not replace the selected wash"
-        );
+        assert_eq!(selected_hover, roles.selection_hover_wash());
         assert_ne!(
             selected_rest,
             theme::accent::subtle(),
             "a method-tinted selection must not read as the default accent"
         );
+
+        let (unselected_rest, unselected_hover) = row_backgrounds_for(false, accent);
+        assert_eq!(unselected_rest, theme::interaction::transparent());
         assert_eq!(
-            row_backgrounds_for(false, accent).0,
-            theme::interaction::transparent(),
-            "an unselected row stays neutral"
+            (unselected_hover.r, unselected_hover.g, unselected_hover.b),
+            (accent.r, accent.g, accent.b),
+            "an unselected row's hover wash keeps the row's accent"
+        );
+        assert_ne!(unselected_hover, theme::interaction::hover_wash());
+    }
+
+    #[test]
+    fn global_chrome_rows_keep_their_neutral_hover() {
+        let (rest, hovered) = neutral_row_backgrounds(false);
+        assert_eq!(rest, theme::interaction::transparent());
+        assert_eq!(hovered, theme::interaction::hover_wash());
+        assert_eq!(
+            neutral_row_backgrounds(true).0,
+            theme::accent::subtle(),
+            "a shell row that is selected uses the default accent, not a request hue"
         );
     }
 }

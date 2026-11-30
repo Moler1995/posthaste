@@ -54,6 +54,7 @@ impl RequestEditor {
         let toggle_editor = editor.clone();
         let remove_editor = editor.clone();
         let accent = view.accent;
+        let roles = theme::accent_roles(accent);
         let toggle_mark = if row.enabled { "✓" } else { "○" };
         // The glyph carries the method hue; the control itself stays quiet so
         // a table of enabled rows does not repeat the Send fill.
@@ -93,9 +94,10 @@ impl RequestEditor {
                     .w(px(72.))
                     .flex_none()
                     .child(
-                        super::ui::ghost_button(
+                        super::ui::ghost_button_with(
                             SharedString::from(selector.clone()),
                             i18n::t(Key::EditorChooseFile),
+                            roles,
                         )
                         .debug_selector(move || selector.clone())
                         .h(px(24.))
@@ -121,7 +123,7 @@ impl RequestEditor {
             .gap(space::S6)
             .h(layout::CONTROL)
             .px(space::S4)
-            .hover(|style| style.bg(theme::interaction::hover_wash()))
+            .hover(move |style| style.bg(roles.hover_wash()))
             .child(
                 div()
                     .id(("toggle", row_id))
@@ -137,8 +139,8 @@ impl RequestEditor {
                     .bg(theme::interaction::transparent())
                     .text_role(type_role::MICRO)
                     .text_color(toggle_color)
-                    .hover(|style| style.bg(theme::interaction::hover_wash()))
-                    .active(|style| style.bg(theme::interaction::pressed_wash()))
+                    .hover(move |style| style.bg(roles.hover_wash()))
+                    .active(move |style| style.bg(roles.pressed_wash()))
                     .child(toggle_mark)
                     .on_click(move |_, window, cx| {
                         toggle_editor.update(cx, |editor, cx| {
@@ -222,6 +224,7 @@ fn field_cell(
 
 impl RequestEditor {
     fn add_row_button(&self, editor: &Entity<RequestEditor>, kind: RowKind) -> gpui::AnyElement {
+        let roles = theme::accent_roles(theme::protocol_accent(self.protocol, self.method));
         // A multipart body holds two kinds of part, so it offers one action
         // for each instead of making the user turn a row's kind afterwards.
         if kind == RowKind::Multipart {
@@ -232,9 +235,10 @@ impl RequestEditor {
                 .flex()
                 .gap(space::S8)
                 .child(
-                    super::ui::quiet_button(
+                    super::ui::quiet_button_with(
                         SharedString::from(field_selector.clone()),
                         i18n::t(Key::EditorAddField),
+                        roles,
                     )
                     .debug_selector(move || field_selector.clone())
                     .h(px(24.))
@@ -247,16 +251,20 @@ impl RequestEditor {
                     }),
                 )
                 .child(
-                    super::ui::quiet_button("add-multipart-file", i18n::t(Key::EditorAddFile))
-                        .debug_selector(|| "add-multipart-file".to_owned())
-                        .h(px(24.))
-                        .px(space::S8)
-                        .text_role(type_role::MICRO)
-                        .on_click(move |_, window, cx| {
-                            file_editor.update(cx, |editor, cx| {
-                                editor.add_multipart_row(true, window, cx);
-                            });
-                        }),
+                    super::ui::quiet_button_with(
+                        "add-multipart-file",
+                        i18n::t(Key::EditorAddFile),
+                        roles,
+                    )
+                    .debug_selector(|| "add-multipart-file".to_owned())
+                    .h(px(24.))
+                    .px(space::S8)
+                    .text_role(type_role::MICRO)
+                    .on_click(move |_, window, cx| {
+                        file_editor.update(cx, |editor, cx| {
+                            editor.add_multipart_row(true, window, cx);
+                        });
+                    }),
                 )
                 .into_any_element();
         }
@@ -274,16 +282,20 @@ impl RequestEditor {
         div()
             .flex()
             .child(
-                super::ui::quiet_button(SharedString::from(selector.clone()), i18n::t(label))
-                    .debug_selector(move || selector.clone())
-                    .h(px(24.))
-                    .px(space::S8)
-                    .text_role(type_role::MICRO)
-                    .on_click(move |_, window, cx| {
-                        editor.update(cx, |editor, cx| {
-                            editor.add_row(kind, window, cx);
-                        });
-                    }),
+                super::ui::quiet_button_with(
+                    SharedString::from(selector.clone()),
+                    i18n::t(label),
+                    roles,
+                )
+                .debug_selector(move || selector.clone())
+                .h(px(24.))
+                .px(space::S8)
+                .text_role(type_role::MICRO)
+                .on_click(move |_, window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.add_row(kind, window, cx);
+                    });
+                }),
             )
             .into_any_element()
     }

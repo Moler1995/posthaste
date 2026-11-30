@@ -290,14 +290,25 @@ impl ScriptPreview {
 impl Render for ScriptPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
-        let accent = theme::accent::base();
+        // The preview describes one request's script, so it wears that
+        // request's accent rather than the chrome accent.
+        let accent = self
+            .editor
+            .upgrade()
+            .map(|editor| {
+                let editor = editor.read(cx);
+                theme::protocol_accent(editor.protocol(), editor.method())
+            })
+            .unwrap_or_else(theme::accent::base);
+        let roles = theme::accent_roles(accent);
 
         let formats = ScriptFormat::ALL.map(|format| {
             let editor = self.editor.clone();
-            ui::segment(
+            ui::segment_with(
                 SharedString::from(format!("script-format-{}", format.label())),
                 format.label(),
                 format == self.format,
+                roles,
             )
             .debug_selector(move || format!("script-format-{}", format.label()))
             .on_click(move |_, _, cx| {
@@ -313,12 +324,13 @@ impl Render for ScriptPreview {
         // cookies ride along, and opens the dialog that names them. Only the
         // dialog shows cookie names and values.
         let view_jar = self.editor.clone();
-        let cookies_button = ui::overlay_button(
+        let cookies_button = ui::overlay_button_with(
             "script-preview-cookie-view",
             i18n::msg(
                 MessageKey::ScriptCookiesButton,
                 &[&self.jar_note.attached()],
             ),
+            roles,
         )
         .debug_selector(|| "script-preview-cookie-view".to_owned())
         .h(layout::CONTROL_COMPACT)
@@ -352,9 +364,9 @@ impl Render for ScriptPreview {
             .cursor_pointer()
             .bg(theme::surface::raised())
             .border_1()
-            .border_color(theme::border::subtle())
+            .border_color(roles.border_subtle())
             .hover(|style| style.bg(theme::surface::overlay()))
-            .active(|style| style.bg(theme::interaction::pressed_wash()))
+            .active(move |style| style.bg(roles.pressed_wash()))
             .tooltip(|_, cx| {
                 cx.new(|_| ui::TextTooltip::new(i18n::t(Key::ScriptCopy)))
                     .into()
@@ -392,7 +404,7 @@ impl Render for ScriptPreview {
             .child(
                 div()
                     .text_role(type_role::PANE_TITLE)
-                    .text_color(theme::text::primary())
+                    .text_color(roles.ink_primary())
                     .child(i18n::t(Key::ScriptTitle)),
             )
             .child(ui::segmented_control(false, accent).children(formats))
@@ -417,7 +429,7 @@ impl Render for ScriptPreview {
             selection: self
                 .selection
                 .clone()
-                .map(|range| (range, theme::accent::subtle_for(accent))),
+                .map(|range| (range, roles.selection_wash())),
             caret: self
                 .selection
                 .is_none()
@@ -465,6 +477,7 @@ impl Render for ScriptPreview {
                         false,
                         self.scroll.clone(),
                         None,
+                        roles.ink_primary(),
                         Some(interaction),
                     ),
                 )

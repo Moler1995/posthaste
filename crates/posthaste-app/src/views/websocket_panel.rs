@@ -579,7 +579,7 @@ impl Render for WebSocketPanel {
                             .min_h_0()
                             .gap(space::S8);
                         if let WsPhase::Closed { end } = phase {
-                            frames = frames.child(closed_summary(end));
+                            frames = frames.child(closed_summary(end, theme::accent_roles(accent)));
                         }
                         let rows = self.rows.clone();
                         frames
@@ -596,7 +596,9 @@ impl Render for WebSocketPanel {
                             .into_any_element(),
                     },
                     WsSection::Cookies => match &handshake {
-                        Some(handshake) => self.handshake_cookies(&handshake.cookies),
+                        Some(handshake) => {
+                            self.handshake_cookies(&handshake.cookies, theme::accent_roles(accent))
+                        }
                         None => ui::empty_state("ws-cookies-empty", ui::EmptyStateScale::Table)
                             .title(i18n::t(Key::ResponseCookiesEmpty))
                             .into_any_element(),
@@ -655,6 +657,7 @@ impl WebSocketPanel {
     /// selected section at the strip's trailing edge, where the response
     /// pane puts its view controls.
     fn section_strip(&self, rows_empty: bool, panel: Entity<Self>, accent: Rgba) -> AnyElement {
+        let roles = theme::accent_roles(accent);
         let frames_panel = panel.clone();
         let headers_panel = panel.clone();
         let cookies_panel = panel.clone();
@@ -665,7 +668,7 @@ impl WebSocketPanel {
             .gap(space::S4)
             .flex_none()
             .border_b(px(1.))
-            .border_color(theme::border::subtle())
+            .border_color(roles.border_subtle())
             .child(
                 ui::tab(
                     i18n::t(Key::WsMessages),
@@ -714,7 +717,7 @@ impl WebSocketPanel {
         if self.section == WsSection::Frames && !rows_empty {
             let clear_panel = panel;
             strip = strip.child(
-                ui::ghost_button("ws-clear-log", i18n::t(Key::WsClearLog))
+                ui::ghost_button_with("ws-clear-log", i18n::t(Key::WsClearLog), roles)
                     .debug_selector(|| "ws-clear-log".to_owned())
                     .text_role(type_role::MICRO)
                     .on_click(move |_, _, cx| {
@@ -844,6 +847,10 @@ impl WebSocketPanel {
         panel: Entity<Self>,
     ) -> AnyElement {
         let row = &rows[index];
+        let roles = theme::accent_roles(theme::protocol_accent(
+            RequestProtocol::WebSocket,
+            HttpMethod::Get,
+        ));
         // An expanded row always has its lines and scroll handle; falling back
         // to the collapsed look is safer than panicking in a layout pass.
         let expanded = expanded && lines.is_some() && scroll.is_some();
@@ -876,7 +883,7 @@ impl WebSocketPanel {
             .min_h(layout::ROW)
             .rounded(radius::ROW)
             .cursor_pointer()
-            .hover(|style| style.bg(theme::interaction::hover_wash()))
+            .hover(move |style| style.bg(roles.hover_wash()))
             .on_click(move |_, _, cx| {
                 toggle_panel.update(cx, |panel, cx| panel.toggle_row(index, cx));
             })
@@ -919,14 +926,15 @@ impl WebSocketPanel {
                     .flex_1()
                     .min_w(px(0.))
                     .text_role(type_role::CODE_COMPACT)
-                    .text_color(theme::text::primary())
+                    .text_color(roles.ink_primary())
                     .text_ellipsis()
                     .child(preview),
             )
             .child(
-                ui::ghost_button(
+                ui::ghost_button_with(
                     SharedString::from(format!("ws-copy-{index}")),
                     i18n::t(Key::WsCopyPayload),
+                    roles,
                 )
                 .debug_selector(move || format!("ws-copy-{index}"))
                 .text_role(type_role::MICRO)
@@ -958,7 +966,7 @@ impl WebSocketPanel {
             let paint = selection
                 .as_ref()
                 .and_then(|(range, _)| range.clone())
-                .map(|range| (range, theme::accent::subtle_for(accent)));
+                .map(|range| (range, roles.selection_wash()));
             // A press without a drag paints no wash; the caret shows where a
             // later Shift-click will extend from.
             let caret = selection.as_ref().and_then(|(range, anchor)| {
@@ -1042,6 +1050,7 @@ impl WebSocketPanel {
                                 false,
                                 scroll,
                                 None,
+                                roles.ink_primary(),
                                 Some(interaction),
                             ),
                         )
@@ -1066,16 +1075,18 @@ impl WebSocketPanel {
     }
 
     fn composer_row(&self, accent: gpui::Rgba, panel: Entity<Self>, closed: bool) -> AnyElement {
+        let roles = theme::accent_roles(accent);
         let text_mode = panel.clone();
         let base64_mode = panel.clone();
         let shortcut_panel = panel.clone();
         let modes = ui::segmented_control(false, accent)
             .debug_selector(|| "ws-composer-mode".to_owned())
             .child(
-                ui::segment(
+                ui::segment_with(
                     "ws-mode-text",
                     i18n::t(Key::BodyText),
                     self.mode == ComposerMode::Text,
+                    roles,
                 )
                 .on_click(move |_, _, cx| {
                     text_mode.update(cx, |panel, cx| {
@@ -1084,10 +1095,11 @@ impl WebSocketPanel {
                 }),
             )
             .child(
-                ui::segment(
+                ui::segment_with(
                     "ws-mode-base64",
                     "Base64",
                     self.mode == ComposerMode::Base64,
+                    roles,
                 )
                 .on_click(move |_, _, cx| {
                     base64_mode.update(cx, |panel, cx| {
@@ -1097,7 +1109,7 @@ impl WebSocketPanel {
             );
 
         let send: AnyElement = if closed {
-            ui::secondary_button("ws-send-message", i18n::t(Key::WsSendMessage))
+            ui::secondary_button_with("ws-send-message", i18n::t(Key::WsSendMessage), roles)
                 .debug_selector(|| "ws-send-message".to_owned())
                 .text_color(theme::text::tertiary())
                 .into_any_element()
@@ -1129,7 +1141,7 @@ impl WebSocketPanel {
             .gap(space::S6)
             .flex_none()
             .border_t(px(1.))
-            .border_color(theme::border::subtle())
+            .border_color(roles.border_subtle())
             .pt(space::S8)
             .child(
                 div()
@@ -1180,6 +1192,7 @@ impl WebSocketPanel {
 
 /// The pane's first row: the region label, the session state, and the totals.
 fn pane_header(phase: &WsPhase, accent: gpui::Rgba, counts: WsCounts) -> AnyElement {
+    let roles = theme::accent_roles(accent);
     let (label, color) = match phase {
         WsPhase::Disconnected => (i18n::t(Key::WsNoSession), theme::text::tertiary()),
         WsPhase::Connecting => (i18n::t(Key::WsConnecting), theme::text::secondary()),
@@ -1200,7 +1213,7 @@ fn pane_header(phase: &WsPhase, accent: gpui::Rgba, counts: WsCounts) -> AnyElem
         .flex_none()
         .h(layout::PANEL_HEADER)
         .border_b_1()
-        .border_color(theme::border::subtle())
+        .border_color(roles.border_subtle())
         .child(
             div()
                 .text_role(type_role::SECTION)
@@ -1267,7 +1280,7 @@ fn failed_session(state: Entity<AppState>, accent: gpui::Rgba, message: String) 
 
 /// Why a closed session ended: the side that closed, the close code, and the
 /// server's reason when it named one.
-fn closed_summary(end: &WsEnd) -> AnyElement {
+fn closed_summary(end: &WsEnd, roles: theme::AccentRoles) -> AnyElement {
     let mut summary = div()
         .debug_selector(|| "ws-closed-summary".to_owned())
         .flex()
@@ -1279,7 +1292,7 @@ fn closed_summary(end: &WsEnd) -> AnyElement {
         .child(i18n::t(Key::WsClosed));
     match end {
         WsEnd::Closed { by, code, reason } => {
-            summary = summary.child(div().text_color(theme::text::primary()).child(match by {
+            summary = summary.child(div().text_color(roles.ink_primary()).child(match by {
                 WsCloseBy::User => i18n::t(Key::WsClosedByUser),
                 WsCloseBy::Server => i18n::t(Key::WsClosedByServer),
             }));
@@ -1327,6 +1340,7 @@ impl WebSocketPanel {
         panel: Entity<Self>,
         accent: Rgba,
     ) -> AnyElement {
+        let roles = theme::accent_roles(accent);
         let protocol = handshake
             .protocol
             .as_deref()
@@ -1355,7 +1369,7 @@ impl WebSocketPanel {
                     .gap(space::S8)
                     .h(layout::CONTROL)
                     .px(space::S8)
-                    .hover(|style| style.bg(theme::interaction::hover_wash()))
+                    .hover(move |style| style.bg(roles.hover_wash()))
                     .tooltip(move |_, cx| {
                         let text = tooltip.clone();
                         cx.new(|_| ui::TextTooltip::new(text)).into()
@@ -1371,7 +1385,7 @@ impl WebSocketPanel {
                             .text_ellipsis()
                             .overflow_hidden()
                             .text_role(type_role::CODE_COMPACT)
-                            .text_color(accent)
+                            .text_color(roles.ink_primary())
                             .child(name.clone()),
                     )
                     .child(
@@ -1387,13 +1401,14 @@ impl WebSocketPanel {
                             .child(value.clone()),
                     )
                     .child(
-                        ui::ghost_button(
+                        ui::ghost_button_with(
                             ("ws-handshake-copy", index),
                             i18n::t(if copied {
                                 Key::CommonCopied
                             } else {
                                 Key::CommonCopy
                             }),
+                            roles,
                         )
                         .debug_selector(move || copy_selector.clone())
                         .h(px(24.))
@@ -1469,7 +1484,7 @@ impl WebSocketPanel {
                             .text_color(theme::text::tertiary())
                             .child(format!("{}: ", i18n::t(Key::WsSubprotocol))),
                     )
-                    .child(div().text_color(theme::text::primary()).child(protocol)),
+                    .child(div().text_color(roles.ink_primary()).child(protocol)),
             )
             .child(headers)
             .into_any_element()
@@ -1481,7 +1496,11 @@ impl WebSocketPanel {
     /// the same record. The State column reports whether the jar took the
     /// cookie when the answer arrived; the pane keeps the handshake's record,
     /// so it does not follow later removals.
-    fn handshake_cookies(&self, cookies: &[ResponseCookie]) -> AnyElement {
+    fn handshake_cookies(
+        &self,
+        cookies: &[ResponseCookie],
+        roles: theme::AccentRoles,
+    ) -> AnyElement {
         let scroll = div()
             .id("ws-cookies-scroll")
             .debug_selector(|| "ws-cookies".to_owned())
@@ -1562,11 +1581,11 @@ impl WebSocketPanel {
                     .gap(space::S6)
                     .h(layout::CONTROL)
                     .px(space::S4)
-                    .hover(|style| style.bg(theme::interaction::hover_wash()))
+                    .hover(move |style| style.bg(roles.hover_wash()))
                     .child(cell(
                         SharedString::from(format!("ws-cookie-name-{index}")),
                         cookie.name.clone(),
-                        theme::text::primary(),
+                        roles.ink_primary(),
                         Some(COOKIE_NAME_WIDTH),
                         floors[0],
                         type_role::CODE_COMPACT,

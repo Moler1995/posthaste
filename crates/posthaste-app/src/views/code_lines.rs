@@ -487,6 +487,7 @@ pub(crate) fn code_view(
     syntax: bool,
     scroll: UniformListScrollHandle,
     scrollbar: Option<AnyElement>,
+    ink: Rgba,
     interaction: Option<CodeInteraction>,
 ) -> AnyElement {
     code_view_with(
@@ -498,6 +499,7 @@ pub(crate) fn code_view(
         syntax,
         scroll,
         scrollbar,
+        ink,
         interaction,
     )
 }
@@ -514,6 +516,7 @@ pub(crate) fn code_view_with(
     syntax: bool,
     scroll: UniformListScrollHandle,
     scrollbar: Option<AnyElement>,
+    ink: Rgba,
     interaction: Option<CodeInteraction>,
 ) -> AnyElement {
     let count = lines.rows.len();
@@ -549,6 +552,7 @@ pub(crate) fn code_view_with(
                     caret,
                     gutter,
                     offset_x,
+                    ink,
                     window,
                 )
             })
@@ -733,6 +737,7 @@ fn row(
     caret: Option<(usize, Rgba)>,
     gutter: Pixels,
     offset_x: Pixels,
+    ink: Rgba,
     window: &mut Window,
 ) -> AnyElement {
     let selector = format!("{id}-line-{index}");
@@ -812,7 +817,7 @@ fn row(
         body: if labels.is_some() {
             theme::text::secondary()
         } else {
-            theme::text::primary()
+            ink
         },
     };
 

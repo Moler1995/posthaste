@@ -1234,8 +1234,15 @@ fn history_row(
                     selected.then(|| selection_marker(format!("history-selected-{}", entry.id))),
                 )
                 .child(
-                    super::ui::protocol_label(entry.request.protocol, entry.request.method)
-                        .text_role(type_role::MICRO),
+                    (if selected {
+                        super::ui::protocol_label_selected(
+                            entry.request.protocol,
+                            entry.request.method,
+                        )
+                    } else {
+                        super::ui::protocol_label(entry.request.protocol, entry.request.method)
+                    })
+                    .text_role(type_role::MICRO),
                 )
                 .child(
                     div()
@@ -3358,9 +3365,13 @@ fn request_row(
             .pl(layout::tree_indent(depth))
             .children(selected.then(|| selection_marker(format!("request-selected-{id}"))))
             .child(
-                super::ui::protocol_label(request.protocol, request.method)
-                    .debug_selector(move || method_selector.clone())
-                    .text_role(type_role::MICRO),
+                (if selected {
+                    super::ui::protocol_label_selected(request.protocol, request.method)
+                } else {
+                    super::ui::protocol_label(request.protocol, request.method)
+                })
+                .debug_selector(move || method_selector.clone())
+                .text_role(type_role::MICRO),
             )
             .child(label)
             .child(marker),

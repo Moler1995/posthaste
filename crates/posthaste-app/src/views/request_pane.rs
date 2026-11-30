@@ -86,6 +86,8 @@ pub fn render_head(
     let menu_open = editor.read(cx).method_menu_open();
     let url_input = editor.read(cx).url_input();
     let url_focused = url_input.read(cx).is_focused(window);
+    let accent = theme::protocol_accent(protocol, method);
+    let roles = theme::accent_roles(accent);
     let url_error = editor.read(cx).url_error().map(str::to_owned);
     // The open state only tints the control here. The preview itself is a
     // dialog mounted by the shell, because it dims and covers the whole window.
@@ -147,11 +149,12 @@ pub fn render_head(
                 .bg(theme::surface::surface())
                 .rounded_t(radius::PANEL)
                 .border_b_1()
-                .border_color(theme::border::subtle())
+                .border_color(roles.border_subtle())
                 .child(command_bar(
                     editor.clone(),
                     method,
                     protocol,
+                    roles,
                     menu_open,
                     url_focused,
                     script_open,
@@ -171,6 +174,10 @@ pub fn render_head(
 /// the request panel that takes part in the left/right split.
 pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoElement {
     let revert_confirmation = app.revert_confirmation_open();
+    let roles = theme::accent_roles(theme::protocol_accent(
+        app.draft_protocol(),
+        app.request_editor().read(cx).method(),
+    ));
     // The section row speaks only while a revert is being confirmed, so the
     // question that labels the two-step controls sits next to them. Sending is
     // already shown by Send turning into Cancel, and a failure is explained in
@@ -187,6 +194,7 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
                 "request-revert-confirm",
                 i18n::t(Key::RequestRevert),
                 Some(i18n::t(Key::RequestRevertQuestion)),
+                roles,
                 state.clone(),
                 |state, cx| state.confirm_revert(cx),
             ))
@@ -194,6 +202,7 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
                 "request-revert-cancel",
                 i18n::t(Key::CommonCancel),
                 None,
+                roles,
                 state.clone(),
                 |state, cx| state.cancel_revert(cx),
             ))
@@ -203,6 +212,7 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
             "request-revert",
             i18n::t(Key::RequestRevert),
             Some(i18n::t(Key::RequestRevertQuestion)),
+            roles,
             state.clone(),
             |state, cx| state.begin_revert(cx),
         )
@@ -315,7 +325,7 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
                         .gap(space::S12)
                         .flex_none()
                         .border_b_1()
-                        .border_color(theme::border::subtle())
+                        .border_color(roles.border_subtle())
                         .child(
                             div()
                                 .debug_selector(|| "request-tabs".to_owned())
@@ -354,6 +364,7 @@ pub(crate) fn save_picker_modal(state: Entity<AppState>, app: &AppState) -> AnyE
     let workspace = app.workspace();
     let selected = app.save_picker_destination().cloned();
     let accent = theme::protocol_accent(app.draft_protocol(), app.draft_method());
+    let roles = theme::accent_roles(accent);
     let mut rows: Vec<AnyElement> = Vec::new();
     for (index, entry) in workspace.collections.iter().enumerate() {
         let slug = entry.collection.id.clone();
@@ -363,7 +374,7 @@ pub(crate) fn save_picker_modal(state: Entity<AppState>, app: &AppState) -> AnyE
                     .flex_none()
                     .h(px(1.))
                     .mx(space::S4)
-                    .bg(theme::border::subtle())
+                    .bg(roles.border_subtle())
                     .into_any_element(),
             );
         }
@@ -448,7 +459,7 @@ pub(crate) fn save_picker_modal(state: Entity<AppState>, app: &AppState) -> AnyE
     .max_height(crate::metrics::modal::TALL_BODY)
     .title(title)
     .subtitle(subtitle)
-    .body(div().h(px(1.)).bg(theme::border::subtle()))
+    .body(div().h(px(1.)).bg(roles.border_subtle()))
     .body(
         div()
             .flex()
@@ -476,18 +487,22 @@ pub(crate) fn save_picker_modal(state: Entity<AppState>, app: &AppState) -> AnyE
                 .justify_end()
                 .gap(space::S8)
                 .child(
-                    super::ui::overlay_button("save-picker-cancel", i18n::t(Key::CommonCancel))
-                        .debug_selector(|| "save-picker-cancel".to_owned())
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            (cancel)(window, cx);
-                        }),
+                    super::ui::overlay_button_with(
+                        "save-picker-cancel",
+                        i18n::t(Key::CommonCancel),
+                        roles,
+                    )
+                    .debug_selector(|| "save-picker-cancel".to_owned())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        (cancel)(window, cx);
+                    }),
                 )
                 .child(
-                    super::ui::method_button(
+                    super::ui::accent_button(
                         "save-picker-submit",
                         i18n::t(Key::CommonSave),
-                        app.draft_method(),
+                        accent,
                     )
                     .debug_selector(|| "save-picker-submit".to_owned())
                     .on_click(move |_, _, cx| {
@@ -596,12 +611,17 @@ fn save_destination_row(
 ) -> AnyElement {
     let row_state = state;
     let guide = destination.folder_id.map(|_| "└");
+    let roles = theme::accent_roles(accent);
     super::ui::row_shell_for(selected, accent)
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .gap(space::S6)
         .text_role(type_role::BODY)
-        .text_color(theme::text::primary())
+        .text_color(if selected {
+            roles.selection_ink()
+        } else {
+            roles.ink_primary()
+        })
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             let destination = destination.clone();
@@ -635,15 +655,16 @@ fn revert_button(
     selector: &'static str,
     label: &'static str,
     tooltip: Option<&'static str>,
+    roles: theme::AccentRoles,
     state: Entity<AppState>,
     action: fn(&mut AppState, &mut gpui::Context<AppState>),
 ) -> gpui::AnyElement {
-    let button = super::ui::ghost_button(selector, label)
+    let button = super::ui::ghost_button_with(selector, label, roles)
         .debug_selector(move || selector.to_owned())
         .h(layout::CONTROL_COMPACT)
         .px(space::S8)
         .text_role(type_role::MICRO)
-        .text_color(theme::text::secondary())
+        .text_color(roles.ink_primary())
         .on_click(move |_, _, cx| {
             state.update(cx, action);
         });
@@ -668,6 +689,7 @@ fn command_bar(
     editor: Entity<RequestEditor>,
     method: HttpMethod,
     protocol: RequestProtocol,
+    roles: theme::AccentRoles,
     menu_open: bool,
     url_focused: bool,
     script_open: bool,
@@ -677,7 +699,7 @@ fn command_bar(
     send_label: &'static str,
     state: Entity<AppState>,
 ) -> impl IntoElement {
-    let accent = theme::protocol_accent(protocol, method);
+    let accent = roles.accent();
     let websocket = protocol == RequestProtocol::WebSocket;
     // An open session cannot be separated from its draft, so the protocol
     // control is unavailable while one is connecting or connected.
@@ -718,10 +740,12 @@ fn command_bar(
         .border_color(theme::interaction::transparent());
 
     let bar = if url_focused {
-        bar.border_color(accent)
+        bar.border_color(super::ui::field_outline(roles, true))
             .shadow(super::ui::focus_ring_shadow(accent))
     } else {
-        bar.hover(|style| style.border_color(theme::border::default()))
+        // Under the pointer the bar states its request's color at hairline
+        // strength; focus is the only full-strength use of the hue.
+        bar.hover(move |style| style.border_color(super::ui::field_outline(roles, false)))
     };
 
     // A sibling of the URL input, not a field accessory: the input keeps its
@@ -740,7 +764,7 @@ fn command_bar(
     // stroke so that at 16 px they still land on the 1.5 px line the 12 px
     // glyphs draw — at the shared 1.5 stroke they scaled up to 2 px and read
     // as a bolder icon than the rest of the set.
-    let script_control = super::ui::icon_button(
+    let script_control = super::ui::icon_button_with(
         "request-script-toggle",
         svg()
             .path(crate::assets::CODE)
@@ -751,13 +775,14 @@ fn command_bar(
             } else {
                 theme::text::secondary()
             }),
+        roles,
     )
     .debug_selector(|| "request-script-toggle".to_owned())
     // The shared icon button already owns its hover wash, so the open
     // state is carried by the resting fill instead of a second hover
     // style, which gpui rejects outright.
     .bg(if script_open {
-        theme::accent::subtle_for(accent)
+        roles.selection_wash()
     } else {
         theme::interaction::transparent()
     })
@@ -774,13 +799,14 @@ fn command_bar(
     // a handshake draft it sits just before Connect, the only action a
     // WebSocket request has.
     let inspect_state = state.clone();
-    let inspect_control = super::ui::icon_button(
+    let inspect_control = super::ui::icon_button_with(
         "request-inspect",
         svg()
             .path(crate::assets::INFO)
             .w(layout::ICON_ROOMY)
             .h(layout::ICON_ROOMY)
             .text_color(theme::text::secondary()),
+        roles,
     )
     .debug_selector(|| "request-inspect".to_owned())
     .tooltip(|_, cx| {
@@ -799,6 +825,7 @@ fn command_bar(
         selector_editor,
         protocol,
         method,
+        roles,
         menu_open,
         session_locked,
     ))
@@ -807,7 +834,7 @@ fn command_bar(
             .flex_none()
             .w(px(1.))
             .h(px(20.))
-            .bg(theme::border::subtle()),
+            .bg(roles.border_subtle()),
     )
     .child(
         div()
@@ -817,6 +844,9 @@ fn command_bar(
             .flex_1()
             .min_w(px(0.))
             .h(layout::CONTROL)
+            // The URL is the request's body text: primary ink with the
+            // accent mixed in, so it reads as part of the method family.
+            .text_color(roles.ink_primary())
             .child(url_input)
             .children((!websocket).then_some(script_control))
             .child(inspect_control),
@@ -829,12 +859,14 @@ fn command_bar(
         // confirmations otherwise.
         let control = if websocket {
             match phase {
-                WsPhase::Connecting => super::ui::secondary_button("send-button", send_label)
-                    .text_color(theme::status::danger()),
+                WsPhase::Connecting => {
+                    super::ui::secondary_button_with("send-button", send_label, roles)
+                        .text_color(theme::status::danger())
+                }
                 _ => super::ui::accent_button("send-button", send_label, accent),
             }
         } else if in_flight {
-            super::ui::secondary_button("send-button", send_label)
+            super::ui::secondary_button_with("send-button", send_label, roles)
                 .text_color(theme::status::danger())
         } else {
             super::ui::method_button("send-button", send_label, method)
@@ -863,10 +895,11 @@ fn request_selector(
     editor: Entity<RequestEditor>,
     protocol: RequestProtocol,
     method: HttpMethod,
+    roles: theme::AccentRoles,
     open: bool,
     disabled: bool,
 ) -> impl IntoElement {
-    let accent = theme::protocol_accent(protocol, method);
+    let accent = roles.accent();
     let label: SharedString = match protocol {
         RequestProtocol::Http => method.as_str().into(),
         RequestProtocol::WebSocket => i18n::t(Key::ProtocolWebSocketShort).into(),
@@ -895,8 +928,8 @@ fn request_selector(
     if !disabled {
         trigger = trigger
             .cursor_pointer()
-            .hover(|style| style.bg(theme::interaction::hover_wash()))
-            .active(|style| style.bg(theme::interaction::pressed_wash()))
+            .hover(move |style| style.bg(roles.hover_wash()))
+            .active(move |style| style.bg(roles.pressed_wash()))
             .on_click(move |_, _, cx| {
                 // The shell closes open menus on any click that reaches it, so
                 // the trigger keeps its own click from closing what it opened.
@@ -921,12 +954,16 @@ fn request_selector(
                 .cursor_pointer()
                 .text_role(type_role::MICRO)
                 .bg(if selected {
-                    theme::surface::raised()
+                    roles.selection_wash()
                 } else {
                     theme::interaction::transparent()
                 })
-                .hover(|style| style.bg(theme::interaction::hover_wash()))
-                .child(super::ui::method_label(candidate))
+                .hover(move |style| style.bg(roles.hover_wash()))
+                .child(if selected {
+                    super::ui::method_label(candidate).text_color(roles.selection_ink())
+                } else {
+                    super::ui::method_label(candidate)
+                })
                 .on_click(move |_, window, cx| {
                     // A choice is not a dismiss: keep the shell's click handler
                     // from treating this click as one.
@@ -942,7 +979,7 @@ fn request_selector(
             .flex_none()
             .h(px(1.))
             .mx(space::S4)
-            .bg(theme::border::subtle());
+            .bg(roles.border_subtle());
         let websocket_selected = protocol == RequestProtocol::WebSocket;
         let choose_editor = editor.clone();
         let websocket_item = div()
@@ -956,14 +993,18 @@ fn request_selector(
             .cursor_pointer()
             .text_role(type_role::MICRO)
             .bg(if websocket_selected {
-                theme::surface::raised()
+                roles.selection_wash()
             } else {
                 theme::interaction::transparent()
             })
-            .hover(|style| style.bg(theme::interaction::hover_wash()))
+            .hover(move |style| style.bg(roles.hover_wash()))
             .child(
                 div()
-                    .text_color(theme::protocol_accent(RequestProtocol::WebSocket, method))
+                    .text_color(if websocket_selected {
+                        roles.selection_ink()
+                    } else {
+                        theme::protocol_accent(RequestProtocol::WebSocket, method)
+                    })
                     .child(i18n::t(Key::ProtocolWebSocket)),
             )
             .on_click(move |_, window, cx| {
@@ -989,7 +1030,7 @@ fn request_selector(
             .rounded(radius::OVERLAY)
             .bg(theme::surface::overlay())
             .border_1()
-            .border_color(theme::border::default())
+            .border_color(roles.border_default())
             .children(items)
             .child(separator)
             .child(websocket_item)

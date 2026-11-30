@@ -196,6 +196,7 @@ impl RequestEditor {
     ) -> gpui::AnyElement {
         let add_editor = editor.clone();
         let cancel_editor = editor.clone();
+        let roles = theme::accent_roles(view.accent);
         div()
             .debug_selector(|| "cookies-add-page".to_owned())
             .flex()
@@ -256,13 +257,17 @@ impl RequestEditor {
                     .w_full()
                     .pt(space::S12)
                     .border_t_1()
-                    .border_color(theme::border::subtle())
+                    .border_color(roles.border_subtle())
                     .child(
-                        super::ui::overlay_button("cookie-add-cancel", i18n::t(Key::CommonCancel))
-                            .debug_selector(|| "cookie-add-cancel".to_owned())
-                            .on_click(move |_, _, cx| {
-                                cancel_editor.update(cx, |editor, cx| editor.close_cookie_add(cx));
-                            }),
+                        super::ui::overlay_button_with(
+                            "cookie-add-cancel",
+                            i18n::t(Key::CommonCancel),
+                            roles,
+                        )
+                        .debug_selector(|| "cookie-add-cancel".to_owned())
+                        .on_click(move |_, _, cx| {
+                            cancel_editor.update(cx, |editor, cx| editor.close_cookie_add(cx));
+                        }),
                     )
                     .child(
                         // The page's single filled action, colored like the
@@ -294,6 +299,7 @@ impl RequestEditor {
             return None;
         }
         let stored_count = view.rows.len();
+        let roles = theme::accent_roles(view.accent);
         let cancel_editor = editor.clone();
         let confirm_editor = editor.clone();
         let escape_editor = editor.clone();
@@ -329,7 +335,7 @@ impl RequestEditor {
                                     format!("cookies-clear-count-{stored_count}")
                                 })
                                 .text_role(type_role::BODY)
-                                .text_color(theme::text::primary())
+                                .text_color(roles.ink_primary())
                                 .child(i18n::msg(
                                     MessageKey::CookieClearQuestion,
                                     &[&counted::cookie(stored_count)],
@@ -349,9 +355,10 @@ impl RequestEditor {
                         .flex_none()
                         .gap(space::S8)
                         .child(
-                            super::ui::overlay_button(
+                            super::ui::overlay_button_with(
                                 "cookies-clear-cancel",
                                 i18n::t(Key::CommonCancel),
+                                roles,
                             )
                             .debug_selector(|| "cookies-clear-cancel".to_owned())
                             .on_click(move |_, _, cx| {
@@ -383,6 +390,7 @@ impl RequestEditor {
         editor: &Entity<RequestEditor>,
     ) -> gpui::AnyElement {
         let accent = view.accent;
+        let roles = theme::accent_roles(accent);
         let selection = view.selection;
         let focus = view.dialog_focus.clone();
         let marker = {
@@ -422,9 +430,7 @@ impl RequestEditor {
                     None => element.flex_1(),
                 };
                 let element = if selected {
-                    element
-                        .bg(theme::accent::subtle_for(accent))
-                        .rounded(radius::ROW)
+                    element.bg(roles.selection_wash()).rounded(radius::ROW)
                 } else {
                     element
                 };
@@ -483,12 +489,12 @@ impl RequestEditor {
             .gap(space::S6)
             .h(layout::CONTROL)
             .px(space::S4)
-            .hover(|style| style.bg(theme::interaction::hover_wash()))
+            .hover(move |style| style.bg(roles.hover_wash()))
             .child(marker)
             .child(cell(
                 0,
                 cookie.name.clone(),
-                theme::text::primary(),
+                roles.ink_primary(),
                 Some(COOKIE_NAME_COLUMN),
                 type_role::CODE_COMPACT,
             ))
@@ -560,7 +566,7 @@ pub(crate) fn cookies_modal(editor: Entity<RequestEditor>, cx: &App) -> AnyEleme
     let generation = editor_ref.workspace_generation(cx);
     let view = CookiesView::build(editor_ref, generation);
     let adding = view.add_open;
-    let accent = view.accent;
+    let roles = theme::accent_roles(view.accent);
 
     // The dialog sits on the overlay surface, where the quiet button's default
     // hairline is darker than the panel and disappears. These controls take the
@@ -578,22 +584,29 @@ pub(crate) fn cookies_modal(editor: Entity<RequestEditor>, cx: &App) -> AnyEleme
             .items_center()
             .gap(space::S8)
             .child(
-                super::ui::overlay_button("cookies-add-open", i18n::t(Key::CookieAddOpen))
-                    .debug_selector(|| "cookies-add-open".to_owned())
-                    .text_color(accent)
-                    .on_click(move |_, _, cx| {
-                        add_editor.update(cx, |editor, cx| editor.open_cookie_add(cx));
-                    }),
+                super::ui::overlay_button_with(
+                    "cookies-add-open",
+                    i18n::t(Key::CookieAddOpen),
+                    roles,
+                )
+                .debug_selector(|| "cookies-add-open".to_owned())
+                .on_click(move |_, _, cx| {
+                    add_editor.update(cx, |editor, cx| editor.open_cookie_add(cx));
+                }),
             )
             .child(
-                super::ui::overlay_button("cookies-clear", i18n::t(Key::CookieClearAll))
-                    .debug_selector(|| "cookies-clear".to_owned())
-                    .text_color(theme::status::danger())
-                    .on_click(move |_, window, cx| {
-                        clear_editor.update(cx, |editor, cx| {
-                            editor.request_clear_cookies(window, cx);
-                        });
-                    }),
+                super::ui::overlay_button_with(
+                    "cookies-clear",
+                    i18n::t(Key::CookieClearAll),
+                    roles,
+                )
+                .debug_selector(|| "cookies-clear".to_owned())
+                .text_color(theme::status::danger())
+                .on_click(move |_, window, cx| {
+                    clear_editor.update(cx, |editor, cx| {
+                        editor.request_clear_cookies(window, cx);
+                    });
+                }),
             )
     };
     let close_button = super::ui::close_button("cookies-dialog-close")
@@ -651,7 +664,7 @@ pub(crate) fn cookies_modal(editor: Entity<RequestEditor>, cx: &App) -> AnyEleme
         .child(
             div()
                 .text_role(type_role::PANE_TITLE)
-                .text_color(theme::text::primary())
+                .text_color(roles.ink_primary())
                 .child(if adding {
                     i18n::t(Key::CookieAdd)
                 } else {
@@ -743,7 +756,7 @@ pub(crate) fn cookies_modal(editor: Entity<RequestEditor>, cx: &App) -> AnyEleme
                             .rounded(radius::OVERLAY)
                             .bg(theme::surface::overlay())
                             .border_1()
-                            .border_color(theme::border::default())
+                            .border_color(roles.border_default())
                             .child(editor_ref.render_cookie_add_form(&view, &editor)),
                     )
             })),

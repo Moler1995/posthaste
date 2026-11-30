@@ -44,13 +44,15 @@ impl RequestEditor {
         cx: &App,
     ) -> gpui::AnyElement {
         let accent = view.accent;
+        let roles = theme::accent_roles(accent);
         let mode_segments = BodyMode::ALL.map(|mode| {
             let selected = view.mode == mode;
             let editor = editor.clone();
-            super::ui::segment(
+            super::ui::segment_with(
                 SharedString::from(format!("body-tab-{}", mode.selector())),
                 i18n::t(mode.label()),
                 selected,
+                roles,
             )
             .debug_selector(move || mode.selector().to_owned())
             .on_click(move |_, window, cx| {
@@ -62,7 +64,7 @@ impl RequestEditor {
         // layout, so the button stays out of their toolbar.
         let format_button = (view.mode == BodyMode::Json).then(|| {
             let editor = editor.clone();
-            super::ui::ghost_button("request-body-format", i18n::t(Key::EditorFormat))
+            super::ui::ghost_button_with("request-body-format", i18n::t(Key::EditorFormat), roles)
                 .debug_selector(|| "request-body-format".to_owned())
                 .on_click(move |_, window, cx| {
                     editor.update(cx, |editor, cx| editor.format_body(window, cx));
@@ -85,7 +87,7 @@ impl RequestEditor {
                 let table = TableView::build(self, RowKind::Multipart, view.generation);
                 self.render_table(&table, editor, window, cx)
             }
-            BodyMode::File => self.render_file_body(&view.file, editor),
+            BodyMode::File => self.render_file_body(&view.file, editor, roles),
             BodyMode::Json | BodyMode::Text => div()
                 .debug_selector(|| "request-body".to_owned())
                 .flex_1()
@@ -147,6 +149,7 @@ impl RequestEditor {
         &self,
         view: &FileView<'_>,
         editor: &Entity<RequestEditor>,
+        roles: theme::AccentRoles,
     ) -> gpui::AnyElement {
         let choose_editor = editor.clone();
         let path = view.path.trim();
@@ -167,9 +170,10 @@ impl RequestEditor {
                     .bg(theme::surface::raised())
                     .rounded(radius::CONTROL)
                     .child(
-                        super::ui::ghost_button(
+                        super::ui::ghost_button_with(
                             "request-file-choose",
                             i18n::t(Key::EditorChooseFile),
+                            roles,
                         )
                         .debug_selector(|| "request-file-choose".to_owned())
                         .h(px(24.))

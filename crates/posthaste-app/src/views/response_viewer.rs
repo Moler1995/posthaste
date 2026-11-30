@@ -2746,6 +2746,11 @@ impl ResponseViewer {
         }
     }
 
+    /// The role family of the request this response belongs to.
+    fn roles(&self) -> theme::AccentRoles {
+        theme::accent_roles(theme::http_method(self.method))
+    }
+
     /// The selection and pointer plumbing one code view gets. The callbacks
     /// update this viewer, so the view itself holds no selection state.
     fn code_interaction(
@@ -2760,6 +2765,7 @@ impl ResponseViewer {
         // The caret and the wash share the request's method hue, so the body
         // reads as part of the same request as the fields that sent it.
         let accent = theme::http_method(self.method);
+        let roles = theme::accent_roles(accent);
         // A press with no drag selects nothing, so the wash cannot show where
         // the anchor is. A caret at that byte gives the click its feedback, and
         // a later Shift-click visibly extends from it. Frames reserve a click
@@ -2776,7 +2782,7 @@ impl ResponseViewer {
                 .selection
                 .as_ref()
                 .filter(|selection| selection.target == target)
-                .map(|selection| (selection.range.clone(), theme::accent::subtle_for(accent))),
+                .map(|selection| (selection.range.clone(), roles.selection_wash())),
             caret,
             on_press: Rc::new(move |offset, click_count, shift, window, cx| {
                 press_viewer.update(cx, |viewer, cx| {
@@ -3217,6 +3223,7 @@ impl ResponseViewer {
         streaming: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let roles = self.roles();
         let media_type = meta
             .media_type
             .clone()
@@ -3260,7 +3267,7 @@ impl ResponseViewer {
                 div()
                     .debug_selector(|| "response-binary-title".to_owned())
                     .text_role(type_role::PANE_TITLE)
-                    .text_color(theme::text::primary())
+                    .text_color(roles.ink_primary())
                     .child(title),
             )
             .child(facts);
@@ -3285,12 +3292,13 @@ impl ResponseViewer {
                 .items_center()
                 .flex_wrap()
                 .gap(space::S4)
-                .children(save_action_buttons(viewer));
+                .children(save_action_buttons(viewer, roles));
             if size > 0 {
                 actions = actions.child(
-                    super::ui::ghost_button(
+                    super::ui::ghost_button_with(
                         "response-view-as-text",
                         i18n::t(Key::ResponseViewAsText),
+                        roles,
                     )
                     .debug_selector(|| "response-view-as-text".to_owned())
                     .on_click(move |_, _, cx| {
@@ -3322,6 +3330,7 @@ impl ResponseViewer {
     /// The saved-row confirmation with its Reveal and Copy path actions, or the
     /// failure message naming the path that could not be written.
     fn save_feedback_row(&self, feedback: SaveFeedback, cx: &mut Context<Self>) -> AnyElement {
+        let roles = self.roles();
         match feedback {
             SaveFeedback::Saved { path, partial } => {
                 let text = if partial {
@@ -3361,9 +3370,10 @@ impl ResponseViewer {
                             .items_center()
                             .gap(space::S2)
                             .child(
-                                super::ui::ghost_button(
+                                super::ui::ghost_button_with(
                                     "response-reveal",
                                     i18n::t(Key::ResponseReveal),
+                                    roles,
                                 )
                                 .debug_selector(|| "response-reveal".to_owned())
                                 .on_click(move |_, _, _| {
@@ -3371,7 +3381,7 @@ impl ResponseViewer {
                                 }),
                             )
                             .child(
-                                super::ui::ghost_button("response-copy-path", label)
+                                super::ui::ghost_button_with("response-copy-path", label, roles)
                                     .debug_selector(|| "response-copy-path".to_owned())
                                     .on_click(move |_, _, cx| {
                                         let contents = copy_path.clone();
@@ -3406,6 +3416,7 @@ impl ResponseViewer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let info_viewer = viewer.clone();
+        let roles = self.roles();
         let mut header = div()
             .debug_selector(|| "response-binary-text-notice".to_owned())
             .flex()
@@ -3414,7 +3425,7 @@ impl ResponseViewer {
             .px(space::S12)
             .py(space::S8)
             .border_b(px(1.))
-            .border_color(theme::border::subtle())
+            .border_color(roles.border_subtle())
             .child(
                 // The notice wraps instead of pushing the actions off the
                 // right edge.
@@ -3433,11 +3444,12 @@ impl ResponseViewer {
                     .items_center()
                     .flex_wrap()
                     .gap(space::S4)
-                    .children(save_action_buttons(viewer.clone()))
+                    .children(save_action_buttons(viewer.clone(), roles))
                     .child(
-                        super::ui::ghost_button(
+                        super::ui::ghost_button_with(
                             "response-show-binary",
                             i18n::t(Key::ResponseShowBinaryInfo),
+                            roles,
                         )
                         .debug_selector(|| "response-show-binary".to_owned())
                         .on_click(move |_, _, cx| {
@@ -3468,6 +3480,7 @@ impl ResponseViewer {
                     &self.binary_text_scroll,
                     viewer.clone(),
                 ),
+                roles.ink_primary(),
                 Some(self.code_interaction(ScrollTarget::BinaryText, viewer, focused)),
             ))
             .into_any_element()
@@ -3488,6 +3501,7 @@ impl ResponseViewer {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let file_name = attachment_name(&view.completed.headers)?;
+        let roles = self.roles();
         let mut bar = div()
             .debug_selector(|| "response-text-file".to_owned())
             .flex()
@@ -3496,7 +3510,7 @@ impl ResponseViewer {
             .px(space::S12)
             .py(space::S6)
             .border_b(px(1.))
-            .border_color(theme::border::subtle())
+            .border_color(roles.border_subtle())
             .child(
                 div()
                     .flex()
@@ -3518,7 +3532,7 @@ impl ResponseViewer {
                             .flex_none()
                             .items_center()
                             .gap(space::S4)
-                            .children(save_action_buttons(viewer)),
+                            .children(save_action_buttons(viewer, roles)),
                     ),
             );
         if view.completed.preview.truncated {
@@ -3818,6 +3832,7 @@ fn copy_button(
     element_id: (&'static str, usize),
     label: &'static str,
     contents: String,
+    roles: theme::AccentRoles,
 ) -> AnyElement {
     let id_label: SharedString = label.into();
     let width = match target {
@@ -3827,7 +3842,7 @@ fn copy_button(
             layout::CONTROL_COMPACT
         }
     };
-    super::ui::ghost_button(element_id, id_label)
+    super::ui::ghost_button_with(element_id, id_label, roles)
         .debug_selector(move || selector.clone())
         .h(px(24.))
         .w(width)
@@ -3844,8 +3859,12 @@ fn copy_button(
 
 /// The Copy body control. Its contents are built when it is activated, so a
 /// multi-megabyte body is not decoded on every frame.
-fn body_copy_button(viewer: Entity<ResponseViewer>, label: &'static str) -> AnyElement {
-    super::ui::ghost_button(("response-copy-body", 0_usize), label)
+fn body_copy_button(
+    viewer: Entity<ResponseViewer>,
+    label: &'static str,
+    roles: theme::AccentRoles,
+) -> AnyElement {
+    super::ui::ghost_button_with(("response-copy-body", 0_usize), label, roles)
         .debug_selector(|| "response-copy-body".to_owned())
         .h(px(24.))
         .w(layout::COPY_BODY)
@@ -3860,8 +3879,12 @@ fn body_copy_button(viewer: Entity<ResponseViewer>, label: &'static str) -> AnyE
 
 /// The Copy base64 control of a live binary body. The encoding happens when the
 /// action runs, so a multi-megabyte body is not encoded on every frame.
-fn base64_copy_button(viewer: Entity<ResponseViewer>, label: &'static str) -> AnyElement {
-    super::ui::ghost_button(("response-copy-base64", 0_usize), label)
+fn base64_copy_button(
+    viewer: Entity<ResponseViewer>,
+    label: &'static str,
+    roles: theme::AccentRoles,
+) -> AnyElement {
+    super::ui::ghost_button_with(("response-copy-base64", 0_usize), label, roles)
         .debug_selector(|| "response-copy-base64".to_owned())
         .h(px(24.))
         .w(layout::COPY_BODY)
@@ -3876,21 +3899,29 @@ fn base64_copy_button(viewer: Entity<ResponseViewer>, label: &'static str) -> An
 
 /// The two save actions, shared by the binary card, the binary text fallback,
 /// and the file bar of a named text response.
-fn save_action_buttons(viewer: Entity<ResponseViewer>) -> [AnyElement; 2] {
+fn save_action_buttons(
+    viewer: Entity<ResponseViewer>,
+    roles: theme::AccentRoles,
+) -> [AnyElement; 2] {
     let save_viewer = viewer.clone();
     let downloads_viewer = viewer;
     [
         // Saving is the primary reason to visit a binary card, so its main
         // action carries a filled control while the rest stay quiet.
-        super::ui::secondary_button("response-save-body", i18n::t(Key::ResponseSaveBody))
-            .debug_selector(|| "response-save-body".to_owned())
-            .on_click(move |_, _, cx| {
-                save_viewer.update(cx, |viewer, cx| viewer.save_body(cx));
-            })
-            .into_any_element(),
-        super::ui::ghost_button(
+        super::ui::secondary_button_with(
+            "response-save-body",
+            i18n::t(Key::ResponseSaveBody),
+            roles,
+        )
+        .debug_selector(|| "response-save-body".to_owned())
+        .on_click(move |_, _, cx| {
+            save_viewer.update(cx, |viewer, cx| viewer.save_body(cx));
+        })
+        .into_any_element(),
+        super::ui::ghost_button_with(
             "response-save-downloads",
             i18n::t(Key::ResponseSaveToDownloads),
+            roles,
         )
         .debug_selector(|| "response-save-downloads".to_owned())
         .on_click(move |_, _, cx| {
@@ -3948,10 +3979,15 @@ fn binary_hint(selector: &'static str, key: Key) -> AnyElement {
 }
 
 /// One option in the body view segmented control.
-fn view_button(mode: ViewMode, active: bool, viewer: Entity<ResponseViewer>) -> AnyElement {
+fn view_button(
+    mode: ViewMode,
+    active: bool,
+    viewer: Entity<ResponseViewer>,
+    roles: theme::AccentRoles,
+) -> AnyElement {
     let label = i18n::t(mode.label());
     let selector = mode.selector();
-    super::ui::segment(selector, label, active)
+    super::ui::segment_with(selector, label, active, roles)
         .debug_selector(move || selector.to_owned())
         .on_click(move |_, _, cx| {
             viewer.update(cx, |viewer, cx| viewer.set_mode(mode, cx));
@@ -3960,10 +3996,15 @@ fn view_button(mode: ViewMode, active: bool, viewer: Entity<ResponseViewer>) -> 
 }
 
 /// One option in the live body's Frames/Raw control.
-fn stream_view_button(mode: ViewMode, active: bool, viewer: Entity<ResponseViewer>) -> AnyElement {
+fn stream_view_button(
+    mode: ViewMode,
+    active: bool,
+    viewer: Entity<ResponseViewer>,
+    roles: theme::AccentRoles,
+) -> AnyElement {
     let label = i18n::t(mode.label());
     let selector = mode.selector();
-    super::ui::segment(selector, label, active)
+    super::ui::segment_with(selector, label, active, roles)
         .debug_selector(move || selector.to_owned())
         .on_click(move |_, _, cx| {
             viewer.update(cx, |viewer, cx| viewer.set_stream_view(mode, cx));
@@ -3974,13 +4015,18 @@ fn stream_view_button(mode: ViewMode, active: bool, viewer: Entity<ResponseViewe
 /// The Frames/Raw control a live event stream adds to its strip.
 fn stream_view_controls(
     view: ViewMode,
-    accent: Rgba,
+    roles: theme::AccentRoles,
     viewer: Entity<ResponseViewer>,
 ) -> AnyElement {
-    super::ui::segmented_control(false, accent)
+    super::ui::segmented_control(false, roles.accent())
         .children([
-            stream_view_button(ViewMode::Frames, view == ViewMode::Frames, viewer.clone()),
-            stream_view_button(ViewMode::Raw, view == ViewMode::Raw, viewer),
+            stream_view_button(
+                ViewMode::Frames,
+                view == ViewMode::Frames,
+                viewer.clone(),
+                roles,
+            ),
+            stream_view_button(ViewMode::Raw, view == ViewMode::Raw, viewer, roles),
         ])
         .into_any_element()
 }
@@ -4083,6 +4129,7 @@ fn tree_row(
     row: VisibleRow,
     viewer: Entity<ResponseViewer>,
     copied: Option<CopyTarget>,
+    roles: theme::AccentRoles,
 ) -> AnyElement {
     let selector = format!("response-tree-row-{}", row.id);
     let toggle_selector = format!("response-tree-toggle-{}", row.id);
@@ -4107,7 +4154,7 @@ fn tree_row(
         .pl(px(
             row.depth as f32 * f32::from(layout::TREE_INDENT) + f32::from(space::S4)
         ))
-        .hover(|style| style.bg(theme::interaction::hover_wash()))
+        .hover(move |style| style.bg(roles.hover_wash()))
         .child(
             div()
                 .id(("response-tree-toggle", node_id))
@@ -4198,12 +4245,13 @@ fn tree_view(
     viewer: Entity<ResponseViewer>,
     copied: Option<CopyTarget>,
     scroll: UniformListScrollHandle,
+    roles: theme::AccentRoles,
 ) -> AnyElement {
     let rows = Rc::new(rows);
     let count = rows.len();
     let list = uniform_list("response-tree-list", count, move |range, _, _| {
         range
-            .map(|index| tree_row(rows[index].clone(), viewer.clone(), copied))
+            .map(|index| tree_row(rows[index].clone(), viewer.clone(), copied, roles))
             .collect::<Vec<AnyElement>>()
     })
     .debug_selector(|| "response-tree".to_owned())
@@ -4229,6 +4277,7 @@ fn table_view(
     table: Rc<TableModel>,
     scroll: UniformListScrollHandle,
     scrollbar: Option<AnyElement>,
+    roles: theme::AccentRoles,
 ) -> AnyElement {
     let count = table.rows.len() + 1;
     // Item 1 is the first data row; measuring it gives the content width.
@@ -4239,7 +4288,7 @@ fn table_view(
                 if index == 0 {
                     table_header(&table)
                 } else {
-                    table_row(&table, index - 1)
+                    table_row(&table, index - 1, roles)
                 }
             })
             .collect::<Vec<AnyElement>>()
@@ -4286,7 +4335,7 @@ fn table_header(table: &TableModel) -> AnyElement {
         .into_any_element()
 }
 
-fn table_row(table: &TableModel, index: usize) -> AnyElement {
+fn table_row(table: &TableModel, index: usize, roles: theme::AccentRoles) -> AnyElement {
     let cells = &table.rows[index];
     div()
         .id(("response-table-row", index))
@@ -4294,7 +4343,7 @@ fn table_row(table: &TableModel, index: usize) -> AnyElement {
         .flex()
         .items_center()
         .h(px(24.))
-        .hover(|style| style.bg(theme::interaction::hover_wash()))
+        .hover(move |style| style.bg(roles.hover_wash()))
         .children(cells.iter().map(|cell| {
             div()
                 .flex_none()
@@ -4343,7 +4392,7 @@ fn header_column_labels() -> AnyElement {
 /// pair, and long values truncate with a tooltip carrying the full text.
 fn headers_view(
     headers: &[(String, String)],
-    header_key: Rgba,
+    roles: theme::AccentRoles,
     copied: Option<CopyTarget>,
     viewer: Entity<ResponseViewer>,
     scroll: &ScrollHandle,
@@ -4397,7 +4446,7 @@ fn headers_view(
                             .gap(space::S8)
                             .h(layout::CONTROL)
                             .px(space::S8)
-                            .hover(|style| style.bg(theme::interaction::hover_wash()))
+                            .hover(move |style| style.bg(roles.hover_wash()))
                             .tooltip(move |_, cx| {
                                 let text = tooltip.clone();
                                 cx.new(|_| super::ui::TextTooltip::new(text)).into()
@@ -4416,7 +4465,7 @@ fn headers_view(
                                     .text_ellipsis()
                                     .overflow_hidden()
                                     .text_role(type_role::CODE_COMPACT)
-                                    .text_color(header_key)
+                                    .text_color(roles.ink_primary())
                                     .child(name.clone()),
                             )
                             .child(
@@ -4442,6 +4491,7 @@ fn headers_view(
                                     i18n::t(Key::CommonCopy)
                                 },
                                 full,
+                                roles,
                             ))
                             .into_any_element()
                     })),
@@ -4844,6 +4894,7 @@ fn cookie_row(
     floors: &[f32; COOKIE_COLUMNS],
     index: usize,
 ) -> AnyElement {
+    let roles = theme::accent_roles(accent);
     // One cell: clipped to its column, selectable as part of the table's
     // rectangle, and carrying a tooltip with exactly its own text rather than
     // the whole row's.
@@ -4867,9 +4918,7 @@ fn cookie_row(
             .text_role(role)
             .text_color(color);
         let element = if selected {
-            element
-                .bg(theme::accent::subtle_for(accent))
-                .rounded(radius::ROW)
+            element.bg(roles.selection_wash()).rounded(radius::ROW)
         } else {
             element
         };
@@ -4912,10 +4961,10 @@ fn cookie_row(
         .gap(space::S6)
         .h(layout::CONTROL)
         .px(space::S4)
-        .hover(|style| style.bg(theme::interaction::hover_wash()))
+        .hover(move |style| style.bg(roles.hover_wash()))
         .child(cell(
             0,
-            theme::text::primary(),
+            roles.ink_primary(),
             Some(COOKIE_NAME_WIDTH),
             type_role::CODE_COMPACT,
         ))
@@ -5054,6 +5103,7 @@ impl ResponseViewer {
         };
         let viewer = cx.entity();
         let accent = theme::http_method(self.method);
+        let roles = theme::accent_roles(accent);
 
         let body_tab_viewer = viewer.clone();
         let headers_tab_viewer = viewer.clone();
@@ -5071,7 +5121,7 @@ impl ResponseViewer {
             .gap(space::S4)
             .px(layout::PANE_PADDING)
             .border_b(px(1.))
-            .border_color(theme::border::subtle())
+            .border_color(roles.border_subtle())
             .child(
                 super::ui::tab(
                     i18n::t(Key::TabBody),
@@ -5129,7 +5179,7 @@ impl ResponseViewer {
                     .px(layout::PANE_PADDING)
                     .py(space::S4);
                 if stream.detection == StreamDetection::Frames {
-                    row = row.child(stream_view_controls(stream.view, accent, viewer.clone()));
+                    row = row.child(stream_view_controls(stream.view, roles, viewer.clone()));
                 }
                 row.child(div().flex_1())
                     .child(streaming_indicator(accent))
@@ -5192,6 +5242,7 @@ impl ResponseViewer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let accent = theme::http_method(self.method);
+        let roles = theme::accent_roles(accent);
         match self.section {
             ResponseSection::Body => {
                 let raw_body = || {
@@ -5203,6 +5254,7 @@ impl ResponseViewer {
                         false,
                         stream.scroll.clone(),
                         self.hscrollbar(ScrollTarget::Streaming, &stream.scroll, viewer.clone()),
+                        roles.ink_primary(),
                         Some(self.code_interaction(
                             ScrollTarget::Streaming,
                             viewer.clone(),
@@ -5228,6 +5280,7 @@ impl ResponseViewer {
                                 &stream.frames_scroll,
                                 viewer.clone(),
                             ),
+                            roles.ink_primary(),
                             Some(self.code_interaction(
                                 ScrollTarget::StreamingFrames,
                                 viewer.clone(),
@@ -5307,7 +5360,7 @@ impl ResponseViewer {
             }
             ResponseSection::Headers => headers_view(
                 &stream.headers,
-                accent,
+                roles,
                 self.copied,
                 viewer.clone(),
                 &self.headers_scroll,
@@ -5392,6 +5445,7 @@ impl ResponseViewer {
         let headers_tab_viewer = viewer.clone();
         let cookies_tab_viewer = viewer.clone();
         let accent = theme::http_method(self.method);
+        let roles = theme::accent_roles(accent);
         // The strip keeps the section tabs and Copy body. Its padding insets
         // the tabs, while the bottom border spans the panel's content width.
         let mut strip = div()
@@ -5400,7 +5454,7 @@ impl ResponseViewer {
             .gap(space::S4)
             .px(layout::PANE_PADDING)
             .border_b(px(1.))
-            .border_color(theme::border::subtle())
+            .border_color(roles.border_subtle())
             .child(
                 super::ui::tab(
                     i18n::t(Key::TabBody),
@@ -5461,14 +5515,14 @@ impl ResponseViewer {
                 } else {
                     i18n::t(Key::ResponseCopyBase64)
                 };
-                strip = strip.child(base64_copy_button(viewer.clone(), label));
+                strip = strip.child(base64_copy_button(viewer.clone(), label, roles));
             } else if !view.binary {
                 let label: &'static str = if self.copied == Some(CopyTarget::Body) {
                     i18n::t(Key::CommonCopied)
                 } else {
                     i18n::t(Key::ResponseCopyBody)
                 };
-                strip = strip.child(body_copy_button(viewer.clone(), label));
+                strip = strip.child(body_copy_button(viewer.clone(), label, roles));
             }
         }
         strip
@@ -5487,6 +5541,7 @@ impl ResponseViewer {
         view.shows_view_controls.then(|| {
             let active = view.mode;
             let accent = theme::http_method(self.method);
+            let roles = theme::accent_roles(accent);
             let mut row = div()
                 .debug_selector(|| "response-view-controls".to_owned())
                 .flex()
@@ -5498,8 +5553,18 @@ impl ResponseViewer {
                 // An event stream offers Frames and Raw only; a frame is
                 // expanded from its own row.
                 row = row.child(super::ui::segmented_control(false, accent).children([
-                    view_button(ViewMode::Frames, active == ViewMode::Frames, viewer.clone()),
-                    view_button(ViewMode::Raw, active == ViewMode::Raw, viewer.clone()),
+                    view_button(
+                        ViewMode::Frames,
+                        active == ViewMode::Frames,
+                        viewer.clone(),
+                        roles,
+                    ),
+                    view_button(
+                        ViewMode::Raw,
+                        active == ViewMode::Raw,
+                        viewer.clone(),
+                        roles,
+                    ),
                 ]));
                 row = row.child(div().flex_1());
             } else if view.looks_json {
@@ -5517,7 +5582,7 @@ impl ResponseViewer {
                     super::ui::segmented_control(false, accent).children(
                         modes
                             .into_iter()
-                            .map(|mode| view_button(mode, mode == active, viewer.clone())),
+                            .map(|mode| view_button(mode, mode == active, viewer.clone(), roles)),
                     ),
                 );
                 // Tree keeps its expansion controls on the trailing edge.
@@ -5532,9 +5597,10 @@ impl ResponseViewer {
                     let collapse_viewer = viewer.clone();
                     row = row
                         .child(
-                            super::ui::ghost_button(
+                            super::ui::ghost_button_with(
                                 "response-expand-all",
                                 i18n::t(Key::ResponseExpandAll),
+                                roles,
                             )
                             .debug_selector(|| "response-expand-all".to_owned())
                             .h(px(24.))
@@ -5545,9 +5611,10 @@ impl ResponseViewer {
                             }),
                         )
                         .child(
-                            super::ui::ghost_button(
+                            super::ui::ghost_button_with(
                                 "response-collapse-all",
                                 i18n::t(Key::ResponseCollapseAll),
+                                roles,
                             )
                             .debug_selector(|| "response-collapse-all".to_owned())
                             .h(px(24.))
@@ -5574,6 +5641,7 @@ impl ResponseViewer {
         viewer: Entity<ResponseViewer>,
     ) -> Option<AnyElement> {
         view.shows_find.then(|| {
+            let roles = self.roles();
             // A definite width gives the search field real room; a
             // shrink-to-fit bar would leave it at its minimum and strand
             // the count beside a sliver of a field. `max_w` keeps the bar
@@ -5590,7 +5658,7 @@ impl ResponseViewer {
                 .bg(theme::surface::overlay())
                 .rounded(radius::CONTROL)
                 .border_1()
-                .border_color(theme::border::subtle())
+                .border_color(roles.border_subtle())
                 .shadow(vec![gpui::BoxShadow {
                     color: theme::surface::floating_shadow().into(),
                     offset: gpui::point(px(0.), px(6.)),
@@ -5635,20 +5703,24 @@ impl ResponseViewer {
                 let prev_viewer = viewer.clone();
                 let next_viewer = viewer.clone();
                 body = body
-                    .child(super::ui::icon_button("response-find-prev", "↑").on_click(
-                        move |_, _, cx| {
-                            prev_viewer.update(cx, |viewer, cx| {
-                                viewer.advance_body_match(-1, cx);
-                            });
-                        },
-                    ))
-                    .child(super::ui::icon_button("response-find-next", "↓").on_click(
-                        move |_, _, cx| {
-                            next_viewer.update(cx, |viewer, cx| {
-                                viewer.advance_body_match(1, cx);
-                            });
-                        },
-                    ));
+                    .child(
+                        super::ui::icon_button_with("response-find-prev", "↑", roles).on_click(
+                            move |_, _, cx| {
+                                prev_viewer.update(cx, |viewer, cx| {
+                                    viewer.advance_body_match(-1, cx);
+                                });
+                            },
+                        ),
+                    )
+                    .child(
+                        super::ui::icon_button_with("response-find-next", "↓", roles).on_click(
+                            move |_, _, cx| {
+                                next_viewer.update(cx, |viewer, cx| {
+                                    viewer.advance_body_match(1, cx);
+                                });
+                            },
+                        ),
+                    );
             }
 
             let close_viewer = viewer.clone();
@@ -5794,7 +5866,7 @@ impl ResponseViewer {
             ResponseSection::Body => self.render_body_content(view, viewer, focused, cx),
             ResponseSection::Headers => headers_view(
                 &view.completed.headers,
-                theme::http_method(self.method),
+                self.roles(),
                 self.copied,
                 viewer.clone(),
                 &self.headers_scroll,
@@ -6007,6 +6079,7 @@ impl ResponseViewer {
                     false,
                     self.frames_scroll.clone(),
                     self.hscrollbar(ScrollTarget::Frames, &self.frames_scroll, viewer.clone()),
+                    self.roles().ink_primary(),
                     Some(self.code_interaction(ScrollTarget::Frames, viewer.clone(), focused)),
                 ),
                 None => body_scroll().into_any_element(),
@@ -6019,6 +6092,7 @@ impl ResponseViewer {
                 true,
                 self.pretty_scroll.clone(),
                 self.hscrollbar(ScrollTarget::Pretty, &self.pretty_scroll, viewer.clone()),
+                self.roles().ink_primary(),
                 Some(self.code_interaction(ScrollTarget::Pretty, viewer.clone(), focused)),
             ),
             (ViewMode::Tree, Some(parsed)) => {
@@ -6036,7 +6110,13 @@ impl ResponseViewer {
                         .child(i18n::t(Key::CommonNoMatches))
                         .into_any_element()
                 } else {
-                    tree_view(rows, viewer.clone(), self.copied, self.tree_scroll.clone())
+                    tree_view(
+                        rows,
+                        viewer.clone(),
+                        self.copied,
+                        self.tree_scroll.clone(),
+                        self.roles(),
+                    )
                 }
             }
             (ViewMode::Table, Some(parsed)) => match &parsed.table {
@@ -6044,6 +6124,7 @@ impl ResponseViewer {
                     table.clone(),
                     self.table_scroll.clone(),
                     self.hscrollbar(ScrollTarget::Table, &self.table_scroll, viewer.clone()),
+                    self.roles(),
                 ),
                 None => code_view(
                     "response-raw-body",
@@ -6053,6 +6134,7 @@ impl ResponseViewer {
                     false,
                     self.raw_scroll.clone(),
                     self.hscrollbar(ScrollTarget::Raw, &self.raw_scroll, viewer.clone()),
+                    self.roles().ink_primary(),
                     Some(self.code_interaction(ScrollTarget::Raw, viewer.clone(), focused)),
                 ),
             },
@@ -6064,6 +6146,7 @@ impl ResponseViewer {
                 false,
                 self.raw_scroll.clone(),
                 self.hscrollbar(ScrollTarget::Raw, &self.raw_scroll, viewer.clone()),
+                self.roles().ink_primary(),
                 Some(self.code_interaction(ScrollTarget::Raw, viewer.clone(), focused)),
             ),
         }
@@ -9255,9 +9338,9 @@ mod tests {
             wash,
             Some((
                 1..5,
-                theme::accent::subtle_for(theme::http_method(HttpMethod::Post))
+                theme::accent_roles(theme::http_method(HttpMethod::Post)).selection_wash()
             )),
-            "the wash is tinted with the same hue at the default selection alpha"
+            "the wash takes the same hue's selection wash"
         );
     }
 

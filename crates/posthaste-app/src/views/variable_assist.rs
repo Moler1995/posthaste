@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, Entity, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Rgba, ShapedLine, SharedString,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, ShapedLine, SharedString,
     StatefulInteractiveElement, Styled, TextRun, Window, actions, canvas, div, point, prelude::*,
     px,
 };
@@ -628,12 +628,13 @@ impl VariableAssist {
 
 /// Renders a field's completion list at `anchor`.
 ///
-/// `accent` is the field's method hue. The candidate names wear it, so the
-/// list reads as belonging to the request being edited.
+/// `roles` is the field's method hue family. The candidate names wear its ink
+/// and the selected row its wash, so the list reads as belonging to the request
+/// being edited.
 pub(crate) fn completion_overlay(
     completion: &CompletionState,
     anchor: Bounds<Pixels>,
-    accent: Rgba,
+    roles: theme::AccentRoles,
     accept: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let accept: AcceptHandler = Rc::new(accept);
@@ -658,13 +659,17 @@ pub(crate) fn completion_overlay(
                 .rounded(radius::ROW)
                 .cursor_pointer()
                 .text_role(type_role::MICRO)
-                .text_color(accent)
+                .text_color(if selected {
+                    roles.selection_ink()
+                } else {
+                    roles.ink_primary()
+                })
                 .bg(if selected {
-                    theme::surface::raised()
+                    roles.selection_wash()
                 } else {
                     theme::interaction::transparent()
                 })
-                .hover(|style| style.bg(theme::interaction::hover_wash()))
+                .hover(move |style| style.bg(roles.hover_wash()))
                 .child(
                     div()
                         .flex_1()
@@ -701,7 +706,7 @@ pub(crate) fn completion_overlay(
             .rounded(radius::OVERLAY)
             .bg(theme::surface::overlay())
             .border_1()
-            .border_color(theme::border::default())
+            .border_color(roles.border_default())
             .children(items),
     )
 }
@@ -805,13 +810,13 @@ pub(crate) fn hover_card(
     hover: &HoverState,
     anchor: Bounds<Pixels>,
     catalog: &VariableCatalog,
-    accent: Rgba,
+    roles: theme::AccentRoles,
     handlers: HoverCardHandlers,
     window: &Window,
 ) -> AnyElement {
     let detail = hover_detail(catalog, &hover.name);
     let name_color = if detail.defined {
-        accent
+        roles.ink_primary()
     } else {
         theme::status::danger()
     };
@@ -921,7 +926,7 @@ pub(crate) fn hover_card(
                 .left(left)
                 .w((right - left).max(px(0.)))
                 .h(resolve_type_role(type_role::CODE_COMPACT).line_height())
-                .bg(theme::accent::subtle_for(accent)),
+                .bg(roles.selection_wash()),
         );
     }
     let value_row = value_row.child(
@@ -956,7 +961,7 @@ pub(crate) fn hover_card(
             .rounded(radius::OVERLAY)
             .bg(theme::surface::overlay())
             .border_1()
-            .border_color(theme::border::default())
+            .border_color(roles.border_default())
             .on_hover(move |hovered, window, cx| on_hover(*hovered, window, cx))
             .child(
                 div()
@@ -991,7 +996,7 @@ pub(crate) fn hover_card(
 pub(crate) fn assignment_card(
     assignment: &AssignmentState,
     anchor: Bounds<Pixels>,
-    accent: Rgba,
+    roles: theme::AccentRoles,
     save: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     cancel: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -1014,7 +1019,7 @@ pub(crate) fn assignment_card(
         .rounded(radius::OVERLAY)
         .bg(theme::surface::overlay())
         .border_1()
-        .border_color(theme::border::default())
+        .border_color(roles.border_default())
         // A click inside the card belongs to the card, not to the field, so
         // pressing Save or the value never moves the request caret.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1024,7 +1029,7 @@ pub(crate) fn assignment_card(
                 .debug_selector(|| "variable-assignment-name".to_owned())
                 .text_role(type_role::BODY)
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text::primary())
+                .text_color(roles.ink_primary())
                 .child(assignment.name.clone()),
         )
         .child(
@@ -1044,20 +1049,34 @@ pub(crate) fn assignment_card(
                 .justify_end()
                 .gap(space::S8)
                 .child(
-                    ui::overlay_button("variable-assignment-cancel", i18n::t(Key::CommonCancel))
-                        .debug_selector(|| "variable-assignment-cancel".to_owned())
-                        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    ui::overlay_button_with(
+                        "variable-assignment-cancel",
+                        i18n::t(Key::CommonCancel),
+                        roles,
+                    )
+                    .debug_selector(|| "variable-assignment-cancel".to_owned())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |event, window, cx| {
                             cx.stop_propagation();
                             cancel_button(event, window, cx);
-                        }),
+                        },
+                    ),
                 )
                 .child(
-                    ui::accent_button("variable-assignment-save", i18n::t(Key::CommonSave), accent)
-                        .debug_selector(|| "variable-assignment-save".to_owned())
-                        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    ui::accent_button(
+                        "variable-assignment-save",
+                        i18n::t(Key::CommonSave),
+                        roles.fill(),
+                    )
+                    .debug_selector(|| "variable-assignment-save".to_owned())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |event, window, cx| {
                             cx.stop_propagation();
                             save_button(event, window, cx);
-                        }),
+                        },
+                    ),
                 ),
         );
 

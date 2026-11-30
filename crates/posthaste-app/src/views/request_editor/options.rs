@@ -28,6 +28,7 @@ impl<'a> OptionsView<'a> {
 
 impl RequestEditor {
     pub(super) fn render_options(&self, view: &OptionsView<'_>) -> gpui::AnyElement {
+        let roles = theme::accent_roles(theme::protocol_accent(self.protocol, self.method));
         let timeout_error = view
             .timeout_error
             .map(|message| error_line("request-timeout-error", message));
@@ -49,6 +50,7 @@ impl RequestEditor {
                     .flex_none()
                     .w(px(220.))
                     .child(view.subprotocols_input.clone()),
+                roles,
             )
         });
 
@@ -65,6 +67,7 @@ impl RequestEditor {
                     .flex_none()
                     .w(px(120.))
                     .child(view.timeout_input.clone()),
+                roles,
             ))
             .children(timeout_error)
             .into_any_element()
@@ -87,6 +90,7 @@ fn option_row(
     title: Key,
     hint: Key,
     control: impl IntoElement,
+    roles: theme::AccentRoles,
 ) -> gpui::Div {
     div()
         .debug_selector(move || selector.to_owned())
@@ -112,7 +116,7 @@ fn option_row(
                 .child(
                     div()
                         .text_role(type_role::BODY)
-                        .text_color(theme::text::primary())
+                        .text_color(roles.ink_primary())
                         .child(i18n::t(title)),
                 )
                 .child(

@@ -737,7 +737,7 @@ impl TextInput {
             return Some(variable_assist::assignment_card(
                 assignment,
                 anchor,
-                self.accent,
+                theme::accent_roles(self.accent),
                 save,
                 cancel,
             ));
@@ -747,7 +747,7 @@ impl TextInput {
             return Some(variable_assist::completion_overlay(
                 completion,
                 anchor,
-                self.accent,
+                theme::accent_roles(self.accent),
                 move |index, window, cx| {
                     entity.update(cx, |input, cx| input.accept_index(index, window, cx));
                 },
@@ -801,7 +801,7 @@ impl TextInput {
             hover,
             anchor,
             self.engine.assist.catalog(),
-            self.accent,
+            theme::accent_roles(self.accent),
             variable_assist::HoverCardHandlers {
                 on_hover,
                 on_select_start,
@@ -1300,7 +1300,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    theme::accent::subtle_for(accent),
+                    theme::accent_roles(accent).selection_wash(),
                 )),
                 None,
             )

@@ -8,6 +8,8 @@
 //! - [`text`] — primary/secondary/tertiary text and text on a filled accent
 //! - [`border`] — subtle/default/strong separators and outlines
 //! - [`accent`] — the single interactive accent family
+//! - [`AccentRoles`] — one request accent's whole role family, derived by
+//!   [`accent_roles`]
 //! - [`status`] — success/warning/danger semantics
 //! - [`http_method`] — one color per HTTP method
 //! - [`syntax`] — JSON syntax colors
@@ -135,12 +137,12 @@ fn dark() -> &'static Tokens {
         accent_base: rgb(0x4d8dff),
         accent_hover: rgb(0x6ba0ff),
         accent_pressed: rgb(0x447ce0),
-        accent_subtle: rgba(0x4d8dff24),
+        accent_subtle: rgba(0x4d8dff17),
 
-        success: rgb(0x3fb950),
-        success_subtle: rgba(0x3fb9501f),
-        warning: rgb(0xd29922),
-        warning_subtle: rgba(0xd299221f),
+        success: rgb(0x2ea043),
+        success_subtle: rgba(0x2ea0431f),
+        warning: rgb(0xe3b341),
+        warning_subtle: rgba(0xe3b3411f),
         danger: rgb(0xf85149),
         danger_hover: rgb(0xff6b63),
         danger_pressed: rgb(0xda4740),
@@ -204,12 +206,12 @@ fn light() -> &'static Tokens {
         accent_base: rgb(0x1450b4),
         accent_hover: rgb(0x2f66c8),
         accent_pressed: rgb(0x1248a2),
-        accent_subtle: rgba(0x1450b424),
+        accent_subtle: rgba(0x1450b41c),
 
-        success: rgb(0x146c2e),
-        success_subtle: rgba(0x146c2e1f),
-        warning: rgb(0x8a5a00),
-        warning_subtle: rgba(0x8a5a001f),
+        success: rgb(0x0a6b4d),
+        success_subtle: rgba(0x0a6b4d1f),
+        warning: rgb(0xa85700),
+        warning_subtle: rgba(0xa857001f),
         danger: rgb(0xc02626),
         danger_hover: rgb(0xcf3d3d),
         danger_pressed: rgb(0xad2222),
@@ -285,12 +287,12 @@ fn warm() -> &'static Tokens {
         accent_base: rgb(0xa34228),
         accent_hover: rgb(0xb5502f),
         accent_pressed: rgb(0x92371f),
-        accent_subtle: rgba(0xa3422824),
+        accent_subtle: rgba(0xa342281c),
 
-        success: rgb(0x146c2e),
-        success_subtle: rgba(0x146c2e1f),
-        warning: rgb(0x835400),
-        warning_subtle: rgba(0x8354001f),
+        success: rgb(0x0a6b4d),
+        success_subtle: rgba(0x0a6b4d1f),
+        warning: rgb(0xa85700),
+        warning_subtle: rgba(0xa857001f),
         danger: rgb(0xbc2424),
         danger_hover: rgb(0xc43737),
         danger_pressed: rgb(0xa91f1f),
@@ -526,7 +528,7 @@ pub mod border {
 
 /// The single interactive accent family.
 pub mod accent {
-    use super::{Rgba, tokens};
+    use super::{Rgba, accent_roles, tokens};
 
     /// Primary action, selection, links.
     pub fn base() -> Rgba {
@@ -555,29 +557,18 @@ pub mod accent {
         tokens().accent_subtle
     }
 
-    /// The quiet accent tint: a selected row's background, selected text, and
-    /// a small badge behind an accent glyph. It carries `accent` at the same
-    /// alpha as [`subtle`], so a method-colored selection stays as quiet as the
-    /// default.
+    /// The selected-row wash for a request accent. It is one role of the
+    /// [`accent_roles`] family, so a method-colored selection keeps the same
+    /// strength as the default one.
     pub fn subtle_for(accent: Rgba) -> Rgba {
-        Rgba {
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-            a: 0x24 as f32 / 255.,
-        }
+        accent_roles(accent).selection_wash()
     }
 
-    /// The wash behind the current search match. It is the same hue as
-    /// [`subtle_for`] at a stronger alpha, so the match under the cursor stands
-    /// out from the quieter washes around it.
+    /// The wash behind the current search match: the accent at a stronger
+    /// alpha than the selection wash, so the match under the cursor stands out
+    /// from the quieter washes around it.
     pub fn match_wash(accent: Rgba) -> Rgba {
-        Rgba {
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-            a: 0x52 as f32 / 255.,
-        }
+        accent_roles(accent).match_wash()
     }
 
     /// Focus halo for the default accent. Fields on the request side pass their
@@ -592,12 +583,7 @@ pub mod accent {
     /// fields on the request side adopt the current method's hue, so the halo
     /// stays part of the same color family as Send and the method control.
     pub fn focus_ring_for(accent: Rgba) -> Rgba {
-        Rgba {
-            r: accent.r,
-            g: accent.g,
-            b: accent.b,
-            a: 0x59 as f32 / 255.,
-        }
+        accent_roles(accent).focus_ring()
     }
 }
 
@@ -698,10 +684,188 @@ fn shade(color: Rgba, factor: f32) -> Rgba {
     }
 }
 
+/// Mixes `color` toward `into` by `amount` (0..=1), keeping `color`'s alpha.
+fn blend(color: Rgba, into: Rgba, amount: f32) -> Rgba {
+    let amount = amount.clamp(0., 1.);
+    Rgba {
+        r: color.r + (into.r - color.r) * amount,
+        g: color.g + (into.g - color.g) * amount,
+        b: color.b + (into.b - color.b) * amount,
+        a: color.a,
+    }
+}
+
+/// `accent` at a fixed alpha. The alpha byte is the single place a role's
+/// strength is stated, so a tint can be retuned without leaving a literal
+/// behind in a view.
+fn tint(accent: Rgba, alpha: u8) -> Rgba {
+    Rgba {
+        r: accent.r,
+        g: accent.g,
+        b: accent.b,
+        a: alpha as f32 / 255.,
+    }
+}
+
+/// The whole role family a request-scoped surface needs, derived from the one
+/// accent the request resolves through [`protocol_accent`].
+///
+/// The owner's rule is that inside a request even the neutral roles — row
+/// hover and press washes, hairlines, body ink, secondary buttons — follow the
+/// request's color. The weights are fixed per palette family here, not chosen
+/// per view, so every request component reads as one family and a single edit
+/// retunes all of them. Body ink and the hairlines are *tints* of the accent
+/// rather than the raw hue: the dark palette's DELETE sits below the text
+/// floor by design, so the family keeps the floor while keeping the hue.
+#[derive(Clone, Copy)]
+pub struct AccentRoles {
+    accent: Rgba,
+}
+
+/// One accent's role family in the effective palette.
+pub fn accent_roles(accent: Rgba) -> AccentRoles {
+    AccentRoles { accent }
+}
+
+impl AccentRoles {
+    /// The accent this family was derived from.
+    pub fn accent(self) -> Rgba {
+        self.accent
+    }
+
+    /// Filled primary action at rest.
+    pub fn fill(self) -> Rgba {
+        self.accent
+    }
+
+    /// Filled primary action under the pointer.
+    pub fn fill_hover(self) -> Rgba {
+        lighten(self.accent, 0.16)
+    }
+
+    /// Filled primary action while pressed.
+    pub fn fill_pressed(self) -> Rgba {
+        shade(self.accent, 0.9)
+    }
+
+    /// Label on a filled action.
+    pub fn on_fill(self) -> Rgba {
+        text::on_accent()
+    }
+
+    /// Faint resting fill for a control that sits on a floating panel.
+    pub fn rest_wash(self) -> Rgba {
+        tint(self.accent, 0x08)
+    }
+
+    /// Row or control under the pointer, unselected.
+    pub fn hover_wash(self) -> Rgba {
+        tint(self.accent, 0x0d)
+    }
+
+    /// Row or control while pressed.
+    pub fn pressed_wash(self) -> Rgba {
+        if self.is_dark() {
+            tint(self.accent, 0x21)
+        } else {
+            tint(self.accent, 0x1f)
+        }
+    }
+
+    /// Selected row's background at rest.
+    pub fn selection_wash(self) -> Rgba {
+        if self.is_dark() {
+            tint(self.accent, 0x17)
+        } else {
+            tint(self.accent, 0x1c)
+        }
+    }
+
+    /// Selected row under the pointer: deeper than either wash alone. The dark
+    /// step is the shallower of the two so the lifted label keeps 4.5:1 on the
+    /// deepest surface it can sit on.
+    pub fn selection_hover_wash(self) -> Rgba {
+        if self.is_dark() {
+            tint(self.accent, 0x1d)
+        } else {
+            tint(self.accent, 0x24)
+        }
+    }
+
+    /// The 2 px leading bar on a selected row.
+    pub fn selection_bar(self) -> Rgba {
+        self.accent
+    }
+
+    /// A selected item's label. It lifts off the raw hue in the dark palette
+    /// so a same-hue label on a same-hue wash stays crisp; the light palettes
+    /// deepen it the same way. The dark lift is set by the worst case — the
+    /// wine DELETE on a raised overlay — where it must still clear 4.5:1.
+    pub fn selection_ink(self) -> Rgba {
+        if self.is_dark() {
+            lighten(self.accent, 0.30)
+        } else {
+            shade(self.accent, 0.9)
+        }
+    }
+
+    /// Structural separator inside a request.
+    pub fn border_subtle(self) -> Rgba {
+        tint(self.accent, 0x17)
+    }
+
+    /// Interactive container outline inside a request.
+    pub fn border_default(self) -> Rgba {
+        tint(self.accent, 0x38)
+    }
+
+    /// Emphasis outline inside a request.
+    pub fn border_strong(self) -> Rgba {
+        tint(self.accent, 0x66)
+    }
+
+    /// Body text inside a request: primary ink with the accent mixed in. The
+    /// raw hue would fall under the text floor at the darkest accents, so the
+    /// tint keeps the family and the 7:1 measure.
+    pub fn ink_primary(self) -> Rgba {
+        let amount = if self.is_dark() { 0.4 } else { 0.3 };
+        blend(text::primary(), self.accent, amount)
+    }
+
+    /// Raised control surface inside a request, at rest.
+    pub fn raised(self) -> Rgba {
+        surface::raised()
+    }
+
+    /// Raised control surface under the pointer.
+    pub fn raised_hover(self) -> Rgba {
+        blend(surface::raised_hover(), self.accent, 0.12)
+    }
+
+    /// Raised control surface while pressed.
+    pub fn raised_pressed(self) -> Rgba {
+        blend(surface::raised_pressed(), self.accent, 0.16)
+    }
+
+    /// Focus halo.
+    pub fn focus_ring(self) -> Rgba {
+        tint(self.accent, 0x59)
+    }
+
+    /// The wash behind the current search match.
+    pub fn match_wash(self) -> Rgba {
+        tint(self.accent, 0x52)
+    }
+
+    fn is_dark(self) -> bool {
+        matches!(mode(), Mode::Dark)
+    }
+}
+
 /// Solid fills for the primary action that adopts the request method's hue, so
 /// the Send button and the method control read as one family.
 pub mod method_button {
-    use super::{HttpMethod, Rgba, http_method, lighten, shade, text};
+    use super::{HttpMethod, Rgba, accent_roles, http_method, text};
 
     /// Resting fill: the method color itself.
     pub fn base(method: HttpMethod) -> Rgba {
@@ -716,7 +880,7 @@ pub mod method_button {
     /// Pointer fill for an accent a view already resolved from the method hue,
     /// so a surface that knows only the color keeps the same fill states.
     pub fn hover_for(accent: Rgba) -> Rgba {
-        lighten(accent, 0.16)
+        accent_roles(accent).fill_hover()
     }
 
     /// Pressed fill: the resting fill at 90% brightness. The gentler step keeps
@@ -727,7 +891,7 @@ pub mod method_button {
 
     /// Pressed fill for an accent a view already resolved from the method hue.
     pub fn pressed_for(accent: Rgba) -> Rgba {
-        shade(accent, 0.9)
+        accent_roles(accent).fill_pressed()
     }
 
     /// Label color on a method fill. The palette's `on_accent` role carries the
@@ -1070,6 +1234,147 @@ mod tests {
         });
     }
 
+    /// Composites a translucent color over an opaque backdrop, so a wash's
+    /// contrast can be measured against the surface it actually covers.
+    fn over(foreground: Rgba, backdrop: Rgba) -> Rgba {
+        let alpha = foreground.a;
+        Rgba {
+            r: foreground.r * alpha + backdrop.r * (1. - alpha),
+            g: foreground.g * alpha + backdrop.g * (1. - alpha),
+            b: foreground.b * alpha + backdrop.b * (1. - alpha),
+            a: 1.,
+        }
+    }
+
+    /// Every accent a request can resolve: one per HTTP method and the
+    /// WebSocket rose.
+    fn request_accents() -> Vec<Rgba> {
+        HttpMethod::ALL
+            .iter()
+            .map(|method| http_method(*method))
+            .chain(std::iter::once(protocol_accent(
+                RequestProtocol::WebSocket,
+                HttpMethod::Get,
+            )))
+            .collect()
+    }
+
+    /// The family tints body ink and the selection label instead of using the
+    /// raw hue, precisely so the darkest accent — the dark palette's wine
+    /// DELETE — still clears the floors on every surface a request draws on,
+    /// including the overlay a completion popover selects on.
+    #[test]
+    fn accent_roles_keep_text_and_selection_legible() {
+        for_each_mode(|| {
+            for accent in request_accents() {
+                let roles = accent_roles(accent);
+                assert!(
+                    contrast(roles.ink_primary(), surface::surface()) >= 7.,
+                    "body ink is too dim on the request surface for {accent:?}"
+                );
+                for (name, backdrop) in [
+                    ("resting", roles.raised()),
+                    ("hovered", roles.raised_hover()),
+                    ("pressed", roles.raised_pressed()),
+                ] {
+                    assert!(
+                        contrast(roles.ink_primary(), backdrop) >= 4.5,
+                        "a scoped secondary label is unreadable on the {name} button"
+                    );
+                }
+                let backdrops = [
+                    surface::canvas(),
+                    surface::sidebar(),
+                    surface::surface(),
+                    surface::raised(),
+                    surface::overlay(),
+                ];
+                for (name, wash) in [
+                    ("resting", roles.selection_wash()),
+                    ("hovered", roles.selection_hover_wash()),
+                ] {
+                    for backdrop in backdrops {
+                        assert!(
+                            contrast(roles.selection_ink(), over(wash, backdrop)) >= 4.5,
+                            "the {name} selection label is unreadable on {accent:?}"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    /// The washes must deepen in a fixed order so hover, selection, and press
+    /// stay distinct, and a selection must never be washed out by hovering it.
+    /// Every wash and hairline is a tint of the accent itself, so one hue
+    /// drives the family.
+    #[test]
+    fn accent_roles_are_ordered() {
+        for_each_mode(|| {
+            for accent in request_accents() {
+                let roles = accent_roles(accent);
+                let washes = [
+                    roles.rest_wash(),
+                    roles.hover_wash(),
+                    roles.selection_wash(),
+                    roles.pressed_wash(),
+                ];
+                for pair in washes.windows(2) {
+                    assert!(
+                        pair[0].a < pair[1].a,
+                        "washes must deepen from rest through press for {accent:?}"
+                    );
+                }
+                assert!(
+                    roles.selection_hover_wash().a > roles.selection_wash().a,
+                    "hovering a selection must deepen its wash"
+                );
+                let borders = [
+                    roles.border_subtle(),
+                    roles.border_default(),
+                    roles.border_strong(),
+                ];
+                for pair in borders.windows(2) {
+                    assert!(
+                        pair[0].a < pair[1].a,
+                        "the hairlines must strengthen in order for {accent:?}"
+                    );
+                }
+                for tinted in washes.iter().chain(borders.iter()) {
+                    assert_eq!(
+                        (tinted.r, tinted.g, tinted.b),
+                        (accent.r, accent.g, accent.b),
+                        "a role tint must keep its accent's hue"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Status meaning is fixed; a 2xx badge must never read as the POST hue,
+    /// and a warning must never read as PUT. The four luminance helpers cannot
+    /// tell two greens apart, so the distance is measured in Lab.
+    #[test]
+    fn status_tones_stay_clear_of_method_hues() {
+        for_each_mode(|| {
+            let accents = request_accents();
+            for (name, tone) in [
+                ("success", status::success()),
+                ("warning", status::warning()),
+                ("danger", status::danger()),
+            ] {
+                for accent in &accents {
+                    assert_ne!(tone, *accent, "{name} must not reuse a request hue");
+                    assert!(
+                        delta_e(tone, *accent) >= 8.,
+                        "{name} reads too close to a request hue: ΔE {}",
+                        delta_e(tone, *accent)
+                    );
+                }
+            }
+        });
+    }
+
     #[test]
     fn aliases_match_their_role_tokens() {
         for_each_mode(|| {
@@ -1246,6 +1551,39 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "views must use theme tokens instead of literal colors: {offenders:#?}"
+        );
+    }
+
+    /// Guards the global-chrome boundary: settings, the workspace menu and its
+    /// screens, the environment panel, and the welcome screen describe no
+    /// request, so none of them may resolve a request accent. The offending
+    /// `file:line` is named so the fix is one edit away.
+    #[test]
+    fn global_views_do_not_resolve_a_request_accent() {
+        const GLOBAL_VIEWS: [&str; 7] = [
+            "settings.rs",
+            "workspace_menu.rs",
+            "new_workspace.rs",
+            "workspace_open.rs",
+            "workspace_init.rs",
+            "environment_panel.rs",
+            "welcome.rs",
+        ];
+        let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        let mut offenders = Vec::new();
+        for file in GLOBAL_VIEWS {
+            let path = views.join(file);
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()));
+            for (index, line) in source.lines().enumerate() {
+                if line.contains("protocol_accent") || line.contains("accent_roles") {
+                    offenders.push(format!("{}:{}", path.display(), index + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "global views must not resolve a request accent: {offenders:#?}"
         );
     }
 

@@ -31,6 +31,10 @@ const INSPECTOR_PRIORITY: usize = 108;
 pub(crate) fn inspector_modal(state: Entity<AppState>, app: &AppState) -> Option<AnyElement> {
     let focus = app.inspector_focus()?.clone();
     let result = app.inspector_result().cloned();
+    let roles = theme::accent_roles(theme::protocol_accent(
+        app.draft_protocol(),
+        app.draft_method(),
+    ));
 
     let dismiss_state = state.clone();
     let dismiss = Rc::new(move |window: &mut Window, cx: &mut GpuiApp| {
@@ -53,11 +57,11 @@ pub(crate) fn inspector_modal(state: Entity<AppState>, app: &AppState) -> Option
                 .gap(layout::SECTION_GAP)
                 .overflow_y_scroll()
                 .track_scroll(app.inspector_scroll())
-                .child(request_section(result))
-                .child(headers_section(result))
-                .child(body_section(result))
-                .child(cookies_section(result))
-                .child(problems_section(result)),
+                .child(request_section(result, roles))
+                .child(headers_section(result, roles))
+                .child(body_section(result, roles))
+                .child(cookies_section(result, roles))
+                .child(problems_section(result, roles)),
         )
         .flex()
         .flex_col()
@@ -73,7 +77,7 @@ pub(crate) fn inspector_modal(state: Entity<AppState>, app: &AppState) -> Option
             .child(
                 div()
                     .text_role(type_role::BODY)
-                    .text_color(theme::text::primary())
+                    .text_color(roles.ink_primary())
                     .child(i18n::t(Key::InspectPreparing)),
             )
             .child(
@@ -96,14 +100,14 @@ pub(crate) fn inspector_modal(state: Entity<AppState>, app: &AppState) -> Option
     .title(i18n::t(Key::InspectTitle))
     .subtitle(i18n::t(Key::InspectSubtitle))
     .close_selector("inspector-close")
-    .body(div().h(px(1.)).bg(theme::border::subtle()))
+    .body(div().h(px(1.)).bg(roles.border_subtle()))
     .body(body)
-    .body(div().h(px(1.)).bg(theme::border::subtle()));
+    .body(div().h(px(1.)).bg(roles.border_subtle()));
 
     // Copying before the build lands would copy nothing; the action appears
     // with the description it copies.
     if let Some(copy_result) = result {
-        let copy = ui::overlay_button("inspector-copy", i18n::t(Key::InspectCopy))
+        let copy = ui::overlay_button_with("inspector-copy", i18n::t(Key::InspectCopy), roles)
             .debug_selector(|| "inspector-copy".to_owned())
             .h(layout::CONTROL)
             .text_role(type_role::CONTROL)
@@ -119,18 +123,18 @@ pub(crate) fn inspector_modal(state: Entity<AppState>, app: &AppState) -> Option
     Some(dialog.into_any_element())
 }
 
-fn request_section(inspection: &Inspection) -> AnyElement {
+fn request_section(inspection: &Inspection, roles: theme::AccentRoles) -> AnyElement {
     let row = |label: Key, value: String, code: bool| {
         let text = if code {
             div()
                 .text_role(type_role::CODE)
-                .text_color(theme::text::primary())
+                .text_color(roles.ink_primary())
                 .child(value)
                 .into_any_element()
         } else {
             div()
                 .text_role(type_role::BODY)
-                .text_color(theme::text::primary())
+                .text_color(roles.ink_primary())
                 .child(value)
                 .into_any_element()
         };
@@ -164,7 +168,7 @@ fn request_section(inspection: &Inspection) -> AnyElement {
             .child(
                 div()
                     .text_role(type_role::CODE)
-                    .text_color(theme::text::primary())
+                    .text_color(roles.ink_primary())
                     .child(inspection.display_url.clone()),
             )
             .into_any_element(),
@@ -183,7 +187,7 @@ fn request_section(inspection: &Inspection) -> AnyElement {
     )
 }
 
-fn headers_section(inspection: &Inspection) -> AnyElement {
+fn headers_section(inspection: &Inspection, roles: theme::AccentRoles) -> AnyElement {
     let rows = inspection
         .headers
         .iter()
@@ -207,14 +211,14 @@ fn headers_section(inspection: &Inspection) -> AnyElement {
                         .flex_1()
                         .min_w(px(0.))
                         .text_role(type_role::CODE_COMPACT)
-                        .text_color(theme::text::primary())
+                        .text_color(roles.ink_primary())
                         .child(header.value.clone()),
                 )
                 .child(
                     div()
                         .flex_none()
                         .text_role(type_role::MICRO)
-                        .text_color(origin_color(header.origin))
+                        .text_color(origin_color(header.origin, roles))
                         .child(origin_label(header.origin)),
                 )
                 .into_any_element()
@@ -232,11 +236,11 @@ fn headers_section(inspection: &Inspection) -> AnyElement {
     )
 }
 
-fn body_section(inspection: &Inspection) -> AnyElement {
+fn body_section(inspection: &Inspection, roles: theme::AccentRoles) -> AnyElement {
     let mut lines = vec![
         div()
             .text_role(type_role::BODY)
-            .text_color(theme::text::primary())
+            .text_color(roles.ink_primary())
             .child(body_kind_label(inspection.body.kind))
             .into_any_element(),
     ];
@@ -265,7 +269,7 @@ fn body_section(inspection: &Inspection) -> AnyElement {
     )
 }
 
-fn cookies_section(inspection: &Inspection) -> AnyElement {
+fn cookies_section(inspection: &Inspection, roles: theme::AccentRoles) -> AnyElement {
     let line = match &inspection.jar {
         JarRole::None => i18n::t(Key::InspectJarNone).to_owned(),
         JarRole::Suppressed => i18n::t(Key::InspectJarSuppressed).to_owned(),
@@ -279,12 +283,12 @@ fn cookies_section(inspection: &Inspection) -> AnyElement {
         div()
             .debug_selector(|| "inspector-cookies".to_owned())
             .text_role(type_role::BODY)
-            .text_color(theme::text::primary())
+            .text_color(roles.ink_primary())
             .child(line),
     )
 }
 
-fn problems_section(inspection: &Inspection) -> AnyElement {
+fn problems_section(inspection: &Inspection, roles: theme::AccentRoles) -> AnyElement {
     let mut lines: Vec<AnyElement> = Vec::new();
     if !inspection.unresolved.is_empty() {
         lines.push(
@@ -301,7 +305,7 @@ fn problems_section(inspection: &Inspection) -> AnyElement {
                 .child(
                     div()
                         .text_role(type_role::CODE_COMPACT)
-                        .text_color(theme::text::primary())
+                        .text_color(roles.ink_primary())
                         .child(inspection.unresolved.join(", ")),
                 )
                 .into_any_element(),
@@ -312,7 +316,7 @@ fn problems_section(inspection: &Inspection) -> AnyElement {
             div()
                 .debug_selector(move || format!("inspector-problem-{index}"))
                 .text_role(type_role::BODY)
-                .text_color(theme::text::primary())
+                .text_color(roles.ink_primary())
                 .child(problem_label(problem))
                 .into_any_element(),
         );
@@ -369,10 +373,10 @@ fn origin_label(origin: HeaderOrigin) -> &'static str {
     }
 }
 
-fn origin_color(origin: HeaderOrigin) -> gpui::Rgba {
+fn origin_color(origin: HeaderOrigin, roles: theme::AccentRoles) -> gpui::Rgba {
     match origin {
         HeaderOrigin::User => theme::text::secondary(),
-        HeaderOrigin::Auth => theme::accent::base(),
+        HeaderOrigin::Auth => roles.ink_primary(),
         HeaderOrigin::Generated => theme::text::tertiary(),
     }
 }

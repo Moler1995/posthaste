@@ -55,6 +55,7 @@ fn auth_field_row(
     label: Key,
     selector: &'static str,
     input: Entity<TextInput>,
+    roles: theme::AccentRoles,
 ) -> gpui::AnyElement {
     div()
         .debug_selector(move || selector.to_owned())
@@ -72,7 +73,7 @@ fn auth_field_row(
                 .flex_none()
                 .w(px(140.))
                 .text_role(type_role::BODY)
-                .text_color(theme::text::primary())
+                .text_color(roles.ink_primary())
                 .child(i18n::t(label)),
         )
         .child(div().flex_1().min_w(px(0.)).child(input))
@@ -80,7 +81,10 @@ fn auth_field_row(
 }
 
 /// The API key destination row: a header name or a query parameter.
-fn auth_location_row(segments: [gpui::AnyElement; 2], accent: Rgba) -> gpui::AnyElement {
+fn auth_location_row(
+    segments: [gpui::AnyElement; 2],
+    roles: theme::AccentRoles,
+) -> gpui::AnyElement {
     div()
         .debug_selector(|| "auth-location".to_owned())
         .flex()
@@ -97,10 +101,10 @@ fn auth_location_row(segments: [gpui::AnyElement; 2], accent: Rgba) -> gpui::Any
                 .flex_none()
                 .w(px(140.))
                 .text_role(type_role::BODY)
-                .text_color(theme::text::primary())
+                .text_color(roles.ink_primary())
                 .child(i18n::t(Key::EditorAddTo)),
         )
-        .child(super::ui::segmented_control(false, accent).children(segments))
+        .child(super::ui::segmented_control(false, roles.accent()).children(segments))
         .into_any_element()
 }
 
@@ -110,14 +114,15 @@ impl RequestEditor {
         view: &AuthView<'_>,
         editor: &Entity<RequestEditor>,
     ) -> gpui::AnyElement {
-        let accent = view.accent;
+        let roles = theme::accent_roles(view.accent);
         let kind_segments = AuthKind::ALL.map(|kind| {
             let selected = view.kind == kind;
             let editor = editor.clone();
-            super::ui::segment(
+            super::ui::segment_with(
                 SharedString::from(format!("auth-kind-{}", kind.selector())),
                 i18n::t(kind.label()),
                 selected,
+                roles,
             )
             .debug_selector(move || kind.selector().to_owned())
             .on_click(move |_, window, cx| {
@@ -133,17 +138,20 @@ impl RequestEditor {
                 Key::AuthFieldToken,
                 "auth-token",
                 view.fields.token.clone(),
+                roles,
             )],
             AuthKind::Basic => vec![
                 auth_field_row(
                     Key::AuthFieldUsername,
                     "auth-username",
                     view.fields.username.clone(),
+                    roles,
                 ),
                 auth_field_row(
                     Key::AuthFieldPassword,
                     "auth-password",
                     view.fields.password.clone(),
+                    roles,
                 ),
             ],
             AuthKind::ApiKey => {
@@ -159,19 +167,34 @@ impl RequestEditor {
                                 ("auth-location-query", Key::AuthLocationQuery)
                             }
                         };
-                        super::ui::segment(SharedString::from(selector), i18n::t(label), selected)
-                            .debug_selector(move || selector.to_owned())
-                            .on_click(move |_, window, cx| {
-                                editor.update(cx, |editor, cx| {
-                                    editor.set_auth_location(location, window, cx);
-                                });
-                            })
-                            .into_any_element()
+                        super::ui::segment_with(
+                            SharedString::from(selector),
+                            i18n::t(label),
+                            selected,
+                            roles,
+                        )
+                        .debug_selector(move || selector.to_owned())
+                        .on_click(move |_, window, cx| {
+                            editor.update(cx, |editor, cx| {
+                                editor.set_auth_location(location, window, cx);
+                            });
+                        })
+                        .into_any_element()
                     });
                 vec![
-                    auth_field_row(Key::AuthFieldKey, "auth-key", view.fields.key.clone()),
-                    auth_field_row(Key::ColumnValue, "auth-value", view.fields.value.clone()),
-                    auth_location_row(location_segments, accent),
+                    auth_field_row(
+                        Key::AuthFieldKey,
+                        "auth-key",
+                        view.fields.key.clone(),
+                        roles,
+                    ),
+                    auth_field_row(
+                        Key::ColumnValue,
+                        "auth-value",
+                        view.fields.value.clone(),
+                        roles,
+                    ),
+                    auth_location_row(location_segments, roles),
                 ]
             }
         };
@@ -191,7 +214,9 @@ impl RequestEditor {
                     .flex()
                     .items_center()
                     .gap(space::S8)
-                    .child(super::ui::segmented_control(false, accent).children(kind_segments)),
+                    .child(
+                        super::ui::segmented_control(false, roles.accent()).children(kind_segments),
+                    ),
             )
             .child(match view.kind {
                 // With no credential the tab has nothing to edit, so the middle

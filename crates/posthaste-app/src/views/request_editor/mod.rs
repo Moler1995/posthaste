@@ -2733,13 +2733,17 @@ impl Render for RequestEditor {
         }
 
         // The pane gives the editor the height left under the section tabs;
-        // each tab scrolls its own body inside that height.
+        // each tab scrolls its own body inside that height. The root states the
+        // request's body ink so every field and the body editor inherit the
+        // method-tinted primary text instead of the neutral default.
+        let roles = theme::accent_roles(theme::protocol_accent(self.protocol, self.method));
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .gap_3()
+            .text_color(roles.ink_primary())
             .child(content)
     }
 }

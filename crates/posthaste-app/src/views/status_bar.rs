@@ -18,10 +18,11 @@ use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
 use crate::theme;
 
 pub(crate) fn render(app: &AppState) -> AnyElement {
-    let save = save_status(
-        app.workspace_save_indicator(),
-        theme::protocol_accent(app.draft_protocol(), app.draft_method()),
-    );
+    let roles = theme::accent_roles(theme::protocol_accent(
+        app.draft_protocol(),
+        app.draft_method(),
+    ));
+    let save = save_status(app.workspace_save_indicator(), roles);
     div()
         .debug_selector(|| "status-bar".to_owned())
         .flex_none()
@@ -31,7 +32,7 @@ pub(crate) fn render(app: &AppState) -> AnyElement {
         .gap(space::S12)
         .px(layout::GUTTER)
         .border_t_1()
-        .border_color(theme::border::subtle())
+        .border_color(roles.border_subtle())
         .bg(theme::surface::canvas())
         // The save sentence owns the free width; the cookie entry keeps its
         // natural size on the trailing edge.
@@ -43,24 +44,24 @@ pub(crate) fn render(app: &AppState) -> AnyElement {
                 .items_center()
                 .children(save),
         )
-        .child(cookies_button(app))
+        .child(cookies_button(app, roles))
         .into_any_element()
 }
 
 /// The save state, stated as a sentence rather than a workspace-prefixed one:
 /// the bar is already the workspace's status line.
-fn save_status(indicator: WorkspaceSaveIndicator, method_color: Rgba) -> Option<AnyElement> {
+fn save_status(indicator: WorkspaceSaveIndicator, roles: theme::AccentRoles) -> Option<AnyElement> {
     let (state, glyph, message, color) = match indicator {
         WorkspaceSaveIndicator::Idle => return None,
         WorkspaceSaveIndicator::Pending => (
             "pending",
-            mark(assets::ASTERISK, 10., method_color),
+            mark(assets::ASTERISK, 10., roles.accent()),
             i18n::t(Key::StatusUnsaved).to_owned(),
             theme::text::secondary(),
         ),
         WorkspaceSaveIndicator::Saved => (
             "saved",
-            dot(method_color),
+            dot(roles.accent()),
             i18n::t(Key::StatusSaved).to_owned(),
             theme::text::tertiary(),
         ),
@@ -104,7 +105,7 @@ fn save_status(indicator: WorkspaceSaveIndicator, method_color: Rgba) -> Option<
 
 /// The cookie jar's entry point: a quiet text button naming the stored count.
 /// It opens the jar's dialog, where the cookies are inspected and edited.
-fn cookies_button(app: &AppState) -> AnyElement {
+fn cookies_button(app: &AppState, roles: theme::AccentRoles) -> AnyElement {
     let count = app.cookie_count();
     let editor = app.request_editor().clone();
     div()
@@ -118,12 +119,8 @@ fn cookies_button(app: &AppState) -> AnyElement {
         .cursor_pointer()
         .text_role(type_role::META)
         .text_color(theme::text::secondary())
-        .hover(|style| {
-            style
-                .bg(theme::interaction::hover_wash())
-                .text_color(theme::text::primary())
-        })
-        .active(|style| style.bg(theme::interaction::pressed_wash()))
+        .hover(move |style| style.bg(roles.hover_wash()).text_color(roles.ink_primary()))
+        .active(move |style| style.bg(roles.pressed_wash()))
         .child(counted::cookie(count))
         .on_click(move |_, _, cx| {
             editor.update(cx, |editor, cx| editor.open_cookies(cx));

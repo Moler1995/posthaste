@@ -15857,4 +15857,31 @@ mod tests {
             "only the viewport and overdraw are constructed (built {built})"
         );
     }
+
+    /// The welcome screen describes no request, so its New collection and
+    /// Open workspace actions must keep the neutral secondary builder, while
+    /// New request keeps the draft method's hue.
+    #[test]
+    fn welcome_secondary_actions_stay_neutral() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views/welcome.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()));
+        let compact: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            compact.contains(r#"ui::secondary_button("welcome-open-workspace""#),
+            "Open workspace uses the neutral secondary builder"
+        );
+        assert!(
+            compact.contains(r#"ui::secondary_button("welcome-new-collection""#),
+            "New collection uses the neutral secondary builder"
+        );
+        assert!(
+            compact.contains(r#"ui::method_button( "welcome-new-request""#),
+            "New request keeps the draft method's hue"
+        );
+        assert!(
+            !compact.contains("secondary_button_with"),
+            "no welcome action resolves a request accent"
+        );
+    }
 }
