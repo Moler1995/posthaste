@@ -5,8 +5,8 @@ use std::cell::Cell;
 use async_channel::{Receiver, Sender, TrySendError};
 use bytes::Bytes;
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, Rgba, ScrollHandle, Task, WeakEntity, Window,
-    point, px,
+    AppContext as _, Context, Entity, FocusHandle, Pixels, Point, Rgba, ScrollHandle, Task,
+    WeakEntity, Window, point, px,
 };
 use posthaste_core::cookies::{CookieJar, has_manual_cookie_header};
 use posthaste_core::error::PosthasteError;
@@ -60,7 +60,7 @@ use crate::i18n::{self, Key, MessageKey, counted};
 use crate::metrics;
 use crate::overlay::OverlayKind;
 use crate::persistence::{Document, DocumentPayload, FlushOutcome, Persistence, WriteReport};
-use crate::shell_widgets::ShellWidgets;
+use crate::shell_widgets::{SavePickerCreateEdit, SavePickerCreateKind, ShellWidgets};
 use crate::theme::{self, Mode};
 use crate::views::AppShell;
 use crate::views::navigation::NavigationModel;
@@ -1585,6 +1585,9 @@ fn number_input(
     cx.new(move |cx| {
         TextInput::new(value, "0", cx)
             .with_accent(accent)
+            // A settings number is a form control, not a text surface: a
+            // right-click has no editing menu to offer.
+            .without_context_menu()
             .on_change(move |text, window, cx| {
                 if let Some(shell) = change_shell.upgrade() {
                     shell.update(cx, |shell, cx| {
@@ -3204,8 +3207,18 @@ impl AppState {
         self.new_workspace_location = new_workspace_default_location();
         let weak_submit = widgets.shell.clone();
         let weak_cancel = widgets.shell.clone();
+        let weak_overlay = widgets.shell.clone();
         let input = cx.new(|cx| {
             TextInput::new("", i18n::t(Key::PlaceholderWorkspaceName), cx)
+                // The dialog is a deferred layer; the shell paints the field's
+                // menu above it so the menu is not a deferred element inside
+                // the dialog's own deferred prepaint.
+                .host_variable_overlay()
+                .on_overlay_change(move |cx| {
+                    if let Some(shell) = weak_overlay.upgrade() {
+                        shell.update(cx, |_, cx| cx.notify());
+                    }
+                })
                 .on_submit(move |text, window, cx| {
                     if let Some(shell) = weak_submit.upgrade() {
                         shell.update(cx, |shell, cx| {
@@ -4437,6 +4450,25 @@ impl AppState {
         focus
     }
 
+    /// Opens the Collections blank-space menu at the already-clamped
+    /// `position` and returns its focus handle.
+    pub fn open_blank_menu(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
+        widgets.open_blank_menu(self, position, cx)
+    }
+
+    /// Closes an open blank-space menu. Clicks outside the menu use this.
+    pub fn close_blank_menu(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        if widgets.blank_menu_open() {
+            widgets.close_blank_menu();
+            cx.notify();
+        }
+    }
+
     /// Closes an open row menu. Clicks outside the menu use this.
     pub fn close_row_menu(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
         if widgets
@@ -5236,6 +5268,13 @@ impl AppState {
             return;
         };
         let ids = self.tabs[index + 1..].iter().map(|tab| tab.id).collect();
+        self.close_range(ids, cx, widgets);
+    }
+
+    /// Closes every open tab, with the same confirmation and ordering rules as
+    /// [`Self::close_other_tabs`]. The tab menu closes before the close runs.
+    pub fn close_all_tabs(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+        let ids = self.tabs.iter().map(|tab| tab.id).collect();
         self.close_range(ids, cx, widgets);
     }
 
@@ -6274,7 +6313,7 @@ impl AppState {
         }
         widgets.overlays.close_tab_menu();
         if widgets.save_picker_open() {
-            self.submit_save_picker(cx, widgets);
+            self.submit_save_picker(window, cx, widgets);
             return;
         }
         let has_target = self
@@ -6330,8 +6369,18 @@ impl AppState {
         let input = cx.new(|cx| {
             let submit_shell = shell.clone();
             let cancel_shell = shell.clone();
+            let overlay_shell = shell.clone();
             TextInput::new(name, i18n::t(Key::PlaceholderRequestName), cx)
                 .with_accent(accent)
+                // The dialog is a deferred layer; the shell paints the field's
+                // menu above it so the menu is not a deferred element inside
+                // the dialog's own deferred prepaint.
+                .host_variable_overlay()
+                .on_overlay_change(move |cx| {
+                    if let Some(shell) = overlay_shell.upgrade() {
+                        shell.update(cx, |_, cx| cx.notify());
+                    }
+                })
                 // The input already hands us its text. Re-reading the entity
                 // from inside its own update would panic.
                 .on_submit(move |text, _window, cx| {
@@ -6345,9 +6394,10 @@ impl AppState {
                     }
                 })
         });
-        let focus = input.read(cx).focus_handle();
-        window.focus(focus);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus);
         widgets.save_picker_name = Some(input);
+        widgets.save_picker_name_focus = Some(focus);
         cx.notify();
     }
 
@@ -6368,32 +6418,368 @@ impl AppState {
     }
 
     /// Closes the dialog without notifying, for callers that notify anyway.
+    ///
+    /// An unconfirmed creation is withdrawn first. The deletion is best effort:
+    /// if it fails the item stays in the workspace and the status bar carries
+    /// the reason, because a dialog that is closing has nowhere to show it.
     fn dismiss_save_picker(&mut self, widgets: &mut ShellWidgets) {
+        let _ = self.withdraw_save_picker_item(widgets);
         widgets.overlays.close(&OverlayKind::SavePicker(0));
         widgets.save_picker_name = None;
+        widgets.save_picker_name_focus = None;
+        widgets.save_picker_create = None;
+        widgets.save_picker_create_focus = None;
         self.save_picker_destination = None;
         self.save_picker_error = None;
     }
 
+    /// Deletes the save dialog's unconfirmed item, if any.
+    ///
+    /// Returns `false` when the workspace could not delete it; the editor is
+    /// then left in place, so a dialog that stays open can report the failure
+    /// and the user can still confirm or retry. A dismissal ignores the result.
+    fn withdraw_save_picker_item(&mut self, widgets: &mut ShellWidgets) -> bool {
+        let Some(edit) = widgets.save_picker_create.as_ref() else {
+            return true;
+        };
+        let deleted = match edit.kind {
+            SavePickerCreateKind::Collection => self.workspace.delete_collection(&edit.slug),
+            SavePickerCreateKind::Folder => match edit.folder_id {
+                Some(folder_id) => self.workspace.delete_folder(&edit.slug, folder_id),
+                None => false,
+            },
+        };
+        if deleted {
+            widgets.save_picker_create = None;
+            widgets.save_picker_create_focus = None;
+        }
+        deleted
+    }
+
     /// Highlights a destination in the save dialog without writing anything.
+    ///
+    /// Selecting a row while an inline editor is open is a click-away: the
+    /// unconfirmed item is withdrawn before the clicked row is selected. A
+    /// failed withdrawal keeps both the editor and the previous selection.
     pub fn select_save_destination(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
         slug: &str,
         folder_id: Option<FolderId>,
-    ) {
+        widgets: &mut ShellWidgets,
+    ) -> bool {
+        let had_editor = widgets.save_picker_create.is_some();
+        if !self.withdraw_save_picker_item(widgets) {
+            self.save_picker_error = Some(self.save_failure_reason());
+            if let Some(focus) = widgets.save_picker_create_focus.clone() {
+                window.focus(&focus);
+            }
+            cx.notify();
+            return false;
+        }
         self.save_picker_destination = Some(SaveDestination {
             slug: slug.to_owned(),
             folder_id,
         });
         self.save_picker_error = None;
+        if had_editor && let Some(focus) = widgets.save_picker_name_focus.clone() {
+            window.focus(&focus);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Creates a default-named collection from the open save dialog, selects
+    /// it as the destination, and opens its inline name editor with the text
+    /// selected.
+    ///
+    /// The collection is provisional until the editor is confirmed: every other
+    /// exit withdraws it. Creation goes through the workspace directly, not
+    /// [`Self::create_collection`], so it neither moves the sidebar selection
+    /// nor starts the sidebar's rename; confirmation reveals it instead. A
+    /// failed create repeats the status bar's reason in the dialog and leaves
+    /// the destination unchanged.
+    pub fn create_save_picker_collection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        if widgets.save_picker_create.is_some() {
+            return;
+        }
+        let previous = self.save_picker_destination.clone();
+        let name = self.workspace.default_collection_name();
+        let Some(collection) = self.workspace.create_collection(&name) else {
+            self.save_picker_error = Some(self.save_failure_reason());
+            cx.notify();
+            return;
+        };
+        let slug = collection.id;
+        self.save_picker_destination = Some(SaveDestination {
+            slug: slug.clone(),
+            folder_id: None,
+        });
+        self.save_picker_error = None;
+        self.begin_save_picker_create(
+            window,
+            cx,
+            widgets,
+            SavePickerCreateKind::Collection,
+            slug,
+            None,
+            name,
+            previous,
+        );
+    }
+
+    /// Creates a default-named folder under the selected destination and opens
+    /// its inline name editor with the text selected, mirroring the collection
+    /// action. The new-folder action is unavailable without a destination, so
+    /// a missing one here is treated as a stale call and does nothing.
+    pub fn create_save_picker_folder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        if widgets.save_picker_create.is_some() {
+            return;
+        }
+        let Some(previous) = self.save_picker_destination.clone() else {
+            return;
+        };
+        let name = self
+            .workspace
+            .default_folder_name(&previous.slug, previous.folder_id);
+        let Some(folder) = self
+            .workspace
+            .create_folder(&previous.slug, previous.folder_id, &name)
+        else {
+            self.save_picker_error = Some(self.save_failure_reason());
+            cx.notify();
+            return;
+        };
+        self.save_picker_destination = Some(SaveDestination {
+            slug: previous.slug.clone(),
+            folder_id: Some(folder.id),
+        });
+        self.save_picker_error = None;
+        self.begin_save_picker_create(
+            window,
+            cx,
+            widgets,
+            SavePickerCreateKind::Folder,
+            previous.slug.clone(),
+            Some(folder.id),
+            name,
+            Some(previous),
+        );
+    }
+
+    /// Builds the save dialog's inline name editor and stores it with the
+    /// item's identity and the destination to restore on withdrawal.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_save_picker_create(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+        kind: SavePickerCreateKind,
+        slug: String,
+        folder_id: Option<FolderId>,
+        name: String,
+        previous_destination: Option<SaveDestination>,
+    ) {
+        let shell = widgets.shell.clone();
+        let accent = crate::theme::protocol_accent(self.draft_protocol(), self.draft_method());
+        let input = cx.new(|cx| {
+            let submit_shell = shell.clone();
+            let overlay_shell = shell.clone();
+            let cancel_shell = shell;
+            TextInput::new(name, i18n::t(Key::PlaceholderName), cx)
+                .with_accent(accent)
+                // The dialog is a deferred layer; the shell paints the field's
+                // menu above it so the menu is not a deferred element inside
+                // the dialog's own deferred prepaint.
+                .host_variable_overlay()
+                .on_overlay_change(move |cx| {
+                    if let Some(shell) = overlay_shell.upgrade() {
+                        shell.update(cx, |_, cx| cx.notify());
+                    }
+                })
+                .on_submit(move |text, window, cx| {
+                    if let Some(shell) = submit_shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            shell.commit_save_picker_create(&text, window, cx);
+                        });
+                    }
+                })
+                .on_cancel(move |window, cx| {
+                    if let Some(shell) = cancel_shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            shell.cancel_save_picker_create(window, cx);
+                        });
+                    }
+                })
+        });
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus);
+        widgets.save_picker_create = Some(SavePickerCreateEdit {
+            kind,
+            slug,
+            folder_id,
+            previous_destination,
+            input,
+            focus: focus.clone(),
+        });
+        widgets.save_picker_create_focus = Some(focus);
         cx.notify();
     }
 
-    /// Confirms the open save dialog: reads the name field, requires a
-    /// destination, and saves. Save, Enter, and a repeated Ctrl+S all land
-    /// here, so they cannot disagree about what confirmation does.
-    pub fn submit_save_picker(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
+    /// Applies the save dialog's inline name to the item being created.
+    ///
+    /// A collection goes through the workspace rename, which may move its slug
+    /// and directory; a folder goes through the folder rename. The editor runs
+    /// inside the field's own submit handler, so it focuses the cached handles
+    /// rather than reading either input entity. A rejected name copies the
+    /// workspace's reason into the dialog and keeps the editor focused.
+    /// Confirmation makes the item permanent, reveals it in the sidebar, closes
+    /// the editor, and returns the keyboard to the request-name field.
+    pub fn commit_save_picker_create(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        let Some((kind, slug, folder_id)) = widgets
+            .save_picker_create
+            .as_ref()
+            .map(|edit| (edit.kind, edit.slug.clone(), edit.folder_id))
+        else {
+            return;
+        };
+        let confirmed = match kind {
+            SavePickerCreateKind::Collection => {
+                match self.workspace.rename_collection(&slug, name) {
+                    Some(new_slug) => {
+                        self.replace_collection_slug(&slug, &new_slug);
+                        self.collections_collapsed = false;
+                        self.expand_collection(&new_slug);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            SavePickerCreateKind::Folder => {
+                let Some(folder_id) = folder_id else {
+                    return;
+                };
+                if self.workspace.rename_folder(&slug, folder_id, name) {
+                    self.collections_collapsed = false;
+                    self.expand_collection(&slug);
+                    self.expand_folder_chain(&slug, folder_id);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if confirmed {
+            widgets.save_picker_create = None;
+            widgets.save_picker_create_focus = None;
+            self.save_picker_error = None;
+            if let Some(focus) = widgets.save_picker_name_focus.clone() {
+                window.focus(&focus);
+            }
+        } else {
+            // A storage failure may reject without setting a name error.
+            self.save_picker_error = self
+                .workspace
+                .rename_error
+                .clone()
+                .or_else(|| Some(self.save_failure_reason()));
+            // The editor stays open, so it owns the focus handle to restore.
+            if let Some(focus) = widgets
+                .save_picker_create
+                .as_ref()
+                .map(|edit| edit.focus.clone())
+            {
+                window.focus(&focus);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Withdraws the save dialog's unconfirmed item and restores the
+    /// destination selected before it was created.
+    ///
+    /// Escape in the editor and a click on the request-name field land here. A
+    /// failed delete keeps the item and its editor, reports the workspace's
+    /// reason, and keeps the keyboard in the editor.
+    pub fn cancel_save_picker_create(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        if widgets.save_picker_create.is_none() {
+            return;
+        }
+        let previous = widgets
+            .save_picker_create
+            .as_ref()
+            .and_then(|edit| edit.previous_destination.clone());
+        if !self.withdraw_save_picker_item(widgets) {
+            self.save_picker_error = Some(self.save_failure_reason());
+            if let Some(focus) = widgets.save_picker_create_focus.clone() {
+                window.focus(&focus);
+            }
+            cx.notify();
+            return;
+        }
+        self.save_picker_destination = previous;
+        self.save_picker_error = None;
+        if let Some(focus) = widgets.save_picker_name_focus.clone() {
+            window.focus(&focus);
+        }
+        cx.notify();
+    }
+
+    /// The save-failure reason the status line reports, wrapped for the save
+    /// dialog's own error line.
+    fn save_failure_reason(&self) -> String {
+        match &self.workspace.save_status {
+            SaveStatus::Failed(message) => i18n::msg(MessageKey::StatusSaveFailed, &[message]),
+            _ => i18n::msg(MessageKey::SavePickerWriteFailed, &[]),
+        }
+    }
+
+    /// Confirms the open save dialog: commits an open create editor first,
+    /// reads the name field, requires a destination, and saves. Save, Enter,
+    /// and a repeated Ctrl+S all land here, so they cannot disagree about what
+    /// confirmation does.
+    pub fn submit_save_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        if widgets.save_picker_create.is_some() {
+            // This runs on the Save handler, not inside the editor's own
+            // update, so reading the entity here is safe.
+            let name = widgets
+                .save_picker_create
+                .as_ref()
+                .map(|edit| edit.input.read(cx).content().to_owned())
+                .unwrap_or_default();
+            self.commit_save_picker_create(&name, window, cx, widgets);
+            if widgets.save_picker_create.is_some() {
+                return;
+            }
+        }
         let name = widgets
             .save_picker_name
             .as_ref()
@@ -6484,10 +6870,7 @@ impl AppState {
         if !self.workspace.save_new_request(slug, folder_id, &draft) {
             // The dialog is the only surface the modal backdrop does not cover,
             // so the reason the status bar would show is repeated here.
-            self.save_picker_error = Some(match &self.workspace.save_status {
-                SaveStatus::Failed(message) => i18n::msg(MessageKey::StatusSaveFailed, &[message]),
-                _ => i18n::msg(MessageKey::SavePickerWriteFailed, &[]),
-            });
+            self.save_picker_error = Some(self.save_failure_reason());
             self.tabs[index].save_state = save_state_for(&self.workspace.save_status, false);
             self.schedule_session_write(cx);
             cx.notify();
@@ -11276,7 +11659,11 @@ mod tests {
                 state.activate_tab(1, cx, &mut widgets);
             });
         });
-        cx.update(|app| state.update(app, |state, cx| state.submit_save_picker(cx, &mut widgets)));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| {
+                state.submit_save_picker(window, cx, &mut widgets)
+            })
+        });
 
         cx.update(|app| {
             let state = state.read(app);
@@ -11320,7 +11707,7 @@ mod tests {
                 state.open_save_picker(window, cx, &mut widgets);
                 state.tabs.pop();
                 state.active = 0;
-                state.submit_save_picker(cx, &mut widgets);
+                state.submit_save_picker(window, cx, &mut widgets);
             });
         });
         cx.update(|app| {
@@ -16254,9 +16641,9 @@ mod tests {
         });
 
         // Clicking a row only moves the highlight.
-        cx.update(|app| {
+        window_cx.update(|window, app| {
             state.update(app, |state, cx| {
-                state.select_save_destination(cx, &slug, Some(auth));
+                state.select_save_destination(window, cx, &slug, Some(auth), &mut widgets);
             });
         });
         cx.update(|app| {
@@ -16278,7 +16665,11 @@ mod tests {
             let input = widgets.save_picker_name().expect("name field").clone();
             input.update(app, |input, _| input.set_content_quiet("   "));
         });
-        cx.update(|app| state.update(app, |state, cx| state.submit_save_picker(cx, &mut widgets)));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| {
+                state.submit_save_picker(window, cx, &mut widgets)
+            })
+        });
         cx.update(|app| {
             let state = state.read(app);
             assert!(widgets.save_picker_open());
@@ -16309,6 +16700,101 @@ mod tests {
             .expect("stored request exists");
         assert_eq!(stored.name(), "Sign in");
         assert_eq!(stored.folder_id(), Some(auth));
+    }
+
+    /// Every way the dialog closes must drop the inline create editor, so a
+    /// later dialog cannot render a field belonging to a dismissed one.
+    /// Dismissals withdraw an unconfirmed item; a confirmed one survives.
+    #[gpui::test]
+    async fn every_save_picker_dismissal_clears_its_create_editor(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let mut widgets = cx.test_widgets(&state);
+        let mut window_cx = test_window_cx(&state, &mut *cx);
+
+        // Cancel closes the dialog through `close_save_picker`.
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets))
+        });
+        assert!(cx.update(|_| widgets.save_picker_open()));
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| {
+                state.create_save_picker_collection(window, cx, &mut widgets)
+            })
+        });
+        assert!(cx.update(|_| widgets.save_picker_create().is_some()));
+        cx.update(|app| state.update(app, |state, cx| state.close_save_picker(cx, &mut widgets)));
+        assert!(cx.update(|_| widgets.save_picker_create().is_none()));
+        assert!(cx.update(|_| widgets.save_picker_name_focus.is_none()));
+        assert!(cx.update(|_| widgets.save_picker_create_focus.is_none()));
+        assert!(
+            cx.update(|app| state.read(app).workspace().collections.is_empty()),
+            "Cancel withdraws the unconfirmed collection"
+        );
+
+        // Closing the tab the dialog targeted goes through
+        // `close_save_picker_for_tab`.
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets))
+        });
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| {
+                state.create_save_picker_collection(window, cx, &mut widgets)
+            })
+        });
+        let tab_id = cx.update(|app| state.read(app).active_tab().id);
+        assert!(cx.update(|_| widgets.save_picker_create().is_some()));
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.close_save_picker_for_tab(tab_id, &mut widgets)
+            })
+        });
+        assert!(cx.update(|_| widgets.save_picker_create().is_none()));
+        assert!(!cx.update(|_| widgets.save_picker_open()));
+        assert!(
+            cx.update(|app| state.read(app).workspace().collections.is_empty()),
+            "closing the targeted tab withdraws the unconfirmed collection"
+        );
+
+        // A successful save confirms the open editor first, then closes the
+        // dialog through `save_tab_draft_to`; the confirmed collection stays.
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| state.save_now(window, cx, &mut widgets))
+        });
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| {
+                state.create_save_picker_collection(window, cx, &mut widgets)
+            })
+        });
+        let slug = cx.update(|app| {
+            state
+                .read(app)
+                .save_picker_destination()
+                .cloned()
+                .expect("the created collection is the destination")
+                .slug
+        });
+        window_cx.update(|window, app| {
+            state.update(app, |state, cx| {
+                state.submit_save_picker(window, cx, &mut widgets)
+            })
+        });
+        assert!(!cx.update(|_| widgets.save_picker_open()));
+        assert!(cx.update(|_| widgets.save_picker_create().is_none()));
+        assert!(cx.update(|_| widgets.save_picker_name_focus.is_none()));
+        assert!(cx.update(|_| widgets.save_picker_create_focus.is_none()));
+        cx.update(|app| {
+            let state = state.read(app);
+            assert!(
+                state.workspace().collection(&slug).is_some(),
+                "Save commits the new collection before writing"
+            );
+            assert_eq!(state.save_state(), &RequestSaveState::Clean);
+        });
     }
 
     #[gpui::test]

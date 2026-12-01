@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Render, Rgba,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, actions,
-    div, point, px, svg,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    WeakEntity, Window, actions, div, point, px, svg,
 };
 use posthaste_core::cookies::{
     CookieInfo, CookieJar, PersistenceState, cookie_url, draft_url, has_manual_cookie_header,
@@ -99,6 +99,53 @@ impl RowKind {
             Self::Multipart => "multipart",
         }
     }
+}
+
+/// What the key/value table menu acts on: one editable row, or the table's
+/// blank surface (its column header, generated rows, add action, or empty
+/// space), which offers the add actions instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableMenuTarget {
+    Row { kind: RowKind, id: u64 },
+    Blank { kind: RowKind },
+}
+
+impl TableMenuTarget {
+    /// The table this menu belongs to.
+    fn kind(self) -> RowKind {
+        match self {
+            Self::Row { kind, .. } | Self::Blank { kind } => kind,
+        }
+    }
+}
+
+/// The open table menu: its clamped window-space top-left and its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TableMenuState {
+    pub(crate) position: Point<Pixels>,
+    pub(crate) target: TableMenuTarget,
+}
+
+/// The cookie row's context menu actions, in painted order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CookieMenuAction {
+    CopyName,
+    CopyValue,
+    Delete,
+}
+
+/// The open cookie row menu: its clamped window-space top-left, the cookie's
+/// identity, the name and value the table displayed when it opened, and the
+/// focus handle that lets `Escape` close it.
+#[derive(Clone)]
+struct CookieMenuState {
+    position: Point<Pixels>,
+    domain: String,
+    path: String,
+    name: String,
+    display_name: String,
+    display_value: String,
+    focus: FocusHandle,
 }
 
 /// The six body variants exposed as tabs.
@@ -455,6 +502,14 @@ pub struct RequestEditor {
     cookies_scroll: ScrollHandle,
     /// Whether the command bar's transport/method dropdown is open.
     method_menu_open: bool,
+    /// The open key/value table menu. The shell mirrors it into the overlay
+    /// host, which gives it the one-capturing-surface rule.
+    table_menu: Option<TableMenuState>,
+    /// Focus for the table menu panel, so `Escape` closes it.
+    table_menu_focus: FocusHandle,
+    /// The open cookie row menu inside the jar dialog. It lives here rather
+    /// than in the overlay host because only the dialog can paint it.
+    cookie_menu: Option<CookieMenuState>,
     header_rows: Vec<Row>,
     query_rows: Vec<Row>,
     form_rows: Vec<Row>,
@@ -729,6 +784,7 @@ impl RequestEditor {
         let cookie_fields = Self::build_cookie_fields(cx, accent);
         let cookies_clear_focus = cx.focus_handle();
         let cookies_focus = cx.focus_handle();
+        let table_menu_focus = cx.focus_handle();
         let script_focus = cx.focus_handle();
         let script_view = cx.new(|cx| ScriptPreview::new(script_editor, cx));
 
@@ -773,6 +829,9 @@ impl RequestEditor {
             tab_scroll: ScrollHandle::new(),
             cookies_scroll: ScrollHandle::new(),
             method_menu_open: false,
+            table_menu: None,
+            table_menu_focus,
+            cookie_menu: None,
             header_rows: Vec::new(),
             query_rows: Vec::new(),
             form_rows: Vec::new(),
@@ -1095,11 +1154,25 @@ impl RequestEditor {
     /// The overlay owned by a focused template field, by a field whose
     /// assignment card is open, or by the field under the pointer. The shell
     /// mounts the returned card at the app root so pane clipping cannot cut it
-    /// off.
+    /// off. An open editing menu comes before any assist card: right-clicking
+    /// dismisses the card and opens the menu in its place.
     pub(crate) fn variable_overlay(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        let body = self.body_input.read(cx);
+        if body.has_context_menu()
+            && let Some(overlay) = body.context_menu_overlay(self.body_input.clone())
+        {
+            return Some(overlay);
+        }
+        for field in self.template_inputs() {
+            let input = field.read(cx);
+            if input.has_context_menu()
+                && let Some(overlay) = input.context_menu_overlay(field.clone())
+            {
+                return Some(overlay);
+            }
+        }
         // A card opened by typing or clicking wins over a hover card: the
         // pointer can rest on one field while the user works in another.
-        let body = self.body_input.read(cx);
         if body.has_variable_overlay()
             && (body.has_variable_assignment() || body.focus_handle().is_focused(window))
             && let Some(overlay) = body.variable_overlay(self.body_input.clone(), window)
@@ -1167,6 +1240,8 @@ impl RequestEditor {
         self.reveal_errors = false;
         // The previous draft's resolution says nothing about this one.
         self.resolved_url = None;
+        // The menu targets a row from the draft being replaced.
+        self.table_menu = None;
 
         // The field shows the rows as a query, not the stored base URL alone.
         let url = join_url_query(&spec.url, &spec.query);
@@ -1377,6 +1452,8 @@ impl RequestEditor {
         self.tab = tab;
         self.reset_tab_scroll();
         self.method_menu_open = false;
+        // The menu targets a table on the tab being left.
+        self.table_menu = None;
         self.cookies_clear_open = false;
         self.emit_overlay_change(cx);
         cx.notify();
@@ -1398,6 +1475,8 @@ impl RequestEditor {
     /// path fields start from the request the form describes now.
     pub(crate) fn open_cookies(&mut self, cx: &mut Context<Self>) {
         self.method_menu_open = false;
+        self.table_menu = None;
+        self.cookie_menu = None;
         self.reset_cookie_form(cx);
         self.cookies_open = true;
         self.cookies_focus_pending = true;
@@ -1422,6 +1501,7 @@ impl RequestEditor {
             self.cookies_add_focus_pending = false;
             self.cookies_selection = None;
             self.cookies_selecting = false;
+            self.cookie_menu = None;
             if self.script_preview.is_some() {
                 self.script_focus_pending = true;
             }
@@ -1572,8 +1652,48 @@ impl RequestEditor {
         Some(lines.join("\n"))
     }
 
+    /// Whether the key/value table menu is open. The shell mirrors this into
+    /// the overlay host, so the menu takes part in the one-menu rule.
+    pub(crate) fn table_menu_open(&self) -> bool {
+        self.table_menu.is_some()
+    }
+
+    /// The open table menu's position and target.
+    #[cfg(test)]
+    pub(crate) fn table_menu_state(&self) -> Option<TableMenuState> {
+        self.table_menu
+    }
+
+    /// Opens the table menu at an already-clamped `position` and gives it
+    /// keyboard focus, so `Escape` can close it. Opening it dismisses the
+    /// method dropdown: at most one context menu is open.
+    pub(crate) fn open_table_menu(
+        &mut self,
+        target: TableMenuTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.method_menu_open = false;
+        self.table_menu = Some(TableMenuState { position, target });
+        window.focus(&self.table_menu_focus);
+        self.emit_overlay_change(cx);
+        cx.notify();
+    }
+
+    /// Closes the table menu without touching any row.
+    pub(crate) fn close_table_menu(&mut self, cx: &mut Context<Self>) {
+        if self.table_menu.is_some() {
+            self.table_menu = None;
+            self.emit_overlay_change(cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn toggle_method_menu(&mut self, cx: &mut Context<Self>) {
         self.method_menu_open = !self.method_menu_open;
+        // The dropdown and the table menu never share the window.
+        self.table_menu = None;
         self.emit_overlay_change(cx);
         cx.notify();
     }
@@ -1882,14 +2002,8 @@ impl RequestEditor {
     ) -> u64 {
         let mut row = self.make_row(RowKind::Multipart, String::new(), String::new(), true, cx);
         row.file = file;
-        let id = row.id;
-        let key_focus = row.key.read(cx).focus_handle().clone();
-        self.multipart_rows.push(row);
-        self.refresh_validation();
-        self.emit_rows(RowKind::Multipart, window, cx);
-        window.focus(&key_focus);
-        cx.notify();
-        id
+        let index = self.multipart_rows.len();
+        self.insert_row_at(RowKind::Multipart, index, row, window, cx)
     }
 
     /// Writes a row's value cell without going through its change callback, so
@@ -1912,21 +2026,79 @@ impl RequestEditor {
         cx.notify();
     }
 
-    pub fn add_row(&mut self, kind: RowKind, window: &mut Window, cx: &mut Context<Self>) -> u64 {
-        let row = self.make_row(kind, String::new(), String::new(), true, cx);
+    /// Splices a prepared row into `kind` at `index`, projects the Query URL,
+    /// refreshes validation, reports the rows, and puts the caret in the new
+    /// key cell. Adding and duplicating share this so the two cannot drift.
+    fn insert_row_at(
+        &mut self,
+        kind: RowKind,
+        index: usize,
+        row: Row,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let id = row.id;
         let key_focus = row.key.read(cx).focus_handle().clone();
-        self.rows_mut(kind).push(row);
+        let rows = self.rows_mut(kind);
+        let index = index.min(rows.len());
+        rows.insert(index, row);
         if kind == RowKind::Query {
             self.project_url(window, cx);
         }
         self.refresh_validation();
         self.emit_rows(kind, window, cx);
-        // Adding a row is always followed by naming it, so the caret lands in
-        // the new key cell instead of leaving the empty row behind the keyboard.
+        // A new row is always followed by naming it, so the caret lands in the
+        // new key cell instead of leaving the empty row behind the keyboard.
         window.focus(&key_focus);
         cx.notify();
         id
+    }
+
+    pub fn add_row(&mut self, kind: RowKind, window: &mut Window, cx: &mut Context<Self>) -> u64 {
+        let row = self.make_row(kind, String::new(), String::new(), true, cx);
+        let index = self.rows(kind).len();
+        self.insert_row_at(kind, index, row, window, cx)
+    }
+
+    /// Copies the row `id` into a fresh row directly below it. The copy carries
+    /// the key, value, enabled state, and part kind (a Multipart file keeps its
+    /// path) but has its own identity and cells, so editing it leaves the source
+    /// untouched. A stale id changes nothing.
+    pub fn duplicate_row(
+        &mut self,
+        kind: RowKind,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let index = self.rows(kind).iter().position(|row| row.id == id)?;
+        let (key_text, value_text, enabled, file) = {
+            let source = &self.rows(kind)[index];
+            (
+                source.key_text.clone(),
+                source.value_text.clone(),
+                source.enabled,
+                source.file,
+            )
+        };
+        let mut row = self.make_row(kind, key_text, value_text, enabled, cx);
+        row.file = file;
+        Some(self.insert_row_at(kind, index + 1, row, window, cx))
+    }
+
+    /// Inserts an empty enabled row directly below `id`. A Multipart insert is
+    /// a text field; a file part is added from the blank menu. A stale id
+    /// changes nothing.
+    pub fn insert_row_below(
+        &mut self,
+        kind: RowKind,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let index = self.rows(kind).iter().position(|row| row.id == id)?;
+        let row = self.make_row(kind, String::new(), String::new(), true, cx);
+        Some(self.insert_row_at(kind, index + 1, row, window, cx))
     }
 
     pub fn remove_row(
@@ -2688,6 +2860,7 @@ impl Render for RequestEditor {
                 tab_scroll_region(
                     editor.clone(),
                     &self.tab_scroll,
+                    Some(RowKind::Query),
                     self.render_table(&view, &editor, window, cx),
                 )
                 .into_any_element()
@@ -2697,14 +2870,20 @@ impl Render for RequestEditor {
                 tab_scroll_region(
                     editor.clone(),
                     &self.tab_scroll,
+                    Some(RowKind::Header),
                     self.render_table(&view, &editor, window, cx),
                 )
                 .into_any_element()
             }
             RequestTab::Options => {
                 let view = OptionsView::build(self, generation);
-                tab_scroll_region(editor.clone(), &self.tab_scroll, self.render_options(&view))
-                    .into_any_element()
+                tab_scroll_region(
+                    editor.clone(),
+                    &self.tab_scroll,
+                    None,
+                    self.render_options(&view),
+                )
+                .into_any_element()
             }
         };
 
@@ -2745,6 +2924,7 @@ impl Render for RequestEditor {
             .gap_3()
             .text_color(roles.ink_primary())
             .child(content)
+            .children(self.render_table_menu(editor.downgrade()))
     }
 }
 
@@ -2754,9 +2934,15 @@ impl Render for RequestEditor {
 /// is what keeps the command row and the section tabs still while a long table
 /// moves under them. The wrapper overlays the shared vertical bar on the
 /// region's trailing edge.
+///
+/// `blank_menu` names the table whose blank surface this region is: a right
+/// press that reaches the region (the column header, generated rows, the add
+/// action, or empty space) opens that table's add menu. Editable rows stop the
+/// press at the row, so this hook never sees one.
 fn tab_scroll_region(
     editor: Entity<RequestEditor>,
     scroll: &ScrollHandle,
+    blank_menu: Option<RowKind>,
     content: impl IntoElement,
 ) -> Div {
     let scroller = div()
@@ -2766,6 +2952,23 @@ fn tab_scroll_region(
         .overflow_y_scroll()
         .track_scroll(scroll)
         .child(content);
+    let scroller = if let Some(kind) = blank_menu {
+        let menu_editor = editor.clone();
+        scroller.on_mouse_down(
+            MouseButton::Right,
+            move |event: &MouseDownEvent, window, cx| {
+                if window.default_prevented() {
+                    return;
+                }
+                cx.stop_propagation();
+                menu_editor.update(cx, |editor, cx| {
+                    editor.open_blank_table_menu(kind, event.position, window, cx);
+                });
+            },
+        )
+    } else {
+        scroller
+    };
     scroll_frame(
         editor,
         "request-tab-scrollbar",
@@ -3378,5 +3581,80 @@ mod tests {
                 assert_eq!(editor.script_view().read(app).format(), format);
             });
         }
+    }
+
+    #[gpui::test]
+    async fn the_table_menu_and_the_method_menu_replace_each_other(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        let target = TableMenuTarget::Blank {
+            kind: RowKind::Query,
+        };
+        let position = point(px(10.), px(20.));
+
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.toggle_method_menu(cx);
+                assert!(editor.method_menu_open());
+                editor.open_table_menu(target, position, window, cx);
+                assert!(editor.table_menu_open());
+                assert!(
+                    !editor.method_menu_open(),
+                    "the table menu closes the method dropdown"
+                );
+                assert_eq!(
+                    editor.table_menu_state(),
+                    Some(TableMenuState { position, target })
+                );
+            });
+        });
+
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                editor.toggle_method_menu(cx);
+                assert!(editor.method_menu_open());
+                assert!(
+                    !editor.table_menu_open(),
+                    "the method dropdown closes the table menu"
+                );
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn switching_tabs_or_loading_a_request_closes_the_table_menu(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = editor_view(cx);
+        let target = TableMenuTarget::Blank {
+            kind: RowKind::Query,
+        };
+
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.open_table_menu(target, point(px(10.), px(10.)), window, cx)
+            });
+        });
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| editor.set_tab(RequestTab::Headers, cx))
+        });
+        assert!(
+            cx.update(|_, app| !editor.read(app).table_menu_open()),
+            "switching tabs closes the menu"
+        );
+
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.open_table_menu(target, point(px(10.), px(10.)), window, cx)
+            });
+        });
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                editor.load(&RequestSpec::new("Other"), cx)
+            })
+        });
+        assert!(
+            cx.update(|_, app| !editor.read(app).table_menu_open()),
+            "loading another request closes the menu"
+        );
     }
 }

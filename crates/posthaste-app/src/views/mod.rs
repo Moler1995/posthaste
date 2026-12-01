@@ -3,6 +3,7 @@
 #[cfg(target_os = "windows")]
 mod caption;
 mod code_lines;
+pub(crate) mod context_menu;
 mod cookie_selection;
 #[cfg(test)]
 mod editor_suite;
@@ -524,9 +525,67 @@ impl AppShell {
         cx.notify();
     }
 
-    pub(crate) fn submit_save_picker(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit_save_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.with_state(cx, |state, cx, widgets| {
-            state.submit_save_picker(cx, widgets)
+            state.submit_save_picker(window, cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn create_save_picker_collection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.create_save_picker_collection(window, cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn create_save_picker_folder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.create_save_picker_folder(window, cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_save_picker_create(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.commit_save_picker_create(name, window, cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_save_picker_create(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.cancel_save_picker_create(window, cx, widgets)
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_save_destination(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        slug: &str,
+        folder_id: Option<FolderId>,
+    ) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.select_save_destination(window, cx, slug, folder_id, widgets)
         });
         cx.notify();
     }
@@ -665,6 +724,76 @@ impl AppShell {
         self.with_state(cx, |state, cx, widgets| state.close_row_menu(cx, widgets));
     }
 
+    pub(crate) fn open_blank_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_blank_menu(position, cx, widgets)
+        })
+    }
+
+    pub(crate) fn close_blank_menu(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.close_blank_menu(cx, widgets));
+    }
+
+    /// Opens a history row's menu at the already-clamped `position` and returns
+    /// its focus handle, so the caller can focus it and let `Escape` reach it.
+    pub(crate) fn open_history_menu(
+        &mut self,
+        id: HistoryId,
+        url: String,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.with_state(cx, |state, cx, widgets| {
+            widgets.open_history_menu(state, position, id, url, cx)
+        })
+    }
+
+    /// Closes an open history row menu. Clicks outside the menu use this.
+    pub(crate) fn close_history_menu(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |_state, cx, widgets| {
+            if widgets.close_history_menu() {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Opens the welcome screen's Recent row menu at the already-clamped
+    /// `position` and returns its focus handle, so the caller can focus it and
+    /// let `Escape` reach it.
+    pub(crate) fn open_welcome_menu(
+        &mut self,
+        target: RequestId,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.with_state(cx, |state, cx, widgets| {
+            widgets.open_welcome_menu(state, position, target, cx)
+        })
+    }
+
+    /// Closes an open welcome screen menu. Clicks outside the menu use this.
+    pub(crate) fn close_welcome_menu(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |_state, cx, widgets| {
+            if widgets.close_welcome_menu() {
+                cx.notify();
+            }
+        });
+    }
+
+    pub(crate) fn clear_sidebar_search(&mut self, cx: &mut Context<Self>) {
+        self.widgets
+            .sidebar_search
+            .clone()
+            .update(cx, |input, cx| input.set_content_from_view("", cx));
+        self.with_state(cx, |state, cx, _| {
+            state.set_sidebar_filter(String::new(), cx)
+        });
+    }
+
     pub(crate) fn toggle_collections_menu(
         &mut self,
         cx: &mut Context<Self>,
@@ -747,6 +876,10 @@ impl AppShell {
         self.with_state(cx, |state, cx, widgets| {
             state.close_tabs_to_the_right(keep, cx, widgets)
         });
+    }
+
+    pub(crate) fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| state.close_all_tabs(cx, widgets));
     }
 
     pub(crate) fn confirm_close(&mut self, cx: &mut Context<Self>) {
@@ -1336,6 +1469,16 @@ impl Render for AppShell {
             cx,
             active_editor.clone(),
         ))
+        // A dialog is a deferred draw, and gpui forbids deferring another draw
+        // inside one. Dialog fields hand their editing menus here, where the
+        // shell paints them above every dialog, and the Cookies dialog hands
+        // its row menu here for the same reason.
+        .children(
+            active_editor
+                .read(cx)
+                .render_cookie_menu(active_editor.downgrade()),
+        )
+        .children(dialog_text_field_menus(&self.widgets, cx))
     }
 }
 
@@ -1376,12 +1519,9 @@ fn window_overlays(
                 OverlayKind::Variables => {
                     sidebar::variables_popover(state.clone(), widgets, shell.clone(), app, window)
                 }
-                OverlayKind::SavePicker(_) => Some(request_pane::save_picker_modal(
-                    state.clone(),
-                    widgets,
-                    shell.clone(),
-                    app,
-                )),
+                OverlayKind::SavePicker(_) => {
+                    Some(request_pane::save_picker_modal(widgets, shell.clone(), app))
+                }
                 OverlayKind::ExportConfirm(_) => {
                     Some(sidebar::export_confirm_modal(widgets, shell.clone(), app))
                 }
@@ -1396,6 +1536,8 @@ fn window_overlays(
                     shell.clone(),
                     app,
                 )),
+                OverlayKind::HistoryMenu(_) => history_menu_overlay(widgets, shell.downgrade()),
+                OverlayKind::WelcomeMenu(_) => welcome_menu_overlay(widgets, shell.downgrade()),
                 OverlayKind::CloseConfirm(_) => Some(tab_strip::close_confirmation_modal(
                     widgets,
                     shell.clone(),
@@ -1418,6 +1560,252 @@ fn window_overlays(
         }
     }
     elements
+}
+
+/// The history row menu's actions: Open, Copy URL, a separator, Delete Entry.
+///
+/// `url` was captured when the menu opened. Every action closes the menu
+/// first; Open then selects the entry, Copy URL writes the captured text, and
+/// Delete Entry resolves the id at action time, so an entry that disappeared
+/// while the menu was open leaves history unchanged.
+fn history_menu_entries(
+    shell: gpui::WeakEntity<AppShell>,
+    id: HistoryId,
+    url: &str,
+) -> Vec<context_menu::ContextMenuEntry> {
+    let mut entries = Vec::new();
+
+    let open_shell = shell.clone();
+    entries.push(
+        context_menu::ContextMenuItem::new(
+            "history-menu-open",
+            i18n::t(Key::HistoryMenuOpen),
+            true,
+            move |window, cx| {
+                if let Some(shell) = open_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.close_history_menu(cx);
+                        shell.select_history(id, cx);
+                        let state = shell.state.clone();
+                        state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+                    });
+                }
+            },
+        )
+        .into(),
+    );
+
+    let copy_url = url.to_owned();
+    let copy_shell = shell.clone();
+    entries.push(
+        context_menu::ContextMenuItem::new(
+            "history-menu-copy-url",
+            i18n::t(Key::HistoryMenuCopyUrl),
+            true,
+            move |_, cx| {
+                if let Some(shell) = copy_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.close_history_menu(cx));
+                }
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_url.clone()));
+            },
+        )
+        .into(),
+    );
+
+    entries.push(context_menu::ContextMenuEntry::Separator);
+
+    let delete_shell = shell;
+    entries.push(
+        context_menu::ContextMenuItem::new(
+            "history-menu-delete",
+            i18n::t(Key::HistoryMenuDeleteEntry),
+            true,
+            move |_, cx| {
+                if let Some(shell) = delete_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.close_history_menu(cx);
+                        let state = shell.state.clone();
+                        state.update(cx, |state, cx| state.delete_history(id, cx));
+                    });
+                }
+            },
+        )
+        .destructive()
+        .into(),
+    );
+
+    entries
+}
+
+/// Paints the history row menu at its stored window position.
+///
+/// The wrapper takes the menu's focus so `Escape` closes it and returns the
+/// keyboard to the request editor; an outside press only closes it.
+fn history_menu_overlay(
+    widgets: &ShellWidgets,
+    shell: gpui::WeakEntity<AppShell>,
+) -> Option<gpui::AnyElement> {
+    let menu = widgets.history_menu()?;
+    let entries = history_menu_entries(shell.clone(), menu.id, &menu.url);
+    let dismiss_shell = shell.clone();
+    let escape_shell = shell;
+    let panel = context_menu::panel(&entries, move |_, cx| {
+        if let Some(shell) = dismiss_shell.upgrade() {
+            shell.update(cx, |shell, cx| shell.close_history_menu(cx));
+        }
+    });
+    let wrapper = div()
+        .key_context("HistoryMenu")
+        .on_key_down(move |event, window, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                if let Some(shell) = escape_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.close_history_menu(cx);
+                        let state = shell.state.clone();
+                        state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+                    });
+                }
+            }
+        })
+        .track_focus(&menu.focus)
+        .child(panel);
+    Some(context_menu::overlay(
+        menu.position,
+        wrapper.into_any_element(),
+    ))
+}
+
+/// The welcome screen's Recent row menu actions.
+///
+/// The canvas has no menu of its own; the screen's buttons and shortcuts carry
+/// those actions. A Recent saved request row offers Open and Copy URL. Every
+/// action closes the menu first; Copy URL looks the request up when it runs, so
+/// one deleted behind the menu writes nothing.
+fn welcome_menu_entries(
+    shell: gpui::WeakEntity<AppShell>,
+    id: RequestId,
+) -> Vec<context_menu::ContextMenuEntry> {
+    let mut entries = Vec::new();
+    let open_shell = shell.clone();
+    entries.push(
+        context_menu::ContextMenuItem::new(
+            "welcome-menu-open",
+            i18n::t(Key::HistoryMenuOpen),
+            true,
+            move |window, cx| {
+                if let Some(shell) = open_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.close_welcome_menu(cx);
+                        let state = shell.state.clone();
+                        // A request deleted behind the menu closes it
+                        // and changes nothing.
+                        if state.read(cx).workspace().find_request(id).is_none() {
+                            return;
+                        }
+                        shell.open_saved_request(id, cx);
+                        state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+                    });
+                }
+            },
+        )
+        .into(),
+    );
+
+    let copy_shell = shell;
+    entries.push(
+        context_menu::ContextMenuItem::new(
+            "welcome-menu-copy-url",
+            i18n::t(Key::HistoryMenuCopyUrl),
+            true,
+            move |_, cx| {
+                let url = copy_shell.upgrade().and_then(|shell| {
+                    shell.update(cx, |shell, cx| {
+                        shell.close_welcome_menu(cx);
+                        let state = shell.state.clone();
+                        state
+                            .read(cx)
+                            .workspace()
+                            .find_request(id)
+                            .map(|(_, entry)| entry.search_url().into_owned())
+                    })
+                });
+                if let Some(url) = url {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+                }
+            },
+        )
+        .into(),
+    );
+    entries
+}
+
+/// Paints the welcome screen menu at its stored window position.
+///
+/// The wrapper takes the menu's focus so `Escape` closes it and returns the
+/// keyboard to the request editor; an outside press only closes it.
+fn welcome_menu_overlay(
+    widgets: &ShellWidgets,
+    shell: gpui::WeakEntity<AppShell>,
+) -> Option<gpui::AnyElement> {
+    let menu = widgets.welcome_menu()?;
+    let entries = welcome_menu_entries(shell.clone(), menu.target);
+    let dismiss_shell = shell.clone();
+    let escape_shell = shell;
+    let panel = context_menu::panel(&entries, move |_, cx| {
+        if let Some(shell) = dismiss_shell.upgrade() {
+            shell.update(cx, |shell, cx| shell.close_welcome_menu(cx));
+        }
+    });
+    let wrapper = div()
+        .key_context("WelcomeMenu")
+        .on_key_down(move |event, window, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                if let Some(shell) = escape_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.close_welcome_menu(cx);
+                        let state = shell.state.clone();
+                        state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+                    });
+                }
+            }
+        })
+        .track_focus(&menu.focus)
+        .child(panel);
+    Some(context_menu::overlay(
+        menu.position,
+        wrapper.into_any_element(),
+    ))
+}
+
+/// The editing menus of text fields hosted in dialogs, painted above every
+/// dialog.
+///
+/// A dialog paints inside a deferred draw. A standalone field's menu is also
+/// deferred, and gpui panics when a deferred draw is requested during deferred
+/// painting, so these fields mark themselves `host_variable_overlay` and the
+/// shell paints their menus instead. Each field's overlay-change callback
+/// notifies the shell when one opens or closes.
+fn dialog_text_field_menus(widgets: &ShellWidgets, cx: &gpui::App) -> Vec<gpui::AnyElement> {
+    let mut menus = Vec::new();
+    let mut push = |input: &Entity<crate::views::text_input::TextInput>| {
+        menus.extend(
+            input
+                .read(cx)
+                .context_menu_overlay_at(input.clone(), context_menu::DIALOG_MENU_PRIORITY),
+        );
+    };
+    if let Some(input) = widgets.save_picker_name() {
+        push(input);
+    }
+    if let Some(edit) = widgets.save_picker_create() {
+        push(&edit.input);
+    }
+    if let Some(input) = widgets.new_workspace_name_input() {
+        push(input);
+    }
+    menus
 }
 
 /// The bottom-right notice column.
@@ -1915,7 +2303,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::app::{
-        AppState, ContentView, ExportFormat, NumberSetting, RequestSaveState, ShellState,
+        AppState, ContentView, ExportFormat, NumberSetting, RequestSaveState, SaveDestination,
+        ShellState,
     };
     use crate::i18n::{Key, Lang};
     use crate::test_support::LocalServer;
@@ -2266,6 +2655,78 @@ mod tests {
         );
         cx.simulate_click(position, Modifiers::default());
         cx.run_until_parked();
+    }
+
+    /// Right-clicks at a window-space point and paints the result.
+    fn right_click_at(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+        cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+    }
+
+    /// A point in the Collections body's empty space, below the seeded rows.
+    ///
+    /// The x sits at a quarter of the body's width, left of every right-aligned
+    /// row menu, so a right press here reaches the body's own listener.
+    fn blank_space_point(cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
+        let body = cx
+            .debug_bounds("collections-body")
+            .expect("the collections body paints");
+        point(
+            body.origin.x + body.size.width * 0.25,
+            body.bottom() - px(40.),
+        )
+    }
+
+    /// Whether the blank-space menu is open.
+    fn blank_menu_open(view: &Entity<AppShell>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|_, app| view.read(app).widgets().blank_menu_open())
+    }
+
+    /// The clamped window-space origin the blank-space menu stores.
+    fn blank_menu_position(
+        view: &Entity<AppShell>,
+        cx: &mut VisualTestContext,
+    ) -> gpui::Point<gpui::Pixels> {
+        cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .blank_menu()
+                .expect("the blank-space menu is open")
+                .position
+        })
+    }
+
+    /// The exact panel size a blank menu with `actions` rows and `separators`
+    /// hairlines paints, measured by the shared menu's own size function.
+    fn blank_menu_size(actions: usize, separators: usize) -> gpui::Size<gpui::Pixels> {
+        let entries = (0..actions)
+            .map(|index| {
+                context_menu::ContextMenuItem::new(
+                    format!("blank-menu-probe-{index}"),
+                    "Probe",
+                    true,
+                    |_, _| {},
+                )
+            })
+            .map(context_menu::ContextMenuEntry::from)
+            .chain((0..separators).map(|_| context_menu::ContextMenuEntry::Separator))
+            .collect::<Vec<_>>();
+        context_menu::size(&entries)
+    }
+
+    /// Runs `update` against the shell's app state and widgets.
+    fn with_app_state<R>(
+        view: &Entity<AppShell>,
+        cx: &mut VisualTestContext,
+        update: impl FnOnce(
+            &mut AppState,
+            &mut gpui::Context<AppState>,
+            &mut crate::shell_widgets::ShellWidgets,
+        ) -> R,
+    ) -> R {
+        cx.update(|_, app| view.update(app, |shell, cx| shell.with_state(cx, update)))
     }
 
     #[allow(clippy::type_complexity)]
@@ -3765,6 +4226,1160 @@ mod tests {
         );
     }
 
+    /// Opens the save dialog the way the save shortcut does.
+    fn open_save_picker(view: &Entity<AppShell>, cx: &mut VisualTestContext) {
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            });
+        });
+        redraw(cx);
+    }
+
+    /// The save dialog's inline create editor, when one is open.
+    fn save_picker_create_input(
+        view: &Entity<AppShell>,
+        cx: &mut VisualTestContext,
+    ) -> Option<Entity<crate::views::text_input::TextInput>> {
+        cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .save_picker_create()
+                .map(|edit| edit.input.clone())
+        })
+    }
+
+    /// Replaces the save dialog's inline name through the same change path
+    /// typing uses, then redraws.
+    fn set_save_picker_create_name(
+        view: &Entity<AppShell>,
+        cx: &mut VisualTestContext,
+        name: &str,
+    ) {
+        let input = save_picker_create_input(view, cx).expect("the create editor is open");
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_content(name.to_owned(), window, cx);
+            });
+        });
+        redraw(cx);
+    }
+
+    #[gpui::test]
+    async fn creating_a_collection_from_an_empty_save_picker_opens_its_editor(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        let store = WorkspaceStore::at(dir.path());
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+
+        assert!(
+            cx.debug_bounds("save-picker-new-collection").is_some(),
+            "an empty workspace still offers the create entry"
+        );
+        assert!(
+            cx.debug_bounds("save-picker-list").is_none(),
+            "an empty workspace lists no destinations"
+        );
+
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+
+        let slug = cx.update(|_, app| {
+            let state = state.read(app);
+            assert!(
+                view.read(app).widgets().save_picker_open(),
+                "creating keeps the dialog open"
+            );
+            assert_eq!(
+                state.shell().selected_collection(),
+                None,
+                "creating from the dialog does not move the sidebar selection"
+            );
+            state
+                .save_picker_destination()
+                .expect("created")
+                .slug
+                .clone()
+        });
+        assert!(
+            cx.debug_bounds(leaked(format!("save-collection-{slug}")))
+                .is_some(),
+            "the new collection is a destination row"
+        );
+        assert!(
+            cx.debug_bounds("save-picker-collection-edit").is_some(),
+            "the new row carries the inline editor"
+        );
+        assert!(
+            cx.debug_bounds("save-picker-editor-hint").is_some(),
+            "the actions row explains how to confirm the editor"
+        );
+        let editor = save_picker_create_input(&view, cx).expect("editor");
+        assert!(
+            cx.update(|window, app| editor.read(app).is_focused(window)),
+            "the editor takes the keyboard"
+        );
+        let loaded = store.load().expect("reload");
+        assert_eq!(loaded.collections.len(), 1);
+        assert_eq!(loaded.collections[0].collection.name, "New Collection");
+        assert_eq!(loaded.collections[0].collection.id, slug);
+    }
+
+    #[gpui::test]
+    async fn the_save_picker_new_collection_row_lists_with_collections(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        store.create_collection("API", 0).expect("collection");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+
+        assert!(
+            cx.debug_bounds("save-picker-new-collection").is_some(),
+            "a populated workspace also offers the create entry"
+        );
+        let list = cx
+            .debug_bounds("save-picker-list")
+            .expect("the destinations are listed");
+        assert!(
+            cx.debug_bounds("save-picker-new-folder").is_some(),
+            "the folder action has a destination to name"
+        );
+        let folder_action = cx
+            .debug_bounds("save-picker-new-folder")
+            .expect("the folder action is rendered once");
+        assert!(
+            folder_action.origin.y >= list.origin.y + list.size.height,
+            "the folder action is pinned below the list, never repeated per collection"
+        );
+    }
+
+    #[gpui::test]
+    async fn creating_a_collection_in_a_populated_workspace_takes_a_free_name(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let existing = store
+            .create_collection("New Collection", 0)
+            .expect("collection");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).save_picker_destination().cloned()),
+            Some(SaveDestination {
+                slug: existing.id.clone(),
+                folder_id: None,
+            }),
+            "the existing collection is preselected"
+        );
+
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+
+        let editor = save_picker_create_input(&view, cx).expect("editor");
+        let (slug, name) = cx.update(|_, app| {
+            let state = state.read(app);
+            let destination = state
+                .save_picker_destination()
+                .cloned()
+                .expect("destination");
+            let name = editor.read(app).content().to_owned();
+            (destination.slug, name)
+        });
+        assert_ne!(
+            slug, existing.id,
+            "the new collection, not API, is selected"
+        );
+        assert_eq!(name, "New Collection 2", "the default name is deduplicated");
+        let loaded = store.load().expect("reload");
+        assert!(
+            loaded
+                .collections
+                .iter()
+                .any(|entry| entry.collection.name == "New Collection 2"),
+            "the second collection takes the next free default name"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_save_picker_collection_editor_renames_in_place(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+
+        // The default name opens selected, so typing replaces it entirely.
+        let editor = save_picker_create_input(&view, cx).expect("editor");
+        cx.simulate_keystrokes("p a y m e n t s");
+        cx.run_until_parked();
+        let typed = cx.update(|_, app| editor.read(app).content().to_owned());
+        assert_eq!(
+            typed, "payments",
+            "typing replaces the selected default name"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        redraw(cx);
+
+        let (slug, draft_id) = cx.update(|window, app| {
+            let state = state.read(app);
+            let destination = state
+                .save_picker_destination()
+                .cloned()
+                .expect("destination");
+            let entry = state
+                .workspace()
+                .collection(&destination.slug)
+                .expect("renamed");
+            assert_eq!(entry.collection.name, "payments");
+            assert_eq!(destination.folder_id, None);
+            assert!(
+                view.read(app).widgets().save_picker_create().is_none(),
+                "confirming closes the editor"
+            );
+            assert!(
+                view.read(app)
+                    .widgets()
+                    .save_picker_name()
+                    .expect("name field")
+                    .read(app)
+                    .is_focused(window),
+                "the keyboard returns to the request-name field"
+            );
+            assert!(
+                state.collection_expanded(&destination.slug),
+                "confirmation reveals the collection in the sidebar"
+            );
+            assert!(!state.collections_collapsed());
+            (destination.slug, state.shell().draft().id)
+        });
+        assert!(
+            cx.debug_bounds("save-picker-collection-edit").is_none(),
+            "the row is a plain destination again"
+        );
+        assert!(
+            cx.debug_bounds("save-picker-editor-hint").is_none(),
+            "the hint leaves with the editor"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("save-collection-{slug}")))
+                .is_some(),
+            "the renamed row keeps its destination selector"
+        );
+        let loaded = store.load().expect("reload");
+        assert!(
+            loaded
+                .collections
+                .iter()
+                .any(|entry| entry.collection.name == "payments"),
+            "the renamed collection is stored under the new name"
+        );
+        assert!(
+            !store.request_file(&slug, draft_id).unwrap().exists(),
+            "renaming writes no request file"
+        );
+        let sidebar_name = cx.update(|_, app| {
+            state
+                .read(app)
+                .workspace()
+                .collection(&slug)
+                .map(|entry| entry.collection.name.clone())
+        });
+        assert_eq!(sidebar_name.as_deref(), Some("payments"));
+    }
+
+    #[gpui::test]
+    async fn a_rejected_collection_name_keeps_the_save_picker_editor(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        store
+            .create_collection("New Collection", 0)
+            .expect("collection");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+
+        let slug = cx.update(|_, app| {
+            state
+                .read(app)
+                .save_picker_destination()
+                .cloned()
+                .expect("destination")
+                .slug
+        });
+
+        // A blank name is rejected, names its reason, and keeps the keyboard.
+        set_save_picker_create_name(&view, cx, "   ");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        redraw(cx);
+        let editor = save_picker_create_input(&view, cx).expect("editor");
+        cx.update(|window, app| {
+            let state = state.read(app);
+            assert_eq!(
+                state.save_picker_error(),
+                Some(i18n::t(Key::RenameNameRequired)),
+                "a blank name reports the rename reason in the dialog"
+            );
+            assert!(
+                view.read(app).widgets().save_picker_create().is_some(),
+                "a rejected name keeps the editor open"
+            );
+            assert!(
+                editor.read(app).is_focused(window),
+                "a rejected name keeps the keyboard in the editor"
+            );
+            assert_eq!(
+                state
+                    .workspace()
+                    .collection(&slug)
+                    .map(|entry| entry.collection.name.clone())
+                    .as_deref(),
+                Some("New Collection 2"),
+                "the collection keeps its default name"
+            );
+        });
+
+        // A name another collection already uses is rejected the same way.
+        set_save_picker_create_name(&view, cx, "New Collection");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        redraw(cx);
+        let editor = save_picker_create_input(&view, cx).expect("editor");
+        cx.update(|window, app| {
+            let state = state.read(app);
+            assert_eq!(
+                state.save_picker_error(),
+                Some(i18n::t(Key::RenameCollectionTaken))
+            );
+            assert!(
+                view.read(app).widgets().save_picker_create().is_some(),
+                "the duplicate keeps the editor open"
+            );
+            assert!(
+                editor.read(app).is_focused(window),
+                "the duplicate keeps the keyboard in the editor"
+            );
+            assert_eq!(
+                state
+                    .save_picker_destination()
+                    .cloned()
+                    .expect("destination")
+                    .slug,
+                slug,
+                "the destination is unchanged"
+            );
+            assert_eq!(
+                state
+                    .workspace()
+                    .collection(&slug)
+                    .map(|entry| entry.collection.name.clone())
+                    .as_deref(),
+                Some("New Collection 2")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn creating_a_folder_from_the_save_picker_targets_the_selected_destination(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let mut collection = store.create_collection("Demo", 0).expect("collection");
+        let auth = collection.add_folder("Auth", None);
+        store.save_collection(&collection).expect("save folders");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+
+        click(cx, leaked(format!("save-folder-{auth}")));
+        redraw(cx);
+        click(cx, "save-picker-new-folder");
+        redraw(cx);
+
+        let (folder_id, name, parent) = cx.update(|_, app| {
+            let state = state.read(app);
+            let destination = state
+                .save_picker_destination()
+                .cloned()
+                .expect("the new folder is the destination");
+            assert_eq!(destination.slug, slug);
+            let folder_id = destination.folder_id.expect("a folder destination");
+            let folder = state
+                .workspace()
+                .collection(&slug)
+                .expect("collection")
+                .folder(folder_id)
+                .expect("new folder");
+            (folder_id, folder.name.clone(), folder.parent_id)
+        });
+        assert_ne!(folder_id, auth, "the new folder is not the selected one");
+        assert_eq!(
+            parent,
+            Some(auth),
+            "the new folder is created inside the selected folder"
+        );
+        assert_eq!(name, "New Folder");
+        assert!(
+            cx.debug_bounds("save-picker-folder-edit").is_some(),
+            "the new folder row carries the inline editor"
+        );
+        let editor = save_picker_create_input(&view, cx).expect("editor");
+        assert!(
+            cx.update(|window, app| editor.read(app).is_focused(window)),
+            "the editor takes the keyboard"
+        );
+    }
+
+    #[gpui::test]
+    async fn folder_default_names_deduplicate_per_parent(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let mut collection = store.create_collection("Demo", 0).expect("collection");
+        let auth = collection.add_folder("Auth", None);
+        store.save_collection(&collection).expect("save folders");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+
+        // The collection row is the root destination; the first folder takes
+        // the plain default name.
+        click(cx, "save-picker-new-folder");
+        redraw(cx);
+        let editor = save_picker_create_input(&view, cx).expect("editor");
+        assert_eq!(
+            cx.update(|_, app| editor.read(app).content().to_owned()),
+            "New Folder"
+        );
+        let root_parent = cx.update(|_, app| {
+            let state = state.read(app);
+            let destination = state
+                .save_picker_destination()
+                .cloned()
+                .expect("destination");
+            state
+                .workspace()
+                .collection(&destination.slug)
+                .and_then(|entry| entry.folder(destination.folder_id.expect("folder")))
+                .expect("root folder")
+                .parent_id
+        });
+        assert_eq!(root_parent, None, "the folder lands at the collection root");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        redraw(cx);
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert!(
+                view.read(app).widgets().save_picker_create().is_none(),
+                "Enter confirms the folder"
+            );
+            assert!(
+                state.workspace().collection(&slug).is_some_and(|entry| {
+                    entry
+                        .collection
+                        .folders
+                        .iter()
+                        .any(|folder| folder.name == "New Folder" && folder.parent_id.is_none())
+                }),
+                "the root folder is confirmed and stored"
+            );
+            let destination = state
+                .save_picker_destination()
+                .cloned()
+                .expect("destination");
+            assert!(
+                state.collection_expanded(&destination.slug)
+                    && state.folder_expanded(destination.folder_id.expect("folder")),
+                "confirmation reveals the folder in the sidebar"
+            );
+            assert!(!state.collections_collapsed());
+        });
+
+        // Under another parent, the name sequence starts over: the root folder
+        // does not make "New Folder 2" here.
+        click(cx, leaked(format!("save-folder-{auth}")));
+        redraw(cx);
+        click(cx, "save-picker-new-folder");
+        redraw(cx);
+        let editor = save_picker_create_input(&view, cx).expect("editor");
+        assert_eq!(
+            cx.update(|_, app| editor.read(app).content().to_owned()),
+            "New Folder",
+            "per-parent defaults ignore siblings elsewhere in the tree"
+        );
+        set_save_picker_create_name(&view, cx, "Sessions");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        redraw(cx);
+        let folder = cx.update(|_, app| {
+            let state = state.read(app);
+            let destination = state
+                .save_picker_destination()
+                .cloned()
+                .expect("destination");
+            state
+                .workspace()
+                .collection(&destination.slug)
+                .and_then(|entry| entry.folder(destination.folder_id.expect("folder")))
+                .expect("renamed folder")
+                .clone()
+        });
+        assert_eq!(
+            folder.name, "Sessions",
+            "the confirmed folder keeps its new name"
+        );
+        assert_eq!(folder.parent_id, Some(auth));
+        let loaded = store.load().expect("reload");
+        let stored: Vec<_> = loaded.collections[0].collection.folders.clone();
+        assert!(
+            stored
+                .iter()
+                .any(|folder| folder.name == "New Folder" && folder.parent_id.is_none()),
+            "the root folder is stored"
+        );
+        assert!(
+            stored
+                .iter()
+                .any(|folder| folder.name == "Sessions" && folder.parent_id == Some(auth)),
+            "the nested folder is stored under Auth"
+        );
+    }
+
+    #[gpui::test]
+    async fn escape_withdraws_the_unconfirmed_folder(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let mut collection = store.create_collection("Demo", 0).expect("collection");
+        let auth = collection.add_folder("Auth", None);
+        store.save_collection(&collection).expect("save folders");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+
+        click(cx, leaked(format!("save-folder-{auth}")));
+        redraw(cx);
+        click(cx, "save-picker-new-folder");
+        redraw(cx);
+        let created = cx.update(|_, app| {
+            state
+                .read(app)
+                .save_picker_destination()
+                .and_then(|destination| destination.folder_id)
+                .expect("folder destination")
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        cx.update(|window, app| {
+            let state = state.read(app);
+            assert!(
+                view.read(app).widgets().save_picker_open(),
+                "Escape in the editor leaves the dialog open"
+            );
+            assert!(
+                view.read(app).widgets().save_picker_create().is_none(),
+                "Escape closes only the editor"
+            );
+            assert_eq!(
+                state.save_picker_destination(),
+                Some(&SaveDestination {
+                    slug: slug.clone(),
+                    folder_id: Some(auth),
+                }),
+                "the pre-creation folder is selected again"
+            );
+            assert!(
+                state
+                    .workspace()
+                    .collection(&slug)
+                    .and_then(|entry| entry.folder(created))
+                    .is_none(),
+                "the unconfirmed folder is withdrawn"
+            );
+            assert!(
+                view.read(app)
+                    .widgets()
+                    .save_picker_name()
+                    .expect("name field")
+                    .read(app)
+                    .is_focused(window),
+                "the keyboard returns to the request-name field"
+            );
+        });
+        let loaded = store.load().expect("reload");
+        assert_eq!(
+            loaded.collections[0].collection.folders.len(),
+            1,
+            "the withdrawn folder leaves no metadata"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_create_actions_are_disabled_without_a_target_and_while_editing(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+
+        assert!(
+            cx.debug_bounds("save-picker-new-folder").is_some(),
+            "the folder action renders even with nowhere to put a folder"
+        );
+
+        // The folder action is disabled in an empty workspace: the click does
+        // nothing and creates nothing.
+        click(cx, "save-picker-new-folder");
+        redraw(cx);
+        cx.update(|_, app| {
+            assert!(
+                view.read(app).widgets().save_picker_create().is_none(),
+                "a disabled folder action opens no editor"
+            );
+            assert!(
+                state.read(app).workspace().collections.is_empty(),
+                "a disabled folder action creates nothing"
+            );
+        });
+
+        // Both actions are disabled while an editor is open.
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+        let slug = cx.update(|_, app| {
+            state
+                .read(app)
+                .save_picker_destination()
+                .cloned()
+                .expect("destination")
+                .slug
+        });
+        click(cx, "save-picker-new-folder");
+        redraw(cx);
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert!(
+                view.read(app).widgets().save_picker_create().is_some(),
+                "the original editor stays open"
+            );
+            assert_eq!(
+                state.workspace().collections.len(),
+                1,
+                "neither disabled action creates a second item"
+            );
+            assert!(
+                state
+                    .workspace()
+                    .collection(&slug)
+                    .is_some_and(|entry| entry.collection.folders.is_empty()),
+                "the folder action did not make a folder"
+            );
+            assert_eq!(
+                state
+                    .save_picker_destination()
+                    .and_then(|destination| destination.folder_id),
+                None,
+                "the destination is still the new collection"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn choosing_another_destination_withdraws_the_unconfirmed_collection(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let alpha = store.create_collection("Alpha", 0).expect("collection");
+        let beta = store.create_collection("Beta", 1).expect("collection");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).save_picker_destination().cloned()),
+            Some(SaveDestination {
+                slug: alpha.id.clone(),
+                folder_id: None,
+            })
+        );
+
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+        let created = cx.update(|_, app| {
+            state
+                .read(app)
+                .save_picker_destination()
+                .cloned()
+                .expect("destination")
+                .slug
+        });
+
+        click(cx, leaked(format!("save-collection-{}", beta.id)));
+        redraw(cx);
+        cx.update(|window, app| {
+            let state = state.read(app);
+            assert!(
+                view.read(app).widgets().save_picker_open(),
+                "choosing a row keeps the dialog open"
+            );
+            assert!(
+                view.read(app).widgets().save_picker_create().is_none(),
+                "the click-away closes the editor"
+            );
+            assert_eq!(
+                state.save_picker_destination(),
+                Some(&SaveDestination {
+                    slug: beta.id.clone(),
+                    folder_id: None,
+                }),
+                "the clicked row is the new destination"
+            );
+            assert!(
+                state.workspace().collection(&created).is_none(),
+                "the unconfirmed collection is withdrawn"
+            );
+            assert!(
+                view.read(app)
+                    .widgets()
+                    .save_picker_name()
+                    .expect("name field")
+                    .read(app)
+                    .is_focused(window),
+                "the keyboard returns to the request-name field"
+            );
+        });
+        let loaded = store.load().expect("reload");
+        assert_eq!(
+            loaded.collections.len(),
+            2,
+            "only the two pre-existing collections remain"
+        );
+    }
+
+    #[gpui::test]
+    async fn focusing_the_request_name_field_withdraws_the_unconfirmed_item(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Alpha", 0).expect("collection");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+
+        click(cx, "save-picker-new-folder");
+        redraw(cx);
+        let created = cx.update(|_, app| {
+            state
+                .read(app)
+                .save_picker_destination()
+                .and_then(|destination| destination.folder_id)
+                .expect("folder destination")
+        });
+
+        click(cx, "save-picker-name");
+        redraw(cx);
+        cx.update(|window, app| {
+            let state = state.read(app);
+            assert!(
+                view.read(app).widgets().save_picker_open(),
+                "the field click keeps the dialog open"
+            );
+            assert!(
+                view.read(app).widgets().save_picker_create().is_none(),
+                "the click-away closes the editor"
+            );
+            assert_eq!(
+                state.save_picker_destination(),
+                Some(&SaveDestination {
+                    slug: collection.id.clone(),
+                    folder_id: None,
+                }),
+                "the previous destination is restored"
+            );
+            assert!(
+                state
+                    .workspace()
+                    .collection(&collection.id)
+                    .and_then(|entry| entry.folder(created))
+                    .is_none(),
+                "the unconfirmed folder is withdrawn"
+            );
+            assert!(
+                view.read(app)
+                    .widgets()
+                    .save_picker_name()
+                    .expect("name field")
+                    .read(app)
+                    .is_focused(window),
+                "the request-name field takes the keyboard"
+            );
+        });
+        let loaded = store.load().expect("reload");
+        assert_eq!(
+            loaded.collections[0].collection.folders.len(),
+            0,
+            "the withdrawn folder leaves no metadata"
+        );
+    }
+
+    #[gpui::test]
+    async fn save_commits_the_open_editor_first(cx: &mut TestAppContext) {
+        let (dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+        set_save_picker_create_name(&view, cx, "payments");
+
+        click(cx, "save-picker-submit");
+        redraw(cx);
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert!(
+                !view.read(app).widgets().save_picker_open(),
+                "Save closes the dialog"
+            );
+            assert!(
+                view.read(app).widgets().save_picker_create().is_none(),
+                "Save confirms the open editor"
+            );
+            assert_eq!(state.save_state(), &RequestSaveState::Clean);
+            assert!(state.opened_request().is_some());
+            assert_eq!(
+                state
+                    .workspace()
+                    .collections
+                    .iter()
+                    .map(|entry| entry.collection.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["payments"],
+                "the confirmed collection is the save destination"
+            );
+        });
+        let loaded = WorkspaceStore::at(dir.path()).load().expect("reload");
+        assert_eq!(loaded.collections.len(), 1);
+        assert_eq!(loaded.collections[0].collection.name, "payments");
+        assert_eq!(
+            loaded.collections[0].requests.len(),
+            1,
+            "the draft is stored in the confirmed collection"
+        );
+    }
+
+    #[gpui::test]
+    async fn an_invalid_inline_name_blocks_the_save(cx: &mut TestAppContext) {
+        let (dir, view, cx) = shell_window(cx);
+        let store = WorkspaceStore::at(dir.path());
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+        let (slug, draft_id) = cx.update(|_, app| {
+            let state = state.read(app);
+            (
+                state
+                    .save_picker_destination()
+                    .cloned()
+                    .expect("destination")
+                    .slug,
+                state.shell().draft().id,
+            )
+        });
+
+        set_save_picker_create_name(&view, cx, "   ");
+        click(cx, "save-picker-submit");
+        redraw(cx);
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert!(
+                view.read(app).widgets().save_picker_open(),
+                "an invalid inline name keeps the dialog open"
+            );
+            assert!(
+                view.read(app).widgets().save_picker_create().is_some(),
+                "an invalid inline name keeps the editor open"
+            );
+            assert_eq!(
+                state.save_picker_error(),
+                Some(i18n::t(Key::RenameNameRequired)),
+                "the dialog reports the rename reason"
+            );
+            assert_eq!(state.save_state(), &RequestSaveState::NoTarget);
+        });
+        assert!(
+            !store.request_file(&slug, draft_id).unwrap().exists(),
+            "an invalid inline name writes no request"
+        );
+
+        // Correcting the name and using the save shortcut commits and saves.
+        set_save_picker_create_name(&view, cx, "payments");
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            });
+        });
+        redraw(cx);
+        let saved_slug = cx.update(|_, app| {
+            let state = state.read(app);
+            assert!(!view.read(app).widgets().save_picker_open());
+            assert!(view.read(app).widgets().save_picker_create().is_none());
+            assert_eq!(state.save_state(), &RequestSaveState::Clean);
+            state
+                .workspace()
+                .collections
+                .first()
+                .expect("the confirmed collection")
+                .collection
+                .id
+                .clone()
+        });
+        assert!(
+            store.request_file(&saved_slug, draft_id).unwrap().exists(),
+            "the corrected name lets the shortcut save"
+        );
+    }
+
+    #[gpui::test]
+    async fn escape_withdraws_the_unconfirmed_collection_and_keeps_the_dialog(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/draft".to_owned());
+        open_save_picker(&view, cx);
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+
+        let slug = cx.update(|_, app| {
+            state
+                .read(app)
+                .save_picker_destination()
+                .cloned()
+                .expect("destination")
+                .slug
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        cx.update(|window, app| {
+            let state = state.read(app);
+            assert!(
+                view.read(app).widgets().save_picker_open(),
+                "Escape in the editor leaves the dialog open"
+            );
+            assert!(
+                view.read(app).widgets().save_picker_create().is_none(),
+                "Escape closes only the editor"
+            );
+            assert_eq!(
+                state.save_picker_destination(),
+                None,
+                "the pre-creation destination is restored"
+            );
+            assert!(
+                state.workspace().collection(&slug).is_none(),
+                "the unconfirmed collection is withdrawn"
+            );
+            assert!(
+                view.read(app)
+                    .widgets()
+                    .save_picker_name()
+                    .expect("name field")
+                    .read(app)
+                    .is_focused(window),
+                "the keyboard returns to the request-name field"
+            );
+        });
+        let loaded = WorkspaceStore::at(dir.path()).load().expect("reload");
+        assert!(
+            loaded.collections.is_empty(),
+            "the withdrawn collection leaves no directory"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            !cx.update(|_, app| view.read(app).widgets().save_picker_open()),
+            "a second Escape dismisses the dialog"
+        );
+    }
+
+    #[gpui::test]
+    async fn dismissing_the_save_picker_withdraws_an_unconfirmed_collection(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/keep".to_owned());
+        let before = cx.update(|_, app| {
+            let draft = state.read(app).shell().draft().clone();
+            (draft.id, draft.url.clone(), draft.name.clone())
+        });
+        open_save_picker(&view, cx);
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+        let slug = cx.update(|_, app| {
+            state
+                .read(app)
+                .save_picker_destination()
+                .cloned()
+                .expect("destination")
+                .slug
+        });
+
+        click(cx, "save-picker-cancel");
+        redraw(cx);
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert!(
+                !view.read(app).widgets().save_picker_open(),
+                "Cancel dismisses the dialog"
+            );
+            assert!(
+                view.read(app).widgets().save_picker_create().is_none(),
+                "dismissal drops the inline editor"
+            );
+            let draft = state.shell().draft();
+            assert_eq!((draft.id, draft.url.clone(), draft.name.clone()), before);
+            assert_eq!(state.opened_request(), None);
+            assert_eq!(state.save_state(), &RequestSaveState::NoTarget);
+            assert!(
+                state.workspace().collection(&slug).is_none(),
+                "the unconfirmed collection is withdrawn"
+            );
+        });
+        assert!(
+            cx.debug_bounds(leaked(format!("collection-row-{slug}")))
+                .is_none(),
+            "the withdrawn collection never reaches the sidebar"
+        );
+        let loaded = WorkspaceStore::at(dir.path()).load().expect("reload");
+        assert!(
+            loaded.collections.is_empty(),
+            "the withdrawn collection leaves no directory"
+        );
+        let request_file = loaded
+            .collections
+            .iter()
+            .flat_map(|entry| entry.requests.iter())
+            .any(|request| request.id() == before.0);
+        assert!(!request_file, "dismissing writes no request file");
+    }
+
+    #[gpui::test]
+    async fn a_confirmed_collection_survives_cancel(cx: &mut TestAppContext) {
+        let (dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "https://example.test/keep".to_owned());
+        open_save_picker(&view, cx);
+        click(cx, "save-picker-new-collection");
+        redraw(cx);
+        let slug = cx.update(|_, app| {
+            state
+                .read(app)
+                .save_picker_destination()
+                .cloned()
+                .expect("destination")
+                .slug
+        });
+
+        set_save_picker_create_name(&view, cx, "payments");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        redraw(cx);
+
+        click(cx, "save-picker-cancel");
+        redraw(cx);
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert!(!view.read(app).widgets().save_picker_open());
+            assert!(
+                state.workspace().collection(&slug).is_some(),
+                "a confirmed collection is not withdrawn by a later dismissal"
+            );
+        });
+        let loaded = WorkspaceStore::at(dir.path()).load().expect("reload");
+        assert_eq!(
+            loaded.collections.len(),
+            1,
+            "the confirmed collection stays on disk"
+        );
+        assert_eq!(loaded.collections[0].collection.name, "payments");
+        assert!(
+            cx.debug_bounds(leaked(format!("collection-row-{slug}")))
+                .is_some(),
+            "the confirmed collection is revealed in the sidebar"
+        );
+    }
+
     #[gpui::test]
     async fn end_to_end_history_replay_and_clear_keeps_collections(cx: &mut TestAppContext) {
         let (_dir, view, cx, store, collection, request) = seeded_shell(cx, "Demo", "Ping");
@@ -4999,6 +6614,167 @@ mod tests {
             cx.update(|_, app| state.read(app).workspace().rename_target.is_none()),
             "losing focus closes the rename"
         );
+    }
+
+    #[gpui::test]
+    async fn right_click_in_a_rename_opens_the_field_menu_without_committing(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx, store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        open_row_menu(cx, leaked(format!("row-menu-collection-{}", collection.id)));
+        click(cx, leaked(format!("rename-collection-{}", collection.id)));
+        redraw(cx);
+
+        let row = cx
+            .debug_bounds(leaked(format!("collection-row-{}", collection.id)))
+            .expect("the renaming row paints");
+        cx.simulate_input("Renamed");
+        let state = shell_state(&view, cx);
+        cx.update(|window, app| {
+            let input = view
+                .read(app)
+                .widgets()
+                .rename_input()
+                .expect("the rename is open")
+                .clone();
+            assert!(input.read(app).focus_handle().is_focused(window));
+        });
+
+        // The press lands on the inline field, which claims it before the row's
+        // own right-button listener can open the row menu.
+        let position = point(row.origin.x + row.size.width * 0.25, row.center().y);
+        cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+
+        assert!(
+            cx.debug_bounds("context-menu-panel").is_some(),
+            "the editing menu opens"
+        );
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().row_menu().is_none()),
+            "the row menu does not open for a press inside its field"
+        );
+        assert!(
+            cx.update(|_, app| state.read(app).rename_open()),
+            "the rename stays open"
+        );
+        assert_eq!(
+            cx.update(|_, app| {
+                view.read(app)
+                    .widgets()
+                    .rename_input()
+                    .expect("the rename is open")
+                    .read(app)
+                    .content()
+                    .to_owned()
+            }),
+            "Renamed",
+            "opening the menu keeps the typed name"
+        );
+        assert_eq!(
+            store.load().expect("reload").collections[0].collection.name,
+            "Demo",
+            "opening the menu does not commit the rename"
+        );
+
+        // The first Escape only closes the menu; the rename's cancel callback
+        // must wait for the next press.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| state.read(app).rename_open()),
+            "Escape closes the menu, not the rename"
+        );
+        cx.update(|window, app| {
+            let input = view.read(app).widgets().rename_input().expect("still open");
+            assert!(input.read(app).focus_handle().is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    async fn right_click_in_the_url_shows_the_editing_menu_from_the_shell_overlay(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, _view, cx, _store, _collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        redraw(cx);
+
+        let head = cx.debug_bounds("request-head").expect("request head");
+        let url = cx.debug_bounds("request-url").expect("URL row");
+        let region = cx.debug_bounds("request-region").expect("request well");
+        let pointer = point(url.origin.x + url.size.width * 0.25, url.center().y);
+        cx.simulate_mouse_down(pointer, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(pointer, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+
+        let menu = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the URL field opens the editing menu");
+        assert_eq!(menu.origin, pointer, "the menu opens at the pointer");
+        assert!(
+            menu.origin.y < head.origin.y + head.size.height,
+            "the menu opens over the URL head"
+        );
+        assert!(
+            menu.origin.y + menu.size.height > region.origin.y,
+            "the root-hosted menu reaches across the pane boundary instead of \
+             being clipped to the URL field"
+        );
+    }
+
+    #[gpui::test]
+    async fn switching_between_standalone_and_root_hosted_fields_keeps_one_menu_open(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx, _store, _collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        redraw(cx);
+        let state = shell_state(&view, cx);
+
+        let (url, search) = cx.update(|_, app| {
+            let url = state.read(app).request_editor().read(app).url_input();
+            let search = view.read(app).widgets().sidebar_search.clone();
+            (url, search)
+        });
+        assert!(cx.update(|_, app| !url.read(app).has_context_menu()));
+
+        right_click(cx, "request-url");
+        assert!(
+            cx.update(|_, app| url.read(app).has_context_menu()),
+            "the root-hosted URL field opens its menu"
+        );
+        assert!(cx.update(|_, app| !search.read(app).has_context_menu()));
+
+        right_click(cx, "sidebar-search");
+        assert!(
+            cx.update(|_, app| !url.read(app).has_context_menu()),
+            "focusing the standalone field blurs the URL and closes its menu"
+        );
+        assert!(
+            cx.update(|_, app| search.read(app).has_context_menu()),
+            "the standalone field paints its own menu"
+        );
+        assert!(cx.debug_bounds("context-menu-panel").is_some());
+
+        right_click(cx, "request-url");
+        assert!(
+            cx.update(|_, app| url.read(app).has_context_menu()),
+            "the root-hosted field opens its menu again"
+        );
+        assert!(
+            cx.update(|_, app| !search.read(app).has_context_menu()),
+            "focusing the URL blurs the standalone field and closes its menu"
+        );
+        assert!(cx.debug_bounds("context-menu-panel").is_some());
     }
 
     #[gpui::test]
@@ -8365,7 +10141,7 @@ mod tests {
             "tab-menu-close",
             "tab-menu-close-others",
             "tab-menu-close-left",
-            "tab-menu-close-right",
+            "tab-menu-close-all",
         ] {
             assert!(
                 cx.debug_bounds(action).is_some(),
@@ -8373,9 +10149,32 @@ mod tests {
             );
         }
         assert!(
+            cx.debug_bounds("tab-menu-close-right").is_none(),
+            "the last chip has nothing to its right, so the action is omitted"
+        );
+        assert!(
             cx.debug_bounds("tab-menu-save").is_none()
                 && cx.debug_bounds("tab-menu-save-as").is_none(),
             "an untouched blank tab offers no save action"
+        );
+
+        let close_left = cx
+            .debug_bounds("tab-menu-close-left")
+            .expect("the close-left row");
+        let close_all = cx
+            .debug_bounds("tab-menu-close-all")
+            .expect("the close-all row");
+        assert!(
+            close_all.top() >= close_left.bottom(),
+            "Close All Tabs follows the directional actions: {close_all:?} after {close_left:?}"
+        );
+
+        let item = tab_strip::close_all_tabs_item(view.clone());
+        assert_eq!(item.id.as_ref(), "tab-menu-close-all");
+        assert!(item.enabled, "Close All Tabs is always offered");
+        assert!(
+            item.destructive,
+            "Close All Tabs uses the destructive presentation"
         );
 
         let viewport = cx.update(|window, _| window.viewport_size());
@@ -8395,7 +10194,7 @@ mod tests {
             let summaries = app.tab_summaries();
             assert!(
                 !summaries[3].can_close_to_right,
-                "the last chip has nothing to its right, so that row is unavailable"
+                "the last chip has nothing to its right, so that action is omitted"
             );
             assert!(
                 summaries[3].can_close_others,
@@ -8411,7 +10210,7 @@ mod tests {
             );
             assert!(
                 !summaries[0].can_close_to_left,
-                "the first chip has nothing to its left, so that row is unavailable"
+                "the first chip has nothing to its left, so that action is omitted"
             );
         });
     }
@@ -8545,6 +10344,234 @@ mod tests {
                 app.shell().draft().url,
                 "two",
                 "the chosen tab is unchanged"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn close_all_tabs_sits_after_the_directional_actions_and_before_save(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let request = store
+            .create_request(&collection.id, "Ping")
+            .expect("request");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        // A blank tab before the request puts the bound tab in the middle,
+        // where every directional action has something to close. The tabs
+        // around it are added before the edit: clicking the add control after
+        // typing flushes the bound tab and its save action would be gone.
+        click(cx, "new-tab");
+        redraw(cx);
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.open_saved_request(request.id, cx, widgets)
+                })
+            })
+        });
+        redraw(cx);
+        click(cx, "new-tab");
+        redraw(cx);
+        let bound = leaked(format!(
+            "request-tab-chip-{}",
+            cx.update(|_, app| state.read(app).tab_summaries()[1].id)
+        ));
+        click(cx, bound);
+        cx.simulate_keystrokes("h i");
+        cx.run_until_parked();
+
+        right_click(cx, bound);
+        let row = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("the menu offers {selector}"))
+        };
+        let close = row(cx, "tab-menu-close");
+        let close_others = row(cx, "tab-menu-close-others");
+        let close_left = row(cx, "tab-menu-close-left");
+        let close_right = row(cx, "tab-menu-close-right");
+        let close_all = row(cx, "tab-menu-close-all");
+        let save = row(cx, "tab-menu-save");
+
+        assert!(
+            close.top() < close_others.top()
+                && close_others.top() < close_left.top()
+                && close_left.top() < close_right.top(),
+            "the directional actions keep their order"
+        );
+        assert!(
+            close_right.bottom() <= close_all.top(),
+            "Close All Tabs follows Close Right: {close_all:?} after {close_right:?}"
+        );
+        assert!(
+            close_all.bottom() < save.top(),
+            "Close All Tabs precedes the save group: {close_all:?} before {save:?}"
+        );
+        assert!(
+            tab_strip::close_all_tabs_item(view.clone()).destructive,
+            "Close All Tabs uses the destructive presentation"
+        );
+    }
+
+    #[gpui::test]
+    async fn closing_all_tabs_returns_to_the_welcome_screen(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        for _ in 0..2 {
+            click(cx, "new-tab");
+            redraw(cx);
+        }
+        let chip = leaked(format!(
+            "request-tab-chip-{}",
+            cx.update(|_, app| state.read(app).tab_summaries()[0].id)
+        ));
+
+        right_click(cx, chip);
+        assert!(
+            cx.debug_bounds("tab-menu-close-all").is_some(),
+            "every tab's menu offers Close All Tabs"
+        );
+        click(cx, "tab-menu-close-all");
+        redraw(cx);
+
+        cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
+            let app = state.read(app);
+            assert_eq!(
+                widgets.tab_menu(),
+                None,
+                "the menu closes before the tabs do"
+            );
+            assert!(
+                !widgets.has_pending_close(),
+                "untouched tabs close without asking"
+            );
+            assert_eq!(
+                app.content(),
+                ContentView::Welcome,
+                "no tab is left to show, so the welcome screen takes the column"
+            );
+            assert_eq!(
+                app.tab_summaries().len(),
+                1,
+                "only the parked blank tab remains"
+            );
+            assert!(
+                app.shell().draft().url.is_empty(),
+                "the parked tab is a blank draft"
+            );
+        });
+        assert!(
+            cx.debug_bounds("welcome-panel").is_some(),
+            "the welcome screen paints"
+        );
+    }
+
+    #[gpui::test]
+    async fn closing_all_tabs_asks_once_for_the_whole_dirty_range(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        click(cx, "new-tab");
+        redraw(cx);
+        cx.simulate_keystrokes("t w o");
+        cx.run_until_parked();
+        click(cx, "request-tab-chip-0");
+        redraw(cx);
+        cx.simulate_keystrokes("o n e");
+        cx.run_until_parked();
+
+        right_click(cx, "request-tab-chip-0");
+        click(cx, "tab-menu-close-all");
+        redraw(cx);
+
+        assert!(
+            cx.debug_bounds("close-confirmation").is_some(),
+            "a range with dirty tabs asks once"
+        );
+        cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
+            let app = state.read(app);
+            assert_eq!(
+                widgets.pending_close_range(),
+                Some((2, 2)),
+                "one question covers both drafts and both tabs"
+            );
+            assert_eq!(app.tab_summaries().len(), 2, "the tabs stay open");
+            assert_eq!(
+                widgets.tab_menu(),
+                None,
+                "the menu closed before the question"
+            );
+        });
+
+        click(cx, "close-confirmation-confirm");
+        redraw(cx);
+        cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
+            let app = state.read(app);
+            assert!(
+                !widgets.has_pending_close(),
+                "confirming clears the question"
+            );
+            assert_eq!(
+                app.content(),
+                ContentView::Welcome,
+                "confirming closes every tab"
+            );
+            assert_eq!(
+                app.tab_summaries().len(),
+                1,
+                "only the parked blank tab remains"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn cancelling_close_all_keeps_every_tab_and_draft(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        click(cx, "new-tab");
+        redraw(cx);
+        cx.simulate_keystrokes("t w o");
+        cx.run_until_parked();
+        click(cx, "request-tab-chip-0");
+        redraw(cx);
+        cx.simulate_keystrokes("o n e");
+        cx.run_until_parked();
+
+        right_click(cx, "request-tab-chip-0");
+        click(cx, "tab-menu-close-all");
+        redraw(cx);
+        click(cx, "close-confirmation-cancel");
+        redraw(cx);
+
+        cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
+            let app = state.read(app);
+            assert!(!widgets.has_pending_close(), "cancel clears the question");
+            assert_eq!(app.content(), ContentView::Tabs, "the tabs stay on screen");
+            assert_eq!(app.tab_summaries().len(), 2, "cancel keeps every tab");
+            assert_eq!(
+                app.shell().draft().url,
+                "one",
+                "the active tab keeps its draft"
+            );
+        });
+
+        click(cx, "request-tab-chip-1");
+        redraw(cx);
+        cx.update(|_, app| {
+            assert_eq!(
+                state.read(app).shell().draft().url,
+                "two",
+                "the other tab keeps its draft too"
             );
         });
     }
@@ -10585,6 +12612,292 @@ mod tests {
             cx.update(|_, app| view.read(app).widgets().variables_popover_open()),
             "a press inside the popover is not a dismissal"
         );
+    }
+
+    /// The table's own space belongs to the panel; the empty state and the
+    /// column header offer Add Variable rather than a row menu.
+    #[gpui::test]
+    async fn right_clicking_the_variable_table_opens_add_variable(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let _state = shell_state(&view, cx);
+        click(cx, "environment-chip");
+        redraw(cx);
+        let panel = cx.update(|_, app| view.read(app).widgets().global_panel.clone());
+
+        right_click(cx, "environment-variables-empty");
+        assert!(cx.update(|_, app| panel.read(app).blank_menu_open()));
+        assert_eq!(cx.update(|_, app| panel.read(app).menu_target()), None);
+        assert!(cx.debug_bounds("context-menu-panel").is_some());
+        assert!(cx.debug_bounds("variable-menu-add").is_some());
+
+        // A left press elsewhere closes it without adding a row. That press
+        // also dismisses the popover, so reopen it for the header check.
+        click(cx, "sidebar-search");
+        redraw(cx);
+        assert!(!cx.update(|_, app| panel.read(app).blank_menu_open()));
+        assert!(cx.update(|_, app| panel.read(app).rows().is_empty()));
+
+        // The column header, which appears once a row exists, opens the same
+        // menu without selecting or editing the row.
+        click(cx, "environment-chip");
+        click(cx, "defaults-add-variable");
+        redraw(cx);
+        right_click(cx, "environment-variable-headers");
+        cx.update(|_, app| {
+            let panel = panel.read(app);
+            assert!(panel.blank_menu_open());
+            assert_eq!(panel.menu_target(), None);
+            assert_eq!(panel.rows().len(), 1);
+            assert_eq!(panel.rows()[0].key.read(app).content(), "");
+        });
+        assert!(cx.debug_bounds("variable-menu-add").is_some());
+    }
+
+    /// Deleting the last variable leaves the table with nowhere to type, so
+    /// the keyboard falls back to the sidebar search.
+    #[gpui::test]
+    async fn deleting_the_only_variable_focuses_the_sidebar_search(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let _state = shell_state(&view, cx);
+        click(cx, "environment-chip");
+        redraw(cx);
+        click(cx, "defaults-add-variable");
+        redraw(cx);
+
+        let (panel, search, id) = cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
+            let panel = widgets.global_panel.clone();
+            let id = panel.read(app).rows()[0].id;
+            (panel, widgets.sidebar_search.clone(), id)
+        });
+        let key = cx.update(|_, app| panel.read(app).rows()[0].key.clone());
+        cx.update(|window, app| {
+            key.update(app, |input, cx| input.set_content("host", window, cx));
+        });
+        redraw(cx);
+
+        // The row's leftmost pixel is its own chrome; its fields start 4 px in.
+        let row = cx
+            .debug_bounds(leaked(format!("environment-variable-row-{id}")))
+            .expect("the row paints");
+        right_click_at(cx, point(row.left() + px(1.), row.center().y));
+        click(cx, "variable-menu-delete");
+        redraw(cx);
+
+        cx.update(|window, app| {
+            let panel = panel.read(app);
+            assert!(panel.rows().is_empty());
+            assert!(
+                panel.variables().is_empty(),
+                "the next Send uses no variables"
+            );
+            assert_eq!(panel.menu_target(), None, "choosing closes the menu");
+            assert!(!panel.blank_menu_open());
+            assert!(
+                search.read(app).is_focused(window),
+                "focus falls back to the sidebar search"
+            );
+        });
+    }
+
+    /// Every dismissal path: Escape returns the keyboard to the sidebar search
+    /// for the blank menu, and presses inside the popover close only the menu.
+    #[gpui::test]
+    async fn the_blank_variable_menu_dismisses_without_closing_the_popover(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx) = shell_window(cx);
+        let _state = shell_state(&view, cx);
+        click(cx, "environment-chip");
+        redraw(cx);
+        let (panel, search) = cx.update(|_, app| {
+            let widgets = view.read(app).widgets();
+            (widgets.global_panel.clone(), widgets.sidebar_search.clone())
+        });
+
+        let body = cx
+            .debug_bounds("variables-table-body")
+            .expect("the table body paints");
+        let blank = point(body.left() + px(10.), body.bottom() - px(10.));
+        right_click_at(cx, blank);
+        cx.update(|window, app| {
+            assert!(panel.read(app).blank_menu_open());
+            assert!(panel.read(app).menu_is_focused(window));
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        cx.update(|window, app| {
+            assert!(!panel.read(app).blank_menu_open(), "Escape closes the menu");
+            assert!(
+                search.read(app).is_focused(window),
+                "focus falls back to the sidebar search"
+            );
+            assert!(
+                view.read(app).widgets().variables_popover_open(),
+                "the popover stays open"
+            );
+        });
+
+        // A left press on the popover's frame closes only the menu.
+        let popover = cx.debug_bounds("variables-popover").expect("popover");
+        let frame = point(popover.left() + px(40.), popover.top() + px(10.));
+        right_click_at(cx, blank);
+        cx.simulate_click(frame, gpui::Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+        cx.update(|_, app| {
+            assert!(!panel.read(app).blank_menu_open());
+            assert!(view.read(app).widgets().variables_popover_open());
+        });
+
+        // So does a right press there.
+        right_click_at(cx, blank);
+        right_click_at(cx, frame);
+        cx.update(|_, app| {
+            assert!(!panel.read(app).blank_menu_open());
+            assert!(view.read(app).widgets().variables_popover_open());
+        });
+    }
+
+    /// The row menu and the blank-space menu are one state: a right press on
+    /// the other kind of surface retargets instead of stacking a second menu.
+    #[gpui::test]
+    async fn right_presses_retarget_between_rows_and_blank_space(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let _state = shell_state(&view, cx);
+        click(cx, "environment-chip");
+        redraw(cx);
+        click(cx, "defaults-add-variable");
+        redraw(cx);
+
+        let (panel, id) = cx.update(|_, app| {
+            let panel = view.read(app).widgets().global_panel.clone();
+            let id = panel.read(app).rows()[0].id;
+            (panel, id)
+        });
+        let row = cx
+            .debug_bounds(leaked(format!("environment-variable-row-{id}")))
+            .expect("the row paints");
+        let row_chrome = point(row.left() + px(1.), row.center().y);
+        let body = cx
+            .debug_bounds("variables-table-body")
+            .expect("the table body paints");
+        let blank = point(body.left() + px(10.), body.bottom() - px(10.));
+
+        right_click_at(cx, row_chrome);
+        assert_eq!(
+            cx.update(|_, app| panel.read(app).menu_target()),
+            Some(id),
+            "the row menu opens on the row"
+        );
+
+        right_click_at(cx, blank);
+        cx.update(|_, app| {
+            let panel = panel.read(app);
+            assert!(
+                panel.blank_menu_open(),
+                "blank space retargets to Add Variable"
+            );
+            assert_eq!(panel.menu_target(), None);
+        });
+
+        right_click_at(cx, row_chrome);
+        cx.update(|_, app| {
+            let panel = panel.read(app);
+            assert_eq!(panel.menu_target(), Some(id), "the row retargets back");
+            assert!(!panel.blank_menu_open());
+            assert_eq!(panel.rows().len(), 1, "retargeting never adds rows");
+        });
+    }
+
+    /// The workspace-defaults table is the same panel and offers the same
+    /// row menu and actions when no environment is active.
+    #[gpui::test]
+    async fn the_workspace_defaults_table_offers_the_same_row_menu(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let _state = shell_state(&view, cx);
+        click(cx, "environment-chip");
+        redraw(cx);
+        assert!(cx.debug_bounds("defaults-add-variable").is_some());
+        click(cx, "defaults-add-variable");
+        redraw(cx);
+
+        let (panel, id) = cx.update(|_, app| {
+            let panel = view.read(app).widgets().global_panel.clone();
+            let id = panel.read(app).rows()[0].id;
+            (panel, id)
+        });
+        let key = cx.update(|_, app| panel.read(app).rows()[0].key.clone());
+        cx.update(|window, app| {
+            key.update(app, |input, cx| input.set_content("host", window, cx));
+        });
+        redraw(cx);
+
+        let row = cx
+            .debug_bounds(leaked(format!("environment-variable-row-{id}")))
+            .expect("the row paints");
+        right_click_at(cx, point(row.left() + px(1.), row.center().y));
+        cx.update(|_, app| {
+            assert_eq!(panel.read(app).menu_target(), Some(id));
+        });
+        assert!(cx.debug_bounds("variable-menu-duplicate").is_some());
+        assert!(cx.debug_bounds("variable-menu-insert-below").is_some());
+        assert!(cx.debug_bounds("variable-menu-delete").is_some());
+
+        click(cx, "variable-menu-duplicate");
+        redraw(cx);
+        cx.update(|window, app| {
+            let panel = panel.read(app);
+            assert_eq!(panel.rows().len(), 2);
+            assert_eq!(panel.rows()[1].key.read(app).content(), "host");
+            assert_eq!(panel.menu_target(), None);
+            assert!(
+                panel.rows()[1].key.read(app).is_focused(window),
+                "the copy's key takes the keyboard"
+            );
+        });
+    }
+
+    /// The blank menu opens from the table's bottom-right corner and clamps
+    /// inside the window instead of running off the edge.
+    #[gpui::test]
+    async fn a_variable_menu_near_the_window_edge_stays_inside(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let _state = shell_state(&view, cx);
+        cx.simulate_resize(gpui::size(px(900.), px(600.)));
+        cx.run_until_parked();
+        click(cx, "environment-chip");
+        redraw(cx);
+        let panel = cx.update(|_, app| view.read(app).widgets().global_panel.clone());
+
+        let body = cx
+            .debug_bounds("variables-table-body")
+            .expect("the table body paints");
+        let pointer = point(body.right() - px(2.), body.bottom() - px(2.));
+        right_click_at(cx, pointer);
+        assert!(cx.update(|_, app| panel.read(app).blank_menu_open()));
+
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let menu = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        assert!(menu.left() >= px(0.) && menu.top() >= px(0.));
+        assert!(
+            menu.right() <= viewport.width,
+            "it stays inside the right edge"
+        );
+        assert!(
+            menu.bottom() <= viewport.height,
+            "it stays inside the bottom edge"
+        );
+        if pointer.x + menu.size.width > viewport.width {
+            assert!(
+                menu.right() <= pointer.x,
+                "an overhanging menu flips left of the pointer"
+            );
+        }
     }
 
     /// The rail has one entry per state: selecting an environment activates it,
@@ -13114,6 +15427,785 @@ mod tests {
         });
     }
 
+    /// The popover keeps its clicks from the shell's dismissal pass, so it
+    /// runs that pass itself: a click on its blank space closes an open
+    /// environment row menu without closing the popover.
+    #[gpui::test]
+    async fn blank_space_in_the_variables_popover_closes_an_environment_row_menu(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        seed_environment(&store, "Dev", &[]);
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let _state = shell_state(&view, cx);
+        click(cx, "environment-chip");
+        right_click(cx, "environment-row-dev");
+        assert!(
+            cx.debug_bounds("row-menu-panel").is_some(),
+            "the environment row menu is open"
+        );
+
+        // The table's empty lower half: inside the popover, below every row.
+        let body = cx
+            .debug_bounds("variables-table-body")
+            .expect("the table body paints");
+        let blank = point(body.center().x, body.bottom() - px(16.));
+        assert!(
+            !cx.debug_bounds("row-menu-panel")
+                .expect("the row menu paints")
+                .contains(&blank),
+            "the press lands outside the menu"
+        );
+        cx.simulate_click(blank, Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+
+        cx.update(|_, app| {
+            assert_eq!(
+                view.read(app).widgets().row_menu(),
+                None,
+                "a click on the popover's blank space closes the row menu"
+            );
+        });
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().variables_popover_open()),
+            "the popover itself stays open"
+        );
+    }
+
+    #[gpui::test]
+    async fn right_clicking_below_the_rows_opens_the_blank_menu_at_the_pointer(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx) = welcome_window(cx);
+        let pointer = blank_space_point(cx);
+
+        right_click_at(cx, pointer);
+
+        assert!(
+            blank_menu_open(&view, cx),
+            "the collections body's empty space opens the blank-space menu"
+        );
+        assert_eq!(blank_menu_position(&view, cx), pointer);
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the blank-space menu paints");
+        assert_eq!(panel.origin, pointer, "the menu is anchored at the pointer");
+        assert_eq!(panel.size, blank_menu_size(2, 0));
+    }
+
+    #[gpui::test]
+    async fn the_empty_collections_row_opens_the_blank_menu(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = welcome_window(cx);
+
+        right_click(cx, "collections-empty");
+
+        assert!(blank_menu_open(&view, cx));
+        assert_eq!(
+            cx.debug_bounds("context-menu-panel")
+                .expect("the menu paints")
+                .size,
+            blank_menu_size(2, 0)
+        );
+    }
+
+    #[gpui::test]
+    async fn a_collapsed_collections_body_opens_the_blank_menu(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        click_row(cx, leaked(format!("collection-row-{slug}")));
+        click(cx, "collections-toggle");
+        redraw(cx);
+        assert!(cx.update(|_, app| state.read(app).collections_collapsed()));
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+
+        assert!(blank_menu_open(&view, cx));
+        assert!(
+            cx.update(|_, app| state.read(app).collections_collapsed()),
+            "a right press in a closed section changes no disclosure state"
+        );
+        // The menu is panel-level, so the closed section still offers its
+        // fixed entries: New Collection and Import from File….
+        assert_eq!(
+            cx.debug_bounds("context-menu-panel")
+                .expect("the menu paints")
+                .size,
+            blank_menu_size(2, 0)
+        );
+    }
+
+    #[gpui::test]
+    async fn the_header_search_history_and_environment_do_not_open_the_blank_menu(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx, _store, _collection, _request) = seeded_shell(cx, "Demo", "Ping");
+
+        for selector in [
+            "collections-toggle-label",
+            "history-toggle-label",
+            "environment-chip",
+            "sidebar-new-collection",
+        ] {
+            right_click(cx, selector);
+            assert!(
+                !blank_menu_open(&view, cx),
+                "right-clicking {selector} opens no blank-space menu"
+            );
+        }
+
+        // The search field has its own text menu; the body's menu must not
+        // replace or join it.
+        right_click(cx, "sidebar-search");
+        assert!(!blank_menu_open(&view, cx));
+        assert!(
+            cx.debug_bounds("context-menu-panel").is_some(),
+            "the search field paints its own menu"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_blank_menu_lists_only_the_entries_that_can_run(cx: &mut TestAppContext) {
+        let (_dir, _view, cx) = welcome_window(cx);
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+
+        assert_eq!(
+            cx.debug_bounds("context-menu-panel")
+                .expect("the menu paints")
+                .size,
+            blank_menu_size(2, 0),
+            "only New Collection and Import can run"
+        );
+        assert!(cx.debug_bounds("blank-menu-new-collection").is_some());
+        assert!(cx.debug_bounds("blank-menu-import").is_some());
+        for omitted in [
+            "blank-menu-new-request",
+            "blank-menu-new-folder",
+            "blank-menu-clear-search",
+        ] {
+            assert!(
+                cx.debug_bounds(omitted).is_none(),
+                "{omitted} is omitted rather than painted disabled"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn the_import_entry_is_omitted_while_an_import_is_in_flight(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = welcome_window(cx);
+        with_app_state(&view, cx, |state, cx, _| state.set_importing(true, cx));
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+
+        assert_eq!(
+            cx.debug_bounds("context-menu-panel")
+                .expect("the menu paints")
+                .size,
+            blank_menu_size(1, 0)
+        );
+        assert!(cx.debug_bounds("blank-menu-new-collection").is_some());
+        assert!(
+            cx.debug_bounds("blank-menu-import").is_none(),
+            "an import already in flight takes its entry out of the menu"
+        );
+    }
+
+    #[gpui::test]
+    async fn creating_a_collection_from_empty_space_starts_its_rename(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+        click(cx, "blank-menu-new-collection");
+        redraw(cx);
+
+        assert!(!blank_menu_open(&view, cx));
+        let slug = cx.update(|_, app| {
+            state
+                .read(app)
+                .workspace()
+                .collections
+                .iter()
+                .find(|entry| entry.collection.name == "New Collection")
+                .map(|entry| entry.collection.id.clone())
+                .expect("the collection is created")
+        });
+        assert_eq!(
+            cx.update(|_, app| state
+                .read(app)
+                .shell()
+                .selected_collection()
+                .map(str::to_owned)),
+            Some(slug.clone()),
+            "the new collection is selected"
+        );
+        assert!(cx.update(|_, app| state.read(app).collection_expanded(&slug)));
+        assert!(!cx.update(|_, app| state.read(app).collections_collapsed()));
+        assert_eq!(
+            cx.update(|_, app| state.read(app).workspace().rename_target.clone()),
+            Some(crate::workspace::RenameTarget::Collection { slug: slug.clone() })
+        );
+        assert_eq!(
+            cx.update(|_, app| view
+                .read(app)
+                .widgets()
+                .rename_input()
+                .expect("the rename opens")
+                .read(app)
+                .content()
+                .to_owned()),
+            "New Collection"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("collection-row-{slug}")))
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    async fn importing_from_empty_space_closes_the_menu(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+        click(cx, "blank-menu-import");
+        redraw(cx);
+
+        assert!(
+            !blank_menu_open(&view, cx),
+            "choosing Import closes the menu"
+        );
+        assert!(
+            !cx.update(|_, app| state.read(app).importing()),
+            "the test platform never starts a platform file dialog"
+        );
+        assert!(
+            cx.update(|_, app| state.read(app).workspace().collections.is_empty()),
+            "no collection is created"
+        );
+    }
+
+    #[gpui::test]
+    async fn clearing_the_search_from_the_no_match_state_restores_the_tree(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        click_row(cx, leaked(format!("collection-row-{slug}")));
+        set_sidebar_search(&view, cx, "nothing");
+        assert!(cx.debug_bounds("collections-no-matches").is_some());
+
+        right_click(cx, "collections-no-matches");
+        assert!(blank_menu_open(&view, cx));
+        assert_eq!(
+            cx.debug_bounds("context-menu-panel")
+                .expect("the menu paints")
+                .size,
+            blank_menu_size(3, 1),
+            "the non-empty filter adds Clear Search"
+        );
+
+        click(cx, "blank-menu-clear-search");
+        redraw(cx);
+
+        assert!(!blank_menu_open(&view, cx));
+        assert_eq!(
+            cx.update(|_, app| state.read(app).sidebar_filter().to_owned()),
+            ""
+        );
+        assert_eq!(
+            cx.update(|_, app| view
+                .read(app)
+                .widgets()
+                .sidebar_search
+                .read(app)
+                .content()
+                .to_owned()),
+            "",
+            "the search field is cleared with the filter"
+        );
+        assert_eq!(
+            cx.update(|_, app| state
+                .read(app)
+                .shell()
+                .selected_collection()
+                .map(str::to_owned)),
+            Some(slug.clone()),
+            "the selection survives the cleared search"
+        );
+        assert!(cx.update(|_, app| state.read(app).collection_expanded(&slug)));
+        let labels = cx.update(|_, app| state.read(app).navigation_row_labels());
+        assert!(labels.iter().any(|label| label == "Demo"));
+        assert!(labels.iter().any(|label| label == "Ping"));
+    }
+
+    #[gpui::test]
+    async fn escape_closes_the_blank_menu_and_returns_focus_to_the_editor(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        click_row(cx, leaked(format!("request-row-{}", request.id)));
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+        assert!(blank_menu_open(&view, cx));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+
+        assert!(!blank_menu_open(&view, cx), "Escape closes the blank menu");
+        cx.simulate_keystrokes("h i");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, app| state.read(app).shell().draft().url.clone()),
+            "hi",
+            "typing after Escape lands in the active request's URL field"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_left_click_outside_closes_the_blank_menu_without_acting(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        click_row(cx, leaked(format!("request-row-{}", request.id)));
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+        assert!(blank_menu_open(&view, cx));
+
+        let outside = cx
+            .debug_bounds("response-region")
+            .expect("the response region paints");
+        cx.simulate_click(outside.center(), Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+
+        assert!(
+            !blank_menu_open(&view, cx),
+            "a press outside closes the menu"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).opened_request()),
+            Some(request.id)
+        );
+        assert_eq!(
+            cx.update(|_, app| state
+                .read(app)
+                .workspace()
+                .collection(&collection.id)
+                .expect("collection")
+                .requests
+                .len()),
+            1,
+            "no request is created"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).workspace().collections.len()),
+            1,
+            "no collection is created"
+        );
+    }
+
+    #[gpui::test]
+    async fn right_clicking_empty_space_moves_the_blank_menu(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        let first = blank_space_point(cx);
+        right_click_at(cx, first);
+        assert_eq!(blank_menu_position(&view, cx), first);
+
+        let body = cx
+            .debug_bounds("collections-body")
+            .expect("the body paints");
+        let second = point(first.x, body.center().y);
+        assert!(
+            second.y < first.y,
+            "the second press lands above the open panel"
+        );
+        right_click_at(cx, second);
+
+        assert!(blank_menu_open(&view, cx));
+        assert_eq!(
+            blank_menu_position(&view, cx),
+            second,
+            "a second right press re-anchors the menu"
+        );
+    }
+
+    #[gpui::test]
+    async fn right_clicking_inside_the_blank_menu_leaves_it_open(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        let anchor = blank_space_point(cx);
+        right_click_at(cx, anchor);
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+
+        right_click_at(cx, panel.center());
+
+        assert!(
+            blank_menu_open(&view, cx),
+            "a right press inside the panel is consumed"
+        );
+        assert_eq!(blank_menu_position(&view, cx), anchor);
+        assert_eq!(cx.update(|_, app| state.read(app).opened_request()), None);
+        assert_eq!(
+            cx.update(|_, app| state
+                .read(app)
+                .workspace()
+                .collection(&collection.id)
+                .expect("collection")
+                .requests
+                .len()),
+            1,
+            "a right press runs no menu action"
+        );
+    }
+
+    #[gpui::test]
+    async fn right_clicking_empty_space_changes_no_state(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let request = store
+            .create_request(&collection.id, "Ping")
+            .expect("request");
+        let environment = seed_environment(&store, "Dev", &[("host", "example.test")]);
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        with_app_state(&view, cx, |state, cx, _| {
+            state.select_environment(Some(environment), cx)
+        });
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        click_row(cx, leaked(format!("request-row-{}", request.id)));
+        redraw(cx);
+
+        let snapshot = cx.update(|_, app| {
+            let app = state.read(app);
+            (
+                app.shell().selected_collection().map(str::to_owned),
+                app.opened_request(),
+                app.collection_expanded(&collection.id),
+                app.collections_collapsed(),
+                app.active_environment().map(str::to_owned),
+                app.tab_summaries().len(),
+                app.active_tab_position().0,
+                app.workspace().rename_target.clone(),
+                app.shell().draft().url.clone(),
+                app.workspace()
+                    .collection(&collection.id)
+                    .map(|entry| entry.requests.len()),
+            )
+        });
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+
+        assert!(blank_menu_open(&view, cx));
+        assert_eq!(
+            cx.update(|_, app| {
+                let app = state.read(app);
+                (
+                    app.shell().selected_collection().map(str::to_owned),
+                    app.opened_request(),
+                    app.collection_expanded(&collection.id),
+                    app.collections_collapsed(),
+                    app.active_environment().map(str::to_owned),
+                    app.tab_summaries().len(),
+                    app.active_tab_position().0,
+                    app.workspace().rename_target.clone(),
+                    app.shell().draft().url.clone(),
+                    app.workspace()
+                        .collection(&collection.id)
+                        .map(|entry| entry.requests.len()),
+                )
+            }),
+            snapshot,
+            "opening the blank-space menu changes no state"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_row_right_click_replaces_the_blank_menu(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        click_row(cx, leaked(format!("collection-row-{slug}")));
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+        assert!(blank_menu_open(&view, cx));
+
+        right_click(cx, leaked(format!("request-row-{}", request.id)));
+
+        assert!(
+            !blank_menu_open(&view, cx),
+            "a row menu replaces the blank-space menu"
+        );
+        cx.update(|_, app| {
+            assert_eq!(
+                view.read(app).widgets().row_menu(),
+                Some(&crate::workspace::RowMenuTarget::Request {
+                    slug: slug.clone(),
+                    id: request.id,
+                })
+            );
+            assert_eq!(
+                state.read(app).opened_request(),
+                None,
+                "right-clicking the row opens nothing"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn the_blank_menu_replaces_an_open_row_menu(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        click_row(cx, leaked(format!("collection-row-{slug}")));
+        right_click(cx, leaked(format!("collection-row-{slug}")));
+        cx.update(|_, app| {
+            assert_eq!(
+                view.read(app).widgets().row_menu(),
+                Some(&crate::workspace::RowMenuTarget::Collection { slug: slug.clone() })
+            );
+        });
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+
+        assert!(blank_menu_open(&view, cx));
+        assert!(cx.update(|_, app| view.read(app).widgets().row_menu().is_none()));
+        assert_eq!(cx.update(|_, app| state.read(app).opened_request()), None);
+    }
+
+    /// The editor's table menu and the sidebar's row menu replace each other
+    /// through the overlay host's one-capturing-surface rule.
+    #[gpui::test]
+    async fn the_table_menu_and_a_sidebar_row_menu_replace_each_other(cx: &mut TestAppContext) {
+        use crate::views::request_editor::{RowKind, TableMenuTarget};
+
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        let editor = cx.update(|_, app| state.read(app).request_editor().clone());
+        let slug = collection.id.clone();
+
+        right_click(cx, leaked(format!("collection-row-{slug}")));
+        assert!(cx.update(|_, app| view.read(app).widgets().row_menu().is_some()));
+
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.open_table_menu(
+                    TableMenuTarget::Blank {
+                        kind: RowKind::Query,
+                    },
+                    point(px(20.), px(20.)),
+                    window,
+                    cx,
+                );
+            });
+        });
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view
+                .read(app)
+                .widgets()
+                .overlays()
+                .contains(&OverlayKind::TableMenu)),
+            "the editor's table menu reaches the host"
+        );
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().row_menu().is_none()),
+            "the table menu replaces the sidebar row menu"
+        );
+
+        right_click(cx, leaked(format!("collection-row-{slug}")));
+        assert!(
+            !cx.update(|_, app| editor.read(app).table_menu_open()),
+            "the sidebar row menu closes the table menu"
+        );
+        assert!(
+            cx.update(|_, app| !view
+                .read(app)
+                .widgets()
+                .overlays()
+                .contains(&OverlayKind::TableMenu)),
+            "the host no longer reports the table menu"
+        );
+    }
+
+    /// The editor's table menu and the response body menu replace each other:
+    /// each right press is outside the other surface, so the open one is
+    /// dismissed while the new one opens.
+    #[gpui::test]
+    async fn the_table_menu_and_the_response_menu_replace_each_other(cx: &mut TestAppContext) {
+        let server = LocalServer::spawn(Duration::from_millis(10));
+        let (_dir, view, cx, _store, _collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        let editor = cx.update(|_, app| state.read(app).request_editor().clone());
+        let viewer = cx.update(|_, app| state.read(app).response_viewer().clone());
+        set_url(&state, cx, server.url());
+
+        let bounds = cx
+            .debug_bounds("send-button")
+            .expect("send button should be laid out");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        wait_for(&state, cx, |shell| shell.current_response().is_some());
+        redraw(cx);
+
+        right_click(cx, "response-raw-body-code-0");
+        assert!(
+            cx.update(|_, app| viewer.read(app).body_menu_open()),
+            "the response menu is open"
+        );
+
+        // A right press on the Params table's blank surface opens the table
+        // menu and, being outside the response panel, dismisses it.
+        let scroll = cx
+            .debug_bounds("request-tab-scroll")
+            .expect("the Params table scrolls");
+        let pointer = point(scroll.center().x, scroll.bottom() - px(4.));
+        right_click_at(cx, pointer);
+
+        assert!(
+            !cx.update(|_, app| viewer.read(app).body_menu_open()),
+            "the table menu closes the response menu"
+        );
+        assert!(
+            cx.update(|_, app| editor.read(app).table_menu_open()),
+            "the table menu is open"
+        );
+        assert!(
+            cx.update(|_, app| view
+                .read(app)
+                .widgets()
+                .overlays()
+                .contains(&OverlayKind::TableMenu)),
+            "the host reports the table menu"
+        );
+
+        right_click(cx, "response-raw-body-code-0");
+        assert!(
+            !cx.update(|_, app| editor.read(app).table_menu_open()),
+            "the response menu closes the table menu"
+        );
+        assert!(
+            cx.update(|_, app| viewer.read(app).body_menu_open()),
+            "the response menu is open again"
+        );
+    }
+
+    #[gpui::test]
+    async fn opening_another_context_menu_closes_the_blank_menu(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+        assert!(blank_menu_open(&view, cx));
+        right_click(cx, "request-tab-chip-0");
+        assert!(
+            !blank_menu_open(&view, cx),
+            "the tab menu replaces the blank-space menu"
+        );
+        cx.update(|_, app| {
+            assert_eq!(
+                view.read(app).widgets().tab_menu(),
+                Some(state.read(app).active_tab_position().0)
+            );
+        });
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+        assert!(blank_menu_open(&view, cx));
+        assert!(cx.update(|_, app| view.read(app).widgets().tab_menu().is_none()));
+
+        click(cx, "sidebar-new-collection");
+        redraw(cx);
+        assert!(
+            !blank_menu_open(&view, cx),
+            "the Collections menu replaces the blank-space menu"
+        );
+        assert!(cx.update(|_, app| view.read(app).widgets().collections_menu_open()));
+        assert!(cx.debug_bounds("collections-menu-panel").is_some());
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+        assert!(blank_menu_open(&view, cx));
+        assert!(
+            cx.update(|_, app| !view.read(app).widgets().collections_menu_open()),
+            "the blank-space menu replaces the Collections menu"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_blank_menu_near_the_window_edge_stays_inside_the_viewport(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        click_row(cx, leaked(format!("collection-row-{slug}")));
+        click_row(cx, leaked(format!("collection-row-{slug}")));
+        assert!(!cx.update(|_, app| state.read(app).collection_expanded(&slug)));
+        set_sidebar_search(&view, cx, "nothing");
+
+        cx.simulate_resize(gpui::size(px(400.), px(600.)));
+        cx.run_until_parked();
+        redraw(cx);
+
+        let body = cx
+            .debug_bounds("collections-body")
+            .expect("the body paints");
+        let pointer = point(body.right() - px(3.), body.bottom() - px(3.));
+        let menu = blank_menu_size(3, 1);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        assert!(
+            pointer.x + menu.width > viewport.width,
+            "the menu must overflow the right edge to exercise the clamp"
+        );
+        assert!(
+            pointer.y + menu.height > viewport.height,
+            "the menu must overflow the bottom edge to exercise the clamp"
+        );
+
+        right_click_at(cx, pointer);
+
+        assert!(blank_menu_open(&view, cx));
+        let expected = context_menu::clamped_position(pointer, menu, viewport);
+        assert_ne!(expected, pointer, "the clamp moved the menu");
+        assert_eq!(blank_menu_position(&view, cx), expected);
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        assert_eq!(panel.origin, expected);
+        assert_eq!(panel.size, menu);
+        assert!(panel.left() >= px(0.));
+        assert!(panel.top() >= px(0.));
+        assert!(panel.right() <= viewport.width);
+        assert!(panel.bottom() <= viewport.height);
+        assert!(cx.debug_bounds("blank-menu-clear-search").is_some());
+    }
+
     #[gpui::test]
     async fn the_three_dot_menu_still_works_and_escape_closes_it(cx: &mut TestAppContext) {
         let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
@@ -13189,6 +16281,81 @@ mod tests {
                 "a left click outside closes the row menu"
             )
         });
+    }
+
+    /// A right press on the response body closes the sidebar's row menu, so at
+    /// most one context menu is open.
+    #[gpui::test]
+    async fn the_response_menu_replaces_an_open_row_menu(cx: &mut TestAppContext) {
+        let server = LocalServer::spawn(Duration::from_millis(10));
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, server.url());
+
+        let bounds = cx
+            .debug_bounds("send-button")
+            .expect("send button should be laid out");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        wait_for(&state, cx, |shell| shell.current_response().is_some());
+        redraw(cx);
+        let viewer = cx.update(|_, app| state.read(app).response_viewer().clone());
+        assert!(
+            cx.debug_bounds("response-raw-body-code-0").is_some(),
+            "a text response opens in the Raw view"
+        );
+
+        right_click(cx, leaked(format!("collection-row-{}", collection.id)));
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().row_menu().is_some()),
+            "the sidebar row menu is open"
+        );
+
+        right_click(cx, "response-raw-body-code-0");
+
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().row_menu().is_none()),
+            "the response menu closes the row menu"
+        );
+        assert!(
+            cx.update(|_, app| viewer.read(app).body_menu_open()),
+            "the response menu is open"
+        );
+    }
+
+    /// The reverse: opening a sidebar row menu closes the response body menu.
+    #[gpui::test]
+    async fn a_row_menu_replaces_the_open_response_menu(cx: &mut TestAppContext) {
+        let server = LocalServer::spawn(Duration::from_millis(10));
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, server.url());
+
+        let bounds = cx
+            .debug_bounds("send-button")
+            .expect("send button should be laid out");
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        wait_for(&state, cx, |shell| shell.current_response().is_some());
+        redraw(cx);
+        let viewer = cx.update(|_, app| state.read(app).response_viewer().clone());
+
+        right_click(cx, "response-raw-body-code-0");
+        assert!(
+            cx.update(|_, app| viewer.read(app).body_menu_open()),
+            "the response menu is open"
+        );
+
+        right_click(cx, leaked(format!("collection-row-{}", collection.id)));
+
+        assert!(
+            cx.update(|_, app| !viewer.read(app).body_menu_open()),
+            "the row menu closes the response menu"
+        );
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().row_menu().is_some()),
+            "the row menu is open"
+        );
     }
 
     #[gpui::test]
@@ -16976,6 +20143,1119 @@ mod tests {
         assert!(
             built < 100,
             "only the viewport and overdraw are constructed (built {built})"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_history_menu_lists_open_copy_url_separator_and_delete(cx: &mut TestAppContext) {
+        use bytes::Bytes;
+        use posthaste_core::history::HistoryEntry;
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+
+        let mut spec = RequestSpec::new("Ping");
+        spec.method = HttpMethod::Get;
+        spec.url = "http://example.test/alpha".to_owned();
+        let entry = HistoryEntry::completed(
+            1_700_000_000_000,
+            &spec,
+            &ResponseRecord {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::copy_from_slice(b"{}"),
+                duration: Duration::from_millis(5),
+                truncated: false,
+                cookies: Vec::new(),
+            },
+        );
+        let id = entry.id;
+        let url = entry.request.url.clone();
+        cx.update(|_, app| state.update(app, |state, _| state.record_test_history(entry)));
+
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.open_history_menu(id, url.clone(), point(px(40.), px(40.)), cx);
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+
+        // The entries the panel paints are Open, Copy URL, a separator, and
+        // Delete Entry, in that order.
+        let entries = history_menu_entries(view.downgrade(), id, &url);
+        match entries.as_slice() {
+            [
+                context_menu::ContextMenuEntry::Action(open),
+                context_menu::ContextMenuEntry::Action(copy),
+                context_menu::ContextMenuEntry::Separator,
+                context_menu::ContextMenuEntry::Action(delete),
+            ] => {
+                assert_eq!(open.label.as_ref(), i18n::t(Key::HistoryMenuOpen));
+                assert_eq!(copy.label.as_ref(), i18n::t(Key::HistoryMenuCopyUrl));
+                assert_eq!(delete.label.as_ref(), i18n::t(Key::HistoryMenuDeleteEntry));
+                assert!(
+                    delete.destructive && !open.destructive && !copy.destructive,
+                    "Delete Entry is the destructive item"
+                );
+            }
+            _ => panic!("the history menu paints Open, Copy URL, a separator, and Delete Entry"),
+        }
+
+        let open = cx.debug_bounds("history-menu-open").expect("Open paints");
+        let copy = cx
+            .debug_bounds("history-menu-copy-url")
+            .expect("Copy URL paints");
+        let delete = cx
+            .debug_bounds("history-menu-delete")
+            .expect("Delete Entry paints");
+        assert!(open.top() < copy.top(), "Open leads the menu");
+        assert!(copy.top() < delete.top(), "Delete Entry closes the menu");
+        assert!(
+            delete.top() - copy.top() > copy.top() - open.top(),
+            "the separator takes its own row between Copy URL and Delete Entry"
+        );
+
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        assert_eq!(
+            panel.size,
+            context_menu::size(&entries),
+            "the panel matches the shared menu's computed size"
+        );
+    }
+
+    /// A right press on a history row opens the shared menu at the pointer
+    /// without selecting the entry, and a press on another row retargets the
+    /// one open menu instead of stacking a second.
+    #[gpui::test]
+    async fn right_pressing_a_history_row_opens_the_menu_without_selecting(
+        cx: &mut TestAppContext,
+    ) {
+        use bytes::Bytes;
+        use posthaste_core::history::HistoryEntry;
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        let entry = |path: &str, timestamp_ms: u64| {
+            let mut spec = RequestSpec::new("Ping");
+            spec.method = HttpMethod::Get;
+            spec.url = format!("http://example.test/{path}");
+            HistoryEntry::completed(
+                timestamp_ms,
+                &spec,
+                &ResponseRecord {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Bytes::copy_from_slice(b"{}"),
+                    duration: Duration::from_millis(5),
+                    truncated: false,
+                    cookies: Vec::new(),
+                },
+            )
+        };
+        let alpha = entry("alpha", 1_700_000_000_000);
+        let beta = entry("beta", 1_700_000_001_000);
+        let (alpha_id, alpha_url) = (alpha.id, alpha.request.url.clone());
+        let (beta_id, beta_url) = (beta.id, beta.request.url.clone());
+        cx.update(|_, app| {
+            state.update(app, |state, _| {
+                state.record_test_history(alpha);
+                state.record_test_history(beta);
+            });
+        });
+        click(cx, "history-toggle");
+        redraw(cx);
+
+        right_click(cx, leaked(format!("history-row-{alpha_id}")));
+        redraw(cx);
+
+        assert_eq!(
+            cx.update(|_, app| state.read(app).selected_history()),
+            None,
+            "a right press does not select the entry"
+        );
+        let menu = cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .history_menu()
+                .map(|menu| (menu.id, menu.url.clone()))
+        });
+        assert_eq!(
+            menu,
+            Some((alpha_id, alpha_url.clone())),
+            "the menu targets the pressed row"
+        );
+        let open_menus = cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .overlays()
+                .iter()
+                .filter(|entry| matches!(entry.kind, OverlayKind::HistoryMenu(_)))
+                .count()
+        });
+        assert_eq!(open_menus, 1, "one menu is open");
+        let entries = history_menu_entries(view.downgrade(), alpha_id, &alpha_url);
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        assert_eq!(
+            panel.size,
+            context_menu::size(&entries),
+            "the panel matches the shared menu's computed size"
+        );
+
+        // The open menu can cover the neighbouring row, so the second press
+        // lands on the row's left edge, outside the panel.
+        let beta_row = cx
+            .debug_bounds(leaked(format!("history-row-{beta_id}")))
+            .expect("the other row paints");
+        right_click_at(cx, point(beta_row.left() + px(1.), beta_row.center().y));
+
+        let menu = cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .history_menu()
+                .map(|menu| (menu.id, menu.url.clone()))
+        });
+        assert_eq!(
+            menu,
+            Some((beta_id, beta_url)),
+            "a press on another row retargets the open menu"
+        );
+        let open_menus = cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .overlays()
+                .iter()
+                .filter(|entry| matches!(entry.kind, OverlayKind::HistoryMenu(_)))
+                .count()
+        });
+        assert_eq!(open_menus, 1, "the menu is retargeted, not stacked");
+        assert_eq!(
+            cx.update(|_, app| state.read(app).selected_history()),
+            None,
+            "the second right press does not select either"
+        );
+    }
+
+    /// A right press on the welcome screen's Recent history row opens the same
+    /// menu without leaving the welcome screen or selecting the entry.
+    #[gpui::test]
+    async fn right_pressing_a_welcome_recent_row_opens_the_menu(cx: &mut TestAppContext) {
+        use bytes::Bytes;
+        use posthaste_core::history::HistoryEntry;
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        let (_dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+        let mut spec = RequestSpec::new("Ping");
+        spec.method = HttpMethod::Get;
+        spec.url = "http://example.test/alpha".to_owned();
+        let entry = HistoryEntry::completed(
+            1_700_000_000_000,
+            &spec,
+            &ResponseRecord {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::copy_from_slice(b"{}"),
+                duration: Duration::from_millis(5),
+                truncated: false,
+                cookies: Vec::new(),
+            },
+        );
+        let (id, url) = (entry.id, entry.request.url.clone());
+        cx.update(|_, app| state.update(app, |state, _| state.record_test_history(entry)));
+        redraw(cx);
+
+        right_click(cx, leaked(format!("welcome-recent-history-{id}")));
+        redraw(cx);
+
+        assert_eq!(
+            cx.update(|_, app| state.read(app).selected_history()),
+            None,
+            "a right press does not select the entry"
+        );
+        let menu = cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .history_menu()
+                .map(|menu| (menu.id, menu.url.clone()))
+        });
+        assert_eq!(menu, Some((id, url)), "the welcome row opens the same menu");
+        assert!(
+            cx.debug_bounds("context-menu-panel").is_some(),
+            "the menu paints"
+        );
+        assert!(
+            cx.debug_bounds("welcome-panel").is_some(),
+            "the right press leaves the welcome screen in place"
+        );
+    }
+
+    /// A shell booted on the welcome screen whose workspace holds one saved
+    /// request, opened once and closed again so it appears in Recent.
+    fn welcome_with_recent_request(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<AppShell>,
+        &mut VisualTestContext,
+        String,
+        posthaste_core::model::RequestSpec,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let mut request = store
+            .create_request(&collection.id, "Ping")
+            .expect("request");
+        request.url = "https://example.test/ping".to_owned();
+        store
+            .save_request(&collection.id, &request)
+            .expect("save the request URL");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_on_boot(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.open_saved_request(request.id, cx, widgets)
+                })
+            });
+        });
+        let tab = cx.update(|_, app| state.read(app).tab_summaries()[0].id);
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.close_tab(tab, cx, widgets))
+            });
+        });
+        redraw(cx);
+        (dir, view, cx, collection.id, request)
+    }
+
+    /// The welcome canvas opens no menu of its own: the hero's buttons carry
+    /// New Request and New Collection, so a right press outside the Recent
+    /// rows changes nothing.
+    #[gpui::test]
+    async fn right_pressing_the_welcome_canvas_opens_no_menu(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+        redraw(cx);
+
+        let panel = cx.debug_bounds("welcome-panel").expect("welcome panel");
+        right_click_at(cx, point(panel.left() + px(12.), panel.top() + px(12.)));
+        redraw(cx);
+
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().welcome_menu().is_none()),
+            "the canvas opens no menu"
+        );
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().overlays().is_empty()),
+            "no other overlay opens either"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).content()),
+            ContentView::Welcome,
+            "the right press changes nothing by itself"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).tab_summaries().len()),
+            1,
+            "the right press opens no tab"
+        );
+    }
+
+    /// A Recent saved request row opens its own menu: Open presents the
+    /// request, Copy URL writes its URL, and the right press never reaches the
+    /// surface underneath.
+    #[gpui::test]
+    async fn the_welcome_saved_request_menu_opens_and_copies(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _slug, request) = welcome_with_recent_request(cx);
+        let state = shell_state(&view, cx);
+        let row = leaked(format!("welcome-recent-request-{}", request.id));
+        assert!(cx.debug_bounds(row).is_some(), "the request is in Recent");
+
+        right_click(cx, row);
+        redraw(cx);
+
+        assert_eq!(
+            cx.update(|_, app| {
+                view.read(app)
+                    .widgets()
+                    .welcome_menu()
+                    .map(|menu| menu.target)
+            }),
+            Some(request.id),
+            "the row's menu targets the saved request"
+        );
+        let open_menus = cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .overlays()
+                .iter()
+                .filter(|entry| matches!(entry.kind, OverlayKind::WelcomeMenu(_)))
+                .count()
+        });
+        assert_eq!(
+            open_menus, 1,
+            "the row press leaves one welcome menu, not a stack"
+        );
+        assert!(
+            cx.debug_bounds("welcome-menu-open").is_some()
+                && cx.debug_bounds("welcome-menu-copy-url").is_some(),
+            "the saved request offers Open and Copy URL"
+        );
+        assert!(
+            cx.debug_bounds("welcome-menu-new-request").is_none()
+                && cx.debug_bounds("welcome-menu-new-collection").is_none(),
+            "the row menu lists only the row's own actions"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).content()),
+            ContentView::Welcome,
+            "the right press changes nothing by itself"
+        );
+
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".to_owned()));
+        click(cx, "welcome-menu-copy-url");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some("https://example.test/ping"),
+            "Copy URL writes the saved request's URL"
+        );
+        cx.update(|_, app| {
+            assert!(
+                view.read(app).widgets().welcome_menu().is_none(),
+                "Copy URL closes the menu"
+            );
+            assert_eq!(state.read(app).content(), ContentView::Welcome);
+            assert_eq!(
+                state.read(app).tab_summaries().len(),
+                1,
+                "Copy URL opens no tab"
+            );
+        });
+
+        right_click(cx, row);
+        redraw(cx);
+        click(cx, "welcome-menu-open");
+        redraw(cx);
+        cx.update(|_, app| {
+            assert!(
+                view.read(app).widgets().welcome_menu().is_none(),
+                "Open closes the menu"
+            );
+            assert_eq!(state.read(app).content(), ContentView::Tabs);
+            assert_eq!(state.read(app).opened_request(), Some(request.id));
+            assert_eq!(
+                state.read(app).tab_summaries().len(),
+                1,
+                "Open presents the request in the parked draft"
+            );
+        });
+        assert!(cx.debug_bounds("request-region").is_some());
+    }
+
+    /// A saved request deleted behind its open menu leaves both actions safe:
+    /// Copy URL writes nothing and Open changes nothing, and each closes the
+    /// menu.
+    #[gpui::test]
+    async fn a_saved_request_deleted_behind_its_welcome_menu_closes_without_acting(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx, slug, request) = welcome_with_recent_request(cx);
+        let state = shell_state(&view, cx);
+
+        right_click(cx, leaked(format!("welcome-recent-request-{}", request.id)));
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().welcome_menu().is_some()),
+            "the row's menu is open before the delete"
+        );
+
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.request_delete(
+                    DeleteTarget::Request {
+                        slug: slug.clone(),
+                        id: request.id,
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.update(|_, app| view.update(app, |shell, cx| shell.confirm_delete(cx)));
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().welcome_menu().is_some()),
+            "deleting the request leaves the open menu alone"
+        );
+
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".to_owned()));
+        click(cx, "welcome-menu-copy-url");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some("sentinel"),
+            "a stale Copy URL writes nothing"
+        );
+        cx.update(|_, app| {
+            assert!(view.read(app).widgets().welcome_menu().is_none());
+            assert_eq!(state.read(app).content(), ContentView::Welcome);
+        });
+
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.open_welcome_menu(request.id, point(px(40.), px(40.)), cx);
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+        click(cx, "welcome-menu-open");
+        redraw(cx);
+        cx.update(|_, app| {
+            assert!(
+                view.read(app).widgets().welcome_menu().is_none(),
+                "a stale Open closes the menu"
+            );
+            assert_eq!(state.read(app).content(), ContentView::Welcome);
+            assert_eq!(state.read(app).opened_request(), None);
+            assert_eq!(state.read(app).tab_summaries().len(), 1);
+        });
+    }
+
+    /// The Recent saved request row's menu and the Recent history row's menu
+    /// replace each other: pressing one closes the other, never stacking.
+    #[gpui::test]
+    async fn the_welcome_row_menu_and_the_history_menu_replace_each_other(cx: &mut TestAppContext) {
+        use bytes::Bytes;
+        use posthaste_core::history::HistoryEntry;
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        let (_dir, view, cx, _slug, request) = welcome_with_recent_request(cx);
+        let state = shell_state(&view, cx);
+        let mut spec = RequestSpec::new("Ping");
+        spec.method = HttpMethod::Get;
+        spec.url = "https://example.test/history".to_owned();
+        let entry = HistoryEntry::completed(
+            1_700_000_000_000,
+            &spec,
+            &ResponseRecord {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::copy_from_slice(b"{}"),
+                duration: Duration::from_millis(5),
+                truncated: false,
+                cookies: Vec::new(),
+            },
+        );
+        let history_id = entry.id;
+        cx.update(|_, app| state.update(app, |state, _| state.record_test_history(entry)));
+        redraw(cx);
+
+        let request_row = leaked(format!("welcome-recent-request-{}", request.id));
+        right_click(cx, request_row);
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| {
+                view.read(app)
+                    .widgets()
+                    .welcome_menu()
+                    .map(|menu| menu.target)
+            }),
+            Some(request.id),
+            "the saved request row opens its menu"
+        );
+
+        // The history row sits below the open menu's top-left, so the press
+        // lands on its left-hand label rather than under the menu.
+        let history_row = cx
+            .debug_bounds(leaked(format!("welcome-recent-history-{history_id}")))
+            .expect("the history row paints");
+        right_click_at(
+            cx,
+            point(history_row.left() + px(16.), history_row.center().y),
+        );
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().welcome_menu().is_none()),
+            "the history menu replaces the welcome menu"
+        );
+        assert_eq!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().map(|menu| menu.id)),
+            Some(history_id),
+            "a Recent history row opens the history menu"
+        );
+
+        // The history row is below the saved request row, so its menu opens
+        // downward and leaves the request row clear.
+        right_click(cx, request_row);
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| {
+                view.read(app)
+                    .widgets()
+                    .welcome_menu()
+                    .map(|menu| menu.target)
+            }),
+            Some(request.id),
+            "the saved request row replaces the history menu"
+        );
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().is_none()),
+            "opening the welcome menu closes the history menu"
+        );
+    }
+
+    /// Escape closes the Recent row's menu and leaves the welcome screen in
+    /// place; a left or right press outside closes it without starting
+    /// anything.
+    #[gpui::test]
+    async fn the_welcome_menu_closes_on_escape_and_outside_presses(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _slug, request) = welcome_with_recent_request(cx);
+        let state = shell_state(&view, cx);
+        redraw(cx);
+        let panel = cx.debug_bounds("welcome-panel").expect("welcome panel");
+        let row = leaked(format!("welcome-recent-request-{}", request.id));
+
+        right_click(cx, row);
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().welcome_menu().is_some()),
+            "the menu is open before Escape"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().welcome_menu().is_none()),
+            "Escape closes the menu"
+        );
+        assert!(
+            cx.debug_bounds("welcome-panel").is_some(),
+            "Escape leaves the welcome screen visible"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).content()),
+            ContentView::Welcome,
+        );
+
+        // A left press outside closes it. The menu opens to the row's
+        // bottom-right, so the panel's bottom-left corner is clear of it.
+        let outside = point(panel.left() + px(12.), panel.bottom() - px(12.));
+        right_click(cx, row);
+        redraw(cx);
+        cx.simulate_click(outside, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().welcome_menu().is_none()),
+            "a left press outside closes the menu"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).tab_summaries().len()),
+            1,
+            "the outside press starts nothing"
+        );
+
+        // A right press off the welcome panel has no row listener to reopen
+        // the menu.
+        right_click(cx, row);
+        redraw(cx);
+        let status = cx.debug_bounds("status-bar").expect("status bar");
+        right_click_at(cx, point(status.left() + px(4.), status.center().y));
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().welcome_menu().is_none()),
+            "a right press outside the welcome screen closes the menu"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).content()),
+            ContentView::Welcome,
+        );
+    }
+
+    /// The Recent row's menu and the Collections menu share one open surface:
+    /// each opening closes the other.
+    #[gpui::test]
+    async fn the_welcome_menu_and_other_menus_replace_each_other(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _slug, request) = welcome_with_recent_request(cx);
+        redraw(cx);
+        let row = leaked(format!("welcome-recent-request-{}", request.id));
+
+        right_click(cx, row);
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().welcome_menu().is_some()),
+            "the welcome menu is open"
+        );
+        click(cx, "sidebar-new-collection");
+        redraw(cx);
+        cx.update(|_, app| {
+            assert!(
+                view.read(app).widgets().welcome_menu().is_none(),
+                "the Collections menu closes the welcome menu"
+            );
+            assert!(
+                view.read(app).widgets().collections_menu_open(),
+                "the Collections menu opens"
+            );
+        });
+
+        right_click(cx, row);
+        redraw(cx);
+        cx.update(|_, app| {
+            assert!(
+                view.read(app).widgets().welcome_menu().is_some(),
+                "the row menu replaces the Collections menu"
+            );
+            assert!(
+                !view.read(app).widgets().collections_menu_open(),
+                "opening the welcome menu closes the Collections menu"
+            );
+        });
+    }
+
+    /// The Recent row's menu opens at the clamped position for its pointer, so
+    /// the whole panel stays inside the window.
+    #[gpui::test]
+    async fn the_welcome_menu_opens_inside_the_window(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _slug, request) = welcome_with_recent_request(cx);
+        redraw(cx);
+
+        let row = leaked(format!("welcome-recent-request-{}", request.id));
+        let row_bounds = cx.debug_bounds(row).expect("the Recent row paints");
+        let pointer = row_bounds.center();
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let expected = cx.update(|_, _| {
+            let entries = welcome_menu_entries(view.downgrade(), request.id);
+            context_menu::clamped_position(pointer, context_menu::size(&entries), viewport)
+        });
+
+        right_click(cx, row);
+        redraw(cx);
+        let menu = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        assert_eq!(
+            menu.origin, expected,
+            "the menu opens at the clamped position"
+        );
+        assert!(menu.left() >= px(0.) && menu.top() >= px(0.));
+        assert!(
+            menu.right() <= viewport.width && menu.bottom() <= viewport.height,
+            "the menu stays inside the window"
+        );
+    }
+
+    /// The history menu's actions act on the entry it was opened for: Open
+    /// selects it, Copy URL writes the URL the row showed, and Delete Entry
+    /// removes it from history.
+    #[gpui::test]
+    async fn the_history_menu_actions_open_copy_and_delete(cx: &mut TestAppContext) {
+        use bytes::Bytes;
+        use posthaste_core::history::{HistoryEntry, HistoryId};
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        let mut spec = RequestSpec::new("Ping");
+        spec.method = HttpMethod::Get;
+        spec.url = "http://example.test/alpha".to_owned();
+        let entry = HistoryEntry::completed(
+            1_700_000_000_000,
+            &spec,
+            &ResponseRecord {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::copy_from_slice(b"{}"),
+                duration: Duration::from_millis(5),
+                truncated: false,
+                cookies: Vec::new(),
+            },
+        );
+        let (id, url) = (entry.id, entry.request.url.clone());
+        cx.update(|_, app| state.update(app, |state, _| state.record_test_history(entry)));
+
+        let open_menu = |cx: &mut VisualTestContext, id: HistoryId, url: &str| {
+            cx.update(|_, app| {
+                view.update(app, |shell, cx| {
+                    shell.open_history_menu(id, url.to_owned(), point(px(40.), px(40.)), cx);
+                });
+            });
+            redraw(cx);
+            redraw(cx);
+        };
+
+        // Open selects the entry and closes the menu.
+        open_menu(cx, id, &url);
+        click(cx, "history-menu-open");
+        assert_eq!(
+            cx.update(|_, app| state.read(app).selected_history()),
+            Some(id),
+            "Open selects the entry"
+        );
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().is_none()),
+            "Open closes the menu"
+        );
+
+        // Copy URL writes the URL the row showed.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".to_owned()));
+        open_menu(cx, id, &url);
+        click(cx, "history-menu-copy-url");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some(url.as_str()),
+            "Copy URL writes the request URL"
+        );
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().is_none()),
+            "Copy URL closes the menu"
+        );
+
+        // Delete Entry removes the entry.
+        open_menu(cx, id, &url);
+        click(cx, "history-menu-delete");
+        assert!(
+            cx.update(|_, app| state.read(app).history().entries.is_empty()),
+            "Delete Entry removes the entry"
+        );
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().is_none()),
+            "Delete Entry closes the menu"
+        );
+    }
+
+    /// An entry that disappears while its menu is open leaves Copy URL and
+    /// Delete Entry safe: the URL captured at open still copies, and a second
+    /// delete closes with no change instead of failing.
+    #[gpui::test]
+    async fn a_stale_history_menu_closes_with_no_change(cx: &mut TestAppContext) {
+        use bytes::Bytes;
+        use posthaste_core::history::{HistoryEntry, HistoryId};
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        let entry = |path: &str, timestamp_ms: u64| {
+            let mut spec = RequestSpec::new("Ping");
+            spec.method = HttpMethod::Get;
+            spec.url = format!("http://example.test/{path}");
+            HistoryEntry::completed(
+                timestamp_ms,
+                &spec,
+                &ResponseRecord {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Bytes::copy_from_slice(b"{}"),
+                    duration: Duration::from_millis(5),
+                    truncated: false,
+                    cookies: Vec::new(),
+                },
+            )
+        };
+        let alpha = entry("alpha", 1_700_000_000_000);
+        let beta = entry("beta", 1_700_000_001_000);
+        let (alpha_id, alpha_url) = (alpha.id, alpha.request.url.clone());
+        let (beta_id, beta_url) = (beta.id, beta.request.url.clone());
+        cx.update(|_, app| {
+            state.update(app, |state, _| {
+                state.record_test_history(alpha);
+                state.record_test_history(beta);
+            });
+        });
+
+        let open_menu = |cx: &mut VisualTestContext, id: HistoryId, url: &str| {
+            cx.update(|_, app| {
+                view.update(app, |shell, cx| {
+                    shell.open_history_menu(id, url.to_owned(), point(px(40.), px(40.)), cx);
+                });
+            });
+            redraw(cx);
+            redraw(cx);
+        };
+
+        // The entry disappears behind the open menu's back.
+        open_menu(cx, alpha_id, &alpha_url);
+        cx.update(|_, app| {
+            state.update(app, |state, cx| state.delete_history(alpha_id, cx));
+        });
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().is_some()),
+            "the menu stays open after its entry is removed"
+        );
+
+        // Copy URL still writes the URL captured when the menu opened.
+        click(cx, "history-menu-copy-url");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some(alpha_url.as_str()),
+            "Copy URL uses the URL captured at open"
+        );
+
+        // A second delete on the stale id closes the menu and changes nothing.
+        open_menu(cx, alpha_id, &alpha_url);
+        click(cx, "history-menu-delete");
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().is_none()),
+            "the stale menu closes"
+        );
+        let remaining: Vec<_> = cx.update(|_, app| {
+            state
+                .read(app)
+                .history()
+                .entries
+                .iter()
+                .map(|entry| (entry.id, entry.request.url.clone()))
+                .collect()
+        });
+        assert_eq!(
+            remaining,
+            vec![(beta_id, beta_url)],
+            "the stale delete leaves the other entry untouched"
+        );
+    }
+
+    /// Escape closes the history menu and returns the keyboard to the request
+    /// editor; a left or right press outside closes it without selecting the
+    /// entry.
+    #[gpui::test]
+    async fn the_history_menu_closes_on_escape_and_outside_presses(cx: &mut TestAppContext) {
+        use bytes::Bytes;
+        use posthaste_core::history::HistoryEntry;
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        let mut spec = RequestSpec::new("Ping");
+        spec.method = HttpMethod::Get;
+        spec.url = "http://example.test/alpha".to_owned();
+        let entry = HistoryEntry::completed(
+            1_700_000_000_000,
+            &spec,
+            &ResponseRecord {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::copy_from_slice(b"{}"),
+                duration: Duration::from_millis(5),
+                truncated: false,
+                cookies: Vec::new(),
+            },
+        );
+        let id = entry.id;
+        cx.update(|_, app| state.update(app, |state, _| state.record_test_history(entry)));
+        click(cx, "history-toggle");
+        redraw(cx);
+        let row = leaked(format!("history-row-{id}"));
+
+        // Escape closes the menu and focuses the request editor's URL field.
+        right_click(cx, row);
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().is_some()),
+            "the menu is open before Escape"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().is_none()),
+            "Escape closes the menu"
+        );
+        let url_focus = cx.update(|_, app| {
+            state
+                .read(app)
+                .request_editor()
+                .read(app)
+                .url_input()
+                .read(app)
+                .focus_handle()
+                .clone()
+        });
+        assert!(
+            cx.update(|window, _| url_focus.is_focused(window)),
+            "Escape returns focus to the request editor"
+        );
+
+        // A left press outside closes it.
+        right_click(cx, row);
+        redraw(cx);
+        let section = cx
+            .debug_bounds("history-section")
+            .expect("the history section paints");
+        let outside = point(section.left() + px(4.), section.top() + px(2.));
+        cx.simulate_click(outside, Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().is_none()),
+            "a left press outside closes the menu"
+        );
+
+        // A right press outside closes it too.
+        right_click(cx, row);
+        redraw(cx);
+        right_click_at(cx, outside);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().history_menu().is_none()),
+            "a right press outside closes the menu"
+        );
+    }
+
+    /// A history row near the bottom opens its menu above the pointer, and a
+    /// pointer at the bottom-right corner still paints the panel fully inside
+    /// the window.
+    #[gpui::test]
+    async fn a_history_menu_at_the_bottom_edge_stays_inside_the_window(cx: &mut TestAppContext) {
+        use bytes::Bytes;
+        use posthaste_core::history::HistoryEntry;
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        let mut spec = RequestSpec::new("Ping");
+        spec.method = HttpMethod::Get;
+        spec.url = "http://example.test/alpha".to_owned();
+        let entry = HistoryEntry::completed(
+            1_700_000_000_000,
+            &spec,
+            &ResponseRecord {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::copy_from_slice(b"{}"),
+                duration: Duration::from_millis(5),
+                truncated: false,
+                cookies: Vec::new(),
+            },
+        );
+        let (id, url) = (entry.id, entry.request.url.clone());
+        cx.update(|_, app| state.update(app, |state, _| state.record_test_history(entry)));
+        click(cx, "history-toggle");
+        cx.simulate_resize(gpui::size(px(1080.), px(600.)));
+        cx.run_until_parked();
+        redraw(cx);
+
+        // The history band sits at the bottom, so the menu flips above the
+        // pressed row instead of painting past the window's bottom edge.
+        let row = leaked(format!("history-row-{id}"));
+        let row_bounds = cx.debug_bounds(row).expect("the row paints");
+        right_click(cx, row);
+        redraw(cx);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        assert!(
+            panel.bottom() <= viewport.height,
+            "the menu stays inside the bottom edge"
+        );
+        assert!(
+            panel.top() < row_bounds.center().y,
+            "the menu flips above a bottom-edge pointer"
+        );
+
+        // A pointer at the bottom-right corner clamps the panel inside both
+        // edges when the paint site uses the clamped position.
+        let pointer = point(viewport.width - px(2.), viewport.height - px(2.));
+        let menu = context_menu::size(&history_menu_entries(view.downgrade(), id, &url));
+        let clamped = context_menu::clamped_position(pointer, menu, viewport);
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.open_history_menu(id, url.clone(), clamped, cx);
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        assert_eq!(panel.size, menu, "the panel keeps its computed size");
+        assert!(
+            panel.left() >= px(0.) && panel.top() >= px(0.),
+            "the menu stays inside the top-left edges"
+        );
+        assert!(
+            panel.right() <= viewport.width && panel.bottom() <= viewport.height,
+            "the menu stays inside the bottom-right edges"
+        );
+    }
+
+    /// A long history stays inside its pinned band: the band caps at three
+    /// rows' viewport plus its chrome, the footer stays inside the card, and
+    /// the collections column keeps usable height. A scroll list reports its
+    /// whole measured content as its intrinsic height, so without the band's
+    /// own cap a full history starved the tree and clipped the footer.
+    #[gpui::test]
+    async fn a_long_history_band_stays_pinned_above_the_footer(cx: &mut TestAppContext) {
+        use bytes::Bytes;
+        use posthaste_core::history::HistoryEntry;
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        cx.update(|_, app| {
+            state.update(app, |state, _| {
+                for index in 0..12 {
+                    let mut spec = RequestSpec::new(format!("Ping {index}"));
+                    spec.method = HttpMethod::Get;
+                    spec.url = format!("http://example.test/{index}");
+                    let entry = HistoryEntry::completed(
+                        1_700_000_000_000 + index,
+                        &spec,
+                        &ResponseRecord {
+                            status: 200,
+                            headers: Vec::new(),
+                            body: Bytes::copy_from_slice(b"{}"),
+                            duration: Duration::from_millis(5),
+                            truncated: false,
+                            cookies: Vec::new(),
+                        },
+                    );
+                    state.record_test_history(entry);
+                }
+            });
+        });
+        click(cx, "history-toggle");
+        cx.simulate_resize(gpui::size(px(1080.), px(600.)));
+        cx.run_until_parked();
+        redraw(cx);
+        redraw(cx);
+
+        let card = cx.debug_bounds("sidebar").expect("the sidebar card paints");
+        let band = cx
+            .debug_bounds("history-section")
+            .expect("the history band paints");
+        let chip = cx
+            .debug_bounds("environment-chip")
+            .expect("the environment chip paints");
+        let middle = cx
+            .debug_bounds("sidebar-scroll")
+            .expect("the collections column paints");
+
+        assert!(
+            band.size.height <= px(235.),
+            "the band never grows past three rows plus its chrome: {band:?}"
+        );
+        assert!(
+            band.bottom() <= chip.top(),
+            "the footer follows the pinned band: {band:?} {chip:?}"
+        );
+        assert!(
+            chip.bottom() <= card.bottom(),
+            "the footer stays inside the card: {chip:?} {card:?}"
+        );
+        assert!(
+            middle.size.height >= px(40.),
+            "the collections column keeps usable height: {middle:?}"
         );
     }
 

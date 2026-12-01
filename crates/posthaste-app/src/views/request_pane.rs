@@ -11,9 +11,9 @@ use posthaste_core::model::{FolderId, HttpMethod, RequestProtocol};
 use super::request_editor::{RequestEditor, RequestTab};
 use super::tree;
 use crate::app::{AppState, DraftOrigin, SaveDestination};
-use crate::i18n::{self, Key};
+use crate::i18n::{self, Key, MessageKey};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
-use crate::shell_widgets::ShellWidgets;
+use crate::shell_widgets::{SavePickerCreateEdit, SavePickerCreateKind, ShellWidgets};
 use crate::theme;
 use crate::views::AppShell;
 use crate::ws_session::WsPhase;
@@ -365,7 +365,6 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
 /// writes, so both the name and the destination are settled before any file
 /// exists.
 pub(crate) fn save_picker_modal(
-    state: Entity<AppState>,
     widgets: &ShellWidgets,
     shell: Entity<AppShell>,
     app: &AppState,
@@ -374,6 +373,7 @@ pub(crate) fn save_picker_modal(
     let selected = app.save_picker_destination().cloned();
     let accent = theme::protocol_accent(app.draft_protocol(), app.draft_method());
     let roles = theme::accent_roles(accent);
+    let editing = widgets.save_picker_create();
     let mut rows: Vec<AnyElement> = Vec::new();
     for (index, entry) in workspace.collections.iter().enumerate() {
         let slug = entry.collection.id.clone();
@@ -391,15 +391,31 @@ pub(crate) fn save_picker_modal(
             slug: slug.clone(),
             folder_id: None,
         };
-        rows.push(save_destination_row(
-            state.clone(),
-            format!("save-collection-{slug}"),
-            destination.clone(),
-            entry.collection.name.clone(),
-            0,
-            accent,
-            selected.as_ref().is_some_and(|row| *row == destination),
-        ));
+        let selected_here = selected.as_ref().is_some_and(|row| *row == destination);
+        let editing_here = editing
+            .is_some_and(|edit| edit.kind == SavePickerCreateKind::Collection && edit.slug == slug);
+        if editing_here {
+            let edit = editing.expect("the matched editor is open");
+            rows.push(save_create_edit_row(
+                edit.input.clone(),
+                format!("save-collection-{slug}"),
+                "save-picker-collection-edit",
+                accent,
+                selected_here,
+                0,
+                None,
+            ));
+        } else {
+            rows.push(save_destination_row(
+                shell.clone(),
+                format!("save-collection-{slug}"),
+                destination.clone(),
+                entry.collection.name.clone(),
+                0,
+                accent,
+                selected_here,
+            ));
+        }
         let tree = tree::Tree::new(entry);
         push_save_destinations(
             &mut rows,
@@ -409,7 +425,8 @@ pub(crate) fn save_picker_modal(
             &slug,
             &selected,
             accent,
-            state.clone(),
+            shell.clone(),
+            editing,
         );
     }
 
@@ -442,15 +459,70 @@ pub(crate) fn save_picker_modal(
         });
     });
     let cancel = dismiss.clone();
-    let submit_shell = shell;
+
+    // The pinned actions name what they create, and the folder action names
+    // the selected destination it will land in: the folder itself, or the
+    // collection root.
+    let target = selected
+        .as_ref()
+        .and_then(|destination| match destination.folder_id {
+            Some(folder_id) => workspace
+                .folder(&destination.slug, folder_id)
+                .map(|folder| folder.name.clone()),
+            None => workspace
+                .collection(&destination.slug)
+                .map(|entry| entry.collection.name.clone()),
+        });
+    let folder_context = target
+        .as_ref()
+        .map(|name| i18n::msg(MessageKey::SavePickerFolderTarget, &[name]));
+    let folder_shell = shell.clone();
+    let new_folder_row = save_create_action_row(
+        "save-picker-new-folder",
+        i18n::t(Key::SidebarNewFolder),
+        folder_context,
+        editing.is_none() && selected.is_some(),
+        roles,
+        move |window, cx| {
+            folder_shell.update(cx, |shell, cx| shell.create_save_picker_folder(window, cx));
+        },
+    );
+    let collection_shell = shell.clone();
+    let new_collection_row = save_create_action_row(
+        "save-picker-new-collection",
+        i18n::t(Key::SidebarNewCollection),
+        None,
+        editing.is_none(),
+        roles,
+        move |window, cx| {
+            collection_shell.update(cx, |shell, cx| {
+                shell.create_save_picker_collection(window, cx)
+            });
+        },
+    );
+    let submit_shell = shell.clone();
+    let name_shell = shell;
     let name_field: AnyElement = match widgets.save_picker_name() {
         Some(input) => div()
+            .id("save-picker-name-row")
             .debug_selector(|| "save-picker-name".to_owned())
             .flex()
+            // Clicking the request-name field is a click-away: an unconfirmed
+            // create is withdrawn before the field takes the keyboard.
+            .on_click(move |_, window, cx| {
+                name_shell.update(cx, |shell, cx| shell.cancel_save_picker_create(window, cx));
+            })
             .child(input.clone())
             .into_any_element(),
         None => div().into_any_element(),
     };
+    let editor_hint = widgets.save_picker_create().map(|_| {
+        div()
+            .debug_selector(|| "save-picker-editor-hint".to_owned())
+            .text_role(type_role::MICRO)
+            .text_color(theme::text::tertiary())
+            .child(i18n::t(Key::SavePickerEditorHint))
+    });
     let error_line = app.save_picker_error().map(|message| {
         div()
             .id("save-picker-error")
@@ -483,7 +555,19 @@ pub(crate) fn save_picker_modal(
             )
             .child(name_field),
     )
-    .body(list);
+    .body(
+        div().flex().flex_col().gap(px(4.)).child(list).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .pt(space::S4)
+                .border_t_1()
+                .border_color(roles.border_subtle())
+                .child(new_folder_row)
+                .child(new_collection_row),
+        ),
+    );
 
     if let Some(error) = error_line {
         dialog = dialog.body(error);
@@ -494,8 +578,9 @@ pub(crate) fn save_picker_modal(
             div()
                 .flex()
                 .items_center()
-                .justify_end()
                 .gap(space::S8)
+                .children(editor_hint)
+                .child(div().flex_1())
                 .child(
                     super::ui::overlay_button_with(
                         "save-picker-cancel",
@@ -515,12 +600,73 @@ pub(crate) fn save_picker_modal(
                         accent,
                     )
                     .debug_selector(|| "save-picker-submit".to_owned())
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        submit_shell.update(cx, |shell, cx| shell.submit_save_picker(cx));
+                        submit_shell.update(cx, |shell, cx| shell.submit_save_picker(window, cx));
                     }),
                 ),
         )
+        .into_any_element()
+}
+
+/// One pinned create action under the save dialog's destination list.
+///
+/// The folder action names its target so a nested creation never depends on
+/// reading the list; both actions are disabled while an inline editor is open,
+/// and the folder action is also disabled without a destination. A disabled
+/// row is a plain block: no hover wash and no click handler, so it cannot be
+/// mistaken for an available action.
+fn save_create_action_row(
+    selector: &'static str,
+    label: &'static str,
+    context: Option<String>,
+    enabled: bool,
+    roles: theme::AccentRoles,
+    action: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let plus = div()
+        .flex_none()
+        .text_color(theme::text::tertiary())
+        .child("+");
+    let label = div().min_w(px(0.)).text_ellipsis().child(label);
+    let context = context.map(|context| {
+        div()
+            .flex_none()
+            .text_role(type_role::BODY)
+            .text_color(theme::text::tertiary())
+            .child(format!("· {context}"))
+    });
+    if !enabled {
+        return div()
+            .debug_selector(move || selector.to_owned())
+            .flex()
+            .items_center()
+            .h(layout::ROW)
+            .px(space::S8)
+            .rounded(radius::ROW)
+            .border_l(px(2.))
+            .border_color(theme::interaction::transparent())
+            .gap(space::S6)
+            .text_role(type_role::BODY)
+            .text_color(theme::text::tertiary())
+            .child(plus)
+            .child(label)
+            .children(context)
+            .into_any_element();
+    }
+    super::ui::row_shell(false)
+        .id(selector)
+        .debug_selector(move || selector.to_owned())
+        .gap(space::S6)
+        .text_role(type_role::BODY)
+        .text_color(roles.ink_primary())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            (action)(window, cx);
+        })
+        .child(plus)
+        .child(label)
+        .children(context)
         .into_any_element()
 }
 
@@ -579,22 +725,41 @@ fn push_save_destinations(
     slug: &str,
     selected: &Option<SaveDestination>,
     accent: gpui::Rgba,
-    state: Entity<AppState>,
+    shell: Entity<AppShell>,
+    editing: Option<&SavePickerCreateEdit>,
 ) {
     for folder in tree.children(parent) {
         let destination = SaveDestination {
             slug: slug.to_owned(),
             folder_id: Some(folder.id),
         };
-        rows.push(save_destination_row(
-            state.clone(),
-            format!("save-folder-{}", folder.id),
-            destination.clone(),
-            folder.name.clone(),
-            depth,
-            accent,
-            selected.as_ref().is_some_and(|row| *row == destination),
-        ));
+        let editing_here = editing.is_some_and(|edit| {
+            edit.kind == SavePickerCreateKind::Folder
+                && edit.slug == slug
+                && edit.folder_id == Some(folder.id)
+        });
+        if editing_here {
+            let edit = editing.expect("the matched editor is open");
+            rows.push(save_create_edit_row(
+                edit.input.clone(),
+                format!("save-folder-{}", folder.id),
+                "save-picker-folder-edit",
+                accent,
+                selected.as_ref().is_some_and(|row| *row == destination),
+                depth,
+                Some("└"),
+            ));
+        } else {
+            rows.push(save_destination_row(
+                shell.clone(),
+                format!("save-folder-{}", folder.id),
+                destination.clone(),
+                folder.name.clone(),
+                depth,
+                accent,
+                selected.as_ref().is_some_and(|row| *row == destination),
+            ));
+        }
         push_save_destinations(
             rows,
             tree,
@@ -603,7 +768,8 @@ fn push_save_destinations(
             slug,
             selected,
             accent,
-            state.clone(),
+            shell.clone(),
+            editing,
         );
     }
 }
@@ -611,7 +777,7 @@ fn push_save_destinations(
 /// One selectable destination row. Clicking it selects the row; the dialog's
 /// Save action performs the write.
 fn save_destination_row(
-    state: Entity<AppState>,
+    shell: Entity<AppShell>,
     selector: String,
     destination: SaveDestination,
     label: String,
@@ -619,7 +785,7 @@ fn save_destination_row(
     accent: gpui::Rgba,
     selected: bool,
 ) -> AnyElement {
-    let row_state = state;
+    let row_shell = shell;
     let guide = destination.folder_id.map(|_| "└");
     let roles = theme::accent_roles(accent);
     super::ui::row_shell_for(selected, accent)
@@ -632,11 +798,11 @@ fn save_destination_row(
         } else {
             roles.ink_primary()
         })
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             cx.stop_propagation();
             let destination = destination.clone();
-            row_state.update(cx, |state, cx| {
-                state.select_save_destination(cx, &destination.slug, destination.folder_id);
+            row_shell.update(cx, |shell, cx| {
+                shell.select_save_destination(window, cx, &destination.slug, destination.folder_id);
             });
         })
         .child(
@@ -655,6 +821,54 @@ fn save_destination_row(
                         .child(guide)
                 }))
                 .child(div().min_w(px(0.)).text_ellipsis().child(label)),
+        )
+        .into_any_element()
+}
+
+/// The inline name editor that replaces a newly created item's destination row
+/// while its name is being chosen.
+///
+/// It keeps the destination row's selector, indent, guide, and selected
+/// styling, so selection, tests, and the row's place in the list stay coherent;
+/// only the label is swapped for the field.
+#[allow(clippy::too_many_arguments)]
+fn save_create_edit_row(
+    input: Entity<super::text_input::TextInput>,
+    selector: String,
+    debug: &'static str,
+    accent: gpui::Rgba,
+    selected: bool,
+    depth: usize,
+    guide: Option<&'static str>,
+) -> AnyElement {
+    let roles = theme::accent_roles(accent);
+    super::ui::row_shell_for(selected, accent)
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .gap(space::S6)
+        .text_role(type_role::BODY)
+        .text_color(if selected {
+            roles.selection_ink()
+        } else {
+            roles.ink_primary()
+        })
+        .child(
+            div()
+                .debug_selector(move || debug.to_owned())
+                .flex()
+                .items_center()
+                .gap(space::S6)
+                .flex_1()
+                .min_w(px(0.))
+                .pl(layout::tree_indent(depth))
+                .children(guide.map(|guide| {
+                    div()
+                        .flex_none()
+                        .text_role(type_role::MICRO)
+                        .text_color(theme::text::tertiary())
+                        .child(guide)
+                }))
+                .child(div().flex_1().min_w(px(0.)).child(input)),
         )
         .into_any_element()
 }

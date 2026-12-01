@@ -464,10 +464,11 @@ impl Render for TextTooltip {
 /// An item in a row's or a tab's action menu.
 pub(crate) fn menu_action(
     id: SharedString,
-    label: &'static str,
+    label: impl Into<SharedString>,
     danger: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let label = label.into();
     let selector = id.to_string();
     div()
         .id(id)

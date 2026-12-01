@@ -1007,6 +1007,7 @@ impl WebSocketPanel {
                 on_up: Rc::new(move |_: &MouseUpEvent, cx| {
                     up_panel.update(cx, |panel, _| panel.end_payload_drag());
                 }),
+                on_right_press: None,
             };
 
             // The block is only as tall as its rows, up to the cap: a short

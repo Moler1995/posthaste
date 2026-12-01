@@ -2,6 +2,7 @@
 //! the cells that make up a row.
 
 use super::*;
+use crate::views::context_menu::{self, ContextMenuEntry, ContextMenuItem};
 use crate::views::scrollbar::{ScrollSource, Scrollbars, scroll_frame};
 
 /// The cookie dialog, read from the editor once per render. Every value shown
@@ -381,6 +382,136 @@ impl RequestEditor {
         )
     }
 
+    /// Opens the row menu for `cookie` at a clamped pointer position and gives
+    /// it the keyboard, so `Escape` closes it.
+    ///
+    /// The name and value the menu will copy are captured here, from what the
+    /// table displays now; a right press deliberately leaves the cell
+    /// selection, the table's scroll position, and the jar untouched.
+    fn open_cookie_menu(
+        &mut self,
+        cookie: &CookieInfo,
+        pointer: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = CookieMenuState {
+            position: point(px(0.), px(0.)),
+            domain: cookie.domain.clone(),
+            path: cookie.path.clone(),
+            name: cookie.name.clone(),
+            display_name: cookie.name.clone(),
+            display_value: cookie.value.clone(),
+            focus: cx.focus_handle(),
+        };
+        let entries = cookie_menu_entries(cx.weak_entity(), &state);
+        let position = context_menu::clamped_position(
+            pointer,
+            context_menu::size(&entries),
+            window.viewport_size(),
+        );
+        let focus = state.focus.clone();
+        self.cookie_menu = Some(CookieMenuState { position, ..state });
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    /// Closes the cookie row menu without touching the dialog.
+    fn close_cookie_menu(&mut self, cx: &mut Context<Self>) {
+        if self.cookie_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Closes the cookie row menu and returns the keyboard to the dialog's
+    /// table, so its own `Escape` and `Ctrl+C` keep working.
+    fn dismiss_cookie_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cookie_menu.take().is_some() {
+            window.focus(&self.cookies_focus);
+            cx.notify();
+        }
+    }
+
+    /// Runs one menu action after closing the menu.
+    ///
+    /// The target is resolved against the jar at action time: a cookie removed
+    /// while the menu was open closes the menu without copying or deleting
+    /// anything. Copying uses the strings captured when the menu opened, so it
+    /// reports exactly what the row displayed.
+    fn apply_cookie_menu_action(
+        &mut self,
+        action: CookieMenuAction,
+        target: CookieMenuState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_cookie_menu(cx);
+        let CookieMenuState {
+            domain,
+            path,
+            name,
+            display_name,
+            display_value,
+            ..
+        } = target;
+        if !self.cookies.contains(&domain, &path, &name) {
+            window.focus(&self.cookies_focus);
+            return;
+        }
+        match action {
+            CookieMenuAction::CopyName => {
+                cx.write_to_clipboard(ClipboardItem::new_string(display_name));
+            }
+            CookieMenuAction::CopyValue => {
+                cx.write_to_clipboard(ClipboardItem::new_string(display_value));
+            }
+            CookieMenuAction::Delete => {
+                self.remove_cookie(domain, path, name, cx);
+            }
+        }
+        window.focus(&self.cookies_focus);
+    }
+
+    /// The open row menu, painted by the shell above every dialog.
+    ///
+    /// A dialog is itself a deferred draw and gpui forbids deferring another
+    /// draw inside one, so the menu cannot live in the dialog's tree. The shell
+    /// paints it at [`context_menu::DIALOG_MENU_PRIORITY`], above the dialog's
+    /// deferred layer (105); the dialog clears this state when it closes, so
+    /// the menu still closes with it.
+    pub(crate) fn render_cookie_menu(
+        &self,
+        editor: WeakEntity<RequestEditor>,
+    ) -> Option<gpui::AnyElement> {
+        let state = self.cookie_menu.as_ref()?;
+        let entries = cookie_menu_entries(editor.clone(), state);
+        let dismiss_editor = editor.clone();
+        let panel = context_menu::panel(&entries, move |window, cx| {
+            if let Some(editor) = dismiss_editor.upgrade() {
+                editor.update(cx, |editor, cx| editor.dismiss_cookie_menu(window, cx));
+            }
+        });
+        let escape_editor = editor;
+        let wrapper = div()
+            .key_context("CookieMenu")
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if let Some(editor) = escape_editor.upgrade() {
+                        editor.update(cx, |editor, cx| editor.dismiss_cookie_menu(window, cx));
+                    }
+                }
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .track_focus(&state.focus)
+            .child(panel);
+        Some(context_menu::overlay_at(
+            context_menu::DIALOG_MENU_PRIORITY,
+            state.position,
+            wrapper.into_any_element(),
+        ))
+    }
+
     fn render_cookie_row(
         &self,
         view: &CookiesView<'_>,
@@ -475,6 +606,8 @@ impl RequestEditor {
         };
 
         let remove_editor = editor.clone();
+        let menu_editor = editor.clone();
+        let menu_cookie = cookie.clone();
         let (domain, path, name) = (
             cookie.domain.clone(),
             cookie.path.clone(),
@@ -490,6 +623,16 @@ impl RequestEditor {
             .h(layout::CONTROL)
             .px(space::S4)
             .hover(move |style| style.bg(roles.hover_wash()))
+            // The cells claim only left presses, so a right press reaches the
+            // row itself. It opens the menu where the pointer is; the cell
+            // selection, the scroll position, and the jar stay as they were.
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let pointer = event.position;
+                menu_editor.update(cx, |editor, cx| {
+                    editor.open_cookie_menu(&menu_cookie, pointer, window, cx);
+                });
+            })
             .child(marker)
             .child(cell(
                 0,
@@ -548,6 +691,55 @@ impl RequestEditor {
             )
             .into_any_element()
     }
+}
+
+/// The row menu's entries, in painted order.
+///
+/// Every action closes the menu before it runs and resolves the captured
+/// cookie against the jar at that moment: a target removed while the menu was
+/// open closes without copying or deleting anything.
+fn cookie_menu_entries(
+    editor: WeakEntity<RequestEditor>,
+    state: &CookieMenuState,
+) -> Vec<ContextMenuEntry> {
+    let item = |action: CookieMenuAction, id: &'static str, label: Key| {
+        let run_editor = editor.clone();
+        let target = state.clone();
+        let item = ContextMenuItem::new(id, i18n::t(label), true, move |window, cx| {
+            let Some(editor) = run_editor.upgrade() else {
+                return;
+            };
+            editor.update(cx, |editor, cx| {
+                editor.apply_cookie_menu_action(action, target.clone(), window, cx);
+            });
+        });
+        if action == CookieMenuAction::Delete {
+            item.destructive()
+        } else {
+            item
+        }
+    };
+    vec![
+        item(
+            CookieMenuAction::CopyName,
+            "cookie-menu-copy-name",
+            Key::CookieMenuCopyName,
+        )
+        .into(),
+        item(
+            CookieMenuAction::CopyValue,
+            "cookie-menu-copy-value",
+            Key::CookieMenuCopyValue,
+        )
+        .into(),
+        ContextMenuEntry::Separator,
+        item(
+            CookieMenuAction::Delete,
+            "cookie-menu-delete",
+            Key::CookieMenuDelete,
+        )
+        .into(),
+    ]
 }
 
 /// The session jar's dialog, mounted by the shell above the panes.
@@ -908,7 +1100,20 @@ mod tests {
         Arc<CookieJar>,
         &mut gpui::VisualTestContext,
     ) {
-        let jar = Arc::new(CookieJar::default());
+        cookie_editor_with(cx, CookieJar::default())
+    }
+
+    /// The same host, over a jar the test controls. A persistent jar lets a
+    /// test read back what the next session would see.
+    fn cookie_editor_with(
+        cx: &mut gpui::TestAppContext,
+        jar: CookieJar,
+    ) -> (
+        Entity<RequestEditor>,
+        Arc<CookieJar>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let jar = Arc::new(jar);
         let view_jar = jar.clone();
         let (host, cx) = cx.add_window_view(move |_, cx| {
             let editor = cx.new(|cx| RequestEditor::new_with_cookies(cx, view_jar));
@@ -977,6 +1182,31 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn right_press_at(cx: &mut gpui::VisualTestContext, position: Point<Pixels>) {
+        cx.simulate_mouse_down(position, MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, gpui::Modifiers::default());
+        cx.run_until_parked();
+        draw(cx);
+    }
+
+    fn leaked(selector: String) -> &'static str {
+        Box::leak(selector.into_boxed_str())
+    }
+
+    /// The row's leftmost pixels are its own padding; the cells start after it.
+    fn row_press(cx: &mut gpui::VisualTestContext, index: usize) -> Point<Pixels> {
+        let row = cx
+            .debug_bounds(leaked(format!("cookie-row-{index}")))
+            .unwrap_or_else(|| panic!("cookie-row-{index} paints"));
+        point(row.left() + px(2.), row.center().y)
+    }
+
+    /// A right press on a row's own chrome, clear of its cells.
+    fn right_press_row(cx: &mut gpui::VisualTestContext, index: usize) {
+        let press = row_press(cx, index);
+        right_press_at(cx, press);
+    }
+
     /// The dialog's real mount: the editor plus its jar dialog, which the
     /// shell paints above the panes.
     struct CookieDialogHost {
@@ -992,6 +1222,10 @@ mod tests {
             }
             let editor = self.editor.clone();
             let open = editor.read(cx).cookies_open();
+            let menu_editor = editor.clone();
+            let menu = menu_editor
+                .read(cx)
+                .render_cookie_menu(menu_editor.downgrade());
             div()
                 .size_full()
                 .relative()
@@ -999,6 +1233,10 @@ mod tests {
                 .flex_col()
                 .child(editor.clone())
                 .children(open.then(|| cookies_modal(editor.clone(), cx)))
+                // The shell paints the row menu as a root sibling: a dialog
+                // cannot contain another deferred draw, so the menu sits
+                // outside its tree, as it does in `AppShell::render`.
+                .children(menu)
         }
     }
 
@@ -1533,5 +1771,413 @@ mod tests {
         let saved = std::fs::read_to_string(&path).expect("read the saved request");
         assert!(!saved.contains("jar-secret"));
         assert!(!saved.contains("s3cr3t-value"));
+    }
+
+    /// A right press opens the row menu without touching the table: the cell
+    /// selection, the scroll position, and the cells' keyboard target stay
+    /// where the user left them, and the menu takes focus instead.
+    #[gpui::test]
+    async fn right_pressing_a_cookie_row_opens_the_menu_without_moving_the_table(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, jar, cx) = cookie_editor(cx);
+        let url = draft_url("https://api.example.com/").expect("cookie URL");
+        for index in 0..20 {
+            jar.add(&url, &format!("c{index:02}"), &format!("value-{index:02}"))
+                .expect("store cookie");
+        }
+        open_cookies(&editor, cx);
+        draw(cx);
+
+        click("cookie-cell-2-1", cx);
+        cx.update(|_, app| {
+            editor.update(app, |editor, _| {
+                editor.cookies_scroll().set_offset(point(px(0.), px(-24.)));
+            });
+        });
+        draw(cx);
+        assert_eq!(
+            cx.update(|_, app| editor.read(app).cookies_selection),
+            Some(CookieSelection::new(2, 1)),
+            "the value cell is selected before the right press"
+        );
+
+        right_press_row(cx, 1);
+
+        cx.update(|window, app| {
+            let editor = editor.read(app);
+            let menu = editor.cookie_menu.as_ref().expect("the row menu opens");
+            assert_eq!(menu.name, "c01", "the menu targets the pressed row");
+            assert!(
+                menu.focus.is_focused(window),
+                "the menu takes the keyboard while open"
+            );
+            assert!(
+                !editor.cookies_focus.is_focused(window),
+                "the table gives up the keyboard, not the dialog"
+            );
+            assert_eq!(
+                editor.cookies_selection,
+                Some(CookieSelection::new(2, 1)),
+                "a right press leaves the cell selection alone"
+            );
+            assert_eq!(
+                editor.cookies_scroll().offset().y,
+                px(-24.),
+                "a right press leaves the table's scroll position alone"
+            );
+        });
+
+        for selector in [
+            "context-menu-panel",
+            "cookie-menu-copy-name",
+            "cookie-menu-copy-value",
+            "cookie-menu-delete",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "{selector} paints for the row menu"
+            );
+        }
+    }
+
+    /// The menu is hoisted above the dialog and paints at a higher priority
+    /// than it, while a press outside the menu still reaches the table
+    /// underneath.
+    #[gpui::test]
+    async fn the_cookie_menu_paints_over_the_dialog_and_presses_pass_through(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, jar, cx) = cookie_editor(cx);
+        let url = draft_url("https://api.example.com/").expect("cookie URL");
+        for name in ["alpha", "beta", "gamma"] {
+            jar.add(&url, name, "value").expect("store cookie");
+        }
+        open_cookies(&editor, cx);
+        draw(cx);
+
+        right_press_row(cx, 0);
+
+        let dialog = cx
+            .debug_bounds("cookies-dialog")
+            .expect("the dialog paints");
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints over the open dialog");
+        assert!(
+            dialog.contains(&panel.center()),
+            "the menu sits within the dialog it was opened from"
+        );
+
+        // A cell clear of the panel: one press closes the menu and lands on
+        // the table.
+        let cell = cx
+            .debug_bounds("cookie-cell-2-1")
+            .expect("the value cell paints");
+        assert!(
+            !panel.contains(&cell.center()),
+            "the target cell is outside the menu"
+        );
+        cx.simulate_click(cell.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        draw(cx);
+
+        cx.update(|window, app| {
+            let editor = editor.read(app);
+            assert!(
+                editor.cookie_menu.is_none(),
+                "the press outside the menu closes it"
+            );
+            assert!(editor.cookies_open(), "the dialog stays open");
+            assert_eq!(
+                editor.cookies_selection,
+                Some(CookieSelection::new(2, 1)),
+                "the press reached the table under the menu"
+            );
+            assert!(
+                editor.cookies_focus.is_focused(window),
+                "focus returns to the table"
+            );
+        });
+    }
+
+    /// Copy Name and Copy Value use the strings the row showed when the menu
+    /// opened: changing the jar behind the menu does not change what is
+    /// copied, and copying leaves the jar alone.
+    #[gpui::test]
+    async fn the_cookie_menu_copies_the_displayed_name_and_value(cx: &mut gpui::TestAppContext) {
+        let (editor, jar, cx) = cookie_editor(cx);
+        let url = draft_url("https://api.example.com/").expect("cookie URL");
+        jar.add(&url, "alpha", "value-1").expect("store alpha");
+        jar.add(&url, "beta", "value-2").expect("store beta");
+        open_cookies(&editor, cx);
+        draw(cx);
+
+        right_press_row(cx, 0);
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+        click("cookie-menu-copy-name", cx);
+        assert_eq!(clipboard(cx), "alpha", "Copy Name copies the row's name");
+        assert!(cx.update(|_, app| editor.read(app).cookie_menu.is_none()));
+        assert_eq!(jar.snapshot().len(), 2, "copying leaves the jar alone");
+
+        // The value is captured when the menu opens; a later jar value is not
+        // what the menu promised to copy.
+        right_press_row(cx, 1);
+        jar.add(&url, "beta", "changed-behind-the-menu")
+            .expect("replace the beta value");
+        click("cookie-menu-copy-value", cx);
+        assert_eq!(
+            clipboard(cx),
+            "value-2",
+            "Copy Value copies what the row displayed"
+        );
+        assert!(jar.contains("api.example.com", "/", "beta"));
+    }
+
+    /// Delete Cookie runs the table's own removal and closes the menu first.
+    #[gpui::test]
+    async fn deleting_through_the_cookie_menu_drops_only_that_cookie(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, jar, cx) = cookie_editor(cx);
+        let url = draft_url("https://api.example.com/").expect("cookie URL");
+        jar.add(&url, "alpha", "1").expect("store alpha");
+        jar.add(&url, "beta", "2").expect("store beta");
+        open_cookies(&editor, cx);
+        draw(cx);
+
+        right_press_row(cx, 0);
+        click("cookie-menu-delete", cx);
+
+        assert!(!jar.contains("api.example.com", "/", "alpha"));
+        assert!(jar.contains("api.example.com", "/", "beta"));
+        assert_eq!(jar.snapshot().len(), 1, "only the pressed row is removed");
+        assert!(
+            cx.update(|_, app| editor.read(app).cookie_menu.is_none()),
+            "the menu closes after Delete"
+        );
+    }
+
+    /// A menu deletion is a save point: a restart reading the same
+    /// machine-local directory sees the surviving cookie only.
+    #[gpui::test]
+    async fn a_cookie_deleted_through_the_menu_is_gone_after_a_restart(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = tempfile::tempdir().expect("temp workspace");
+        let directory = tempfile::tempdir().expect("cookie directory");
+        let cookie_path = directory.path().to_path_buf();
+        let jar = CookieJar::load_in(Some(root.path()), Some(cookie_path.clone()));
+        let url = draft_url("https://api.example.com/").expect("cookie URL");
+        jar.add(&url, "alpha", "1").expect("store alpha");
+        jar.add(&url, "beta", "2").expect("store beta");
+        jar.save_if_dirty();
+
+        let (editor, _jar, cx) = cookie_editor_with(cx, jar);
+        open_cookies(&editor, cx);
+        draw(cx);
+        right_press_row(cx, 0);
+        click("cookie-menu-delete", cx);
+
+        let mut names: Vec<String> = CookieJar::load_in(Some(root.path()), Some(cookie_path))
+            .snapshot()
+            .into_iter()
+            .map(|cookie| cookie.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["beta"],
+            "the deletion was persisted for the next session"
+        );
+    }
+
+    /// Escape and outside presses close the row menu and leave the dialog and
+    /// its keyboard target intact.
+    #[gpui::test]
+    async fn escape_and_outside_presses_close_only_the_cookie_menu(cx: &mut gpui::TestAppContext) {
+        let (editor, jar, cx) = cookie_editor(cx);
+        let url = draft_url("https://api.example.com/").expect("cookie URL");
+        jar.add(&url, "alpha", "1").expect("store alpha");
+        jar.add(&url, "beta", "2").expect("store beta");
+        open_cookies(&editor, cx);
+        draw(cx);
+
+        right_press_row(cx, 0);
+        assert!(cx.update(|window, app| {
+            let editor = editor.read(app);
+            editor
+                .cookie_menu
+                .as_ref()
+                .expect("the menu opens")
+                .focus
+                .is_focused(window)
+        }));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        draw(cx);
+
+        cx.update(|window, app| {
+            let editor = editor.read(app);
+            assert!(editor.cookie_menu.is_none(), "Escape closes the menu");
+            assert!(editor.cookies_open(), "Escape does not close the dialog");
+            assert!(
+                editor.cookies_focus.is_focused(window),
+                "Escape returns the keyboard to the table"
+            );
+        });
+
+        // A left press on the dialog body closes the menu without dismissing
+        // the dialog.
+        right_press_row(cx, 0);
+        click("cookies-summary-2-none", cx);
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert!(
+                editor.cookie_menu.is_none(),
+                "a left press on the dialog closes the menu"
+            );
+            assert!(editor.cookies_open(), "the dialog stays open");
+        });
+
+        // A right press outside closes the menu too, without opening another.
+        right_press_row(cx, 1);
+        let summary = cx
+            .debug_bounds("cookies-summary-2-none")
+            .expect("the summary paints");
+        right_press_at(cx, summary.center());
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert!(
+                editor.cookie_menu.is_none(),
+                "a right press outside closes the menu and opens nothing"
+            );
+            assert!(editor.cookies_open());
+        });
+    }
+
+    /// A right press on another row moves the open menu to that row.
+    #[gpui::test]
+    async fn right_pressing_another_cookie_row_retargets_the_menu(cx: &mut gpui::TestAppContext) {
+        let (editor, jar, cx) = cookie_editor(cx);
+        let url = draft_url("https://api.example.com/").expect("cookie URL");
+        for name in ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"] {
+            jar.add(&url, name, "value").expect("store cookie");
+        }
+        open_cookies(&editor, cx);
+        draw(cx);
+
+        right_press_row(cx, 0);
+        assert_eq!(
+            cx.update(|_, app| {
+                editor
+                    .read(app)
+                    .cookie_menu
+                    .as_ref()
+                    .map(|menu| menu.name.clone())
+            }),
+            Some("alpha".to_owned())
+        );
+
+        right_press_row(cx, 5);
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            let menu = editor.cookie_menu.as_ref().expect("the menu stays open");
+            assert_eq!(menu.name, "zeta", "the menu retargets the pressed row");
+        });
+        assert_eq!(jar.snapshot().len(), 6, "no right press edits the jar");
+    }
+
+    /// A cookie removed while the menu is open can no longer be copied: the
+    /// action closes the menu and leaves the clipboard untouched.
+    #[gpui::test]
+    async fn a_cookie_removed_behind_the_menu_copies_nothing(cx: &mut gpui::TestAppContext) {
+        let (editor, jar, cx) = cookie_editor(cx);
+        let url = draft_url("https://api.example.com/").expect("cookie URL");
+        jar.add(&url, "alpha", "value-1").expect("store alpha");
+        open_cookies(&editor, cx);
+        draw(cx);
+
+        right_press_row(cx, 0);
+        jar.remove("api.example.com", "/", "alpha");
+
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+        click("cookie-menu-copy-value", cx);
+        assert_eq!(clipboard(cx), "sentinel", "a stale menu copies nothing");
+        assert!(
+            cx.update(|_, app| editor.read(app).cookie_menu.is_none()),
+            "the stale menu closes"
+        );
+        assert!(
+            cx.update(|_, app| editor.read(app).cookies_open()),
+            "the dialog stays open"
+        );
+    }
+
+    /// The menu cannot outlive its dialog: closing through the header clears
+    /// it along with the table.
+    #[gpui::test]
+    async fn closing_the_cookie_dialog_clears_its_row_menu(cx: &mut gpui::TestAppContext) {
+        let (editor, jar, cx) = cookie_editor(cx);
+        jar.add(
+            &draft_url("https://api.example.com/").expect("cookie URL"),
+            "alpha",
+            "1",
+        )
+        .expect("store alpha");
+        open_cookies(&editor, cx);
+        draw(cx);
+
+        right_press_row(cx, 0);
+        assert!(cx.update(|_, app| editor.read(app).cookie_menu.is_some()));
+
+        click("cookies-dialog-close", cx);
+        draw(cx);
+
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert!(!editor.cookies_open(), "Close dismisses the dialog");
+            assert!(
+                editor.cookie_menu.is_none(),
+                "the row menu closes with its dialog"
+            );
+        });
+    }
+
+    /// An edge menu flips left and up and stays wholly inside the window.
+    #[gpui::test]
+    async fn an_edge_cookie_menu_is_clamped_inside_the_window(cx: &mut gpui::TestAppContext) {
+        let (editor, jar, cx) = cookie_editor(cx);
+        jar.add(
+            &draft_url("https://api.example.com/").expect("cookie URL"),
+            "alpha",
+            "1",
+        )
+        .expect("store alpha");
+        open_cookies(&editor, cx);
+        draw(cx);
+
+        let cookie = jar.snapshot().pop().expect("the stored cookie");
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let pointer = point(viewport.width - px(2.), viewport.height - px(2.));
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.open_cookie_menu(&cookie, pointer, window, cx);
+            });
+        });
+        draw(cx);
+
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the edge menu paints");
+        assert!(panel.left() >= px(0.));
+        assert!(panel.top() >= px(0.));
+        assert!(panel.right() <= viewport.width);
+        assert!(panel.bottom() <= viewport.height);
+        assert!(
+            panel.right() <= pointer.x && panel.bottom() <= pointer.y,
+            "the menu opens up and to the left of a bottom-right pointer"
+        );
     }
 }

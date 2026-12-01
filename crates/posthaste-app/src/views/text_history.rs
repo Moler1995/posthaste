@@ -74,12 +74,10 @@ pub(crate) struct TextHistory {
 }
 
 impl TextHistory {
-    #[cfg(test)]
     pub(crate) fn undo_len(&self) -> usize {
         self.undo.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn redo_len(&self) -> usize {
         self.redo.len()
     }

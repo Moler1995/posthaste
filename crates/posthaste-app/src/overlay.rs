@@ -12,6 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
+use posthaste_core::history::HistoryId;
+use posthaste_core::model::RequestId;
+
 use crate::app::{PendingClose, TabId};
 use crate::workspace::{MoveTarget, RowMenuTarget};
 
@@ -34,12 +37,21 @@ pub enum Layer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
     RowMenu(RowMenuTarget),
+    /// The history row's pointer menu, for the entry it targets.
+    HistoryMenu(HistoryId),
+    /// The welcome screen's Recent row menu, for the saved request it targets.
+    WelcomeMenu(RequestId),
     MovePicker(MoveTarget),
     Variables,
     TabMenu(TabId),
     CollectionsMenu,
+    /// The Collections section's blank-space menu.
+    BlankMenu,
     CurlImport,
     MethodMenu,
+    /// The request editor's key/value row or blank-table menu. Its target is
+    /// editor state, so the variant carries no payload.
+    TableMenu,
     WorkspaceMenu,
     ScriptPreview,
     Cookies,
@@ -59,12 +71,16 @@ impl OverlayKind {
     pub fn layer(&self) -> Layer {
         match self {
             Self::RowMenu(_)
+            | Self::HistoryMenu(_)
+            | Self::WelcomeMenu(_)
             | Self::MovePicker(_)
             | Self::Variables
             | Self::TabMenu(_)
             | Self::CollectionsMenu
+            | Self::BlankMenu
             | Self::CurlImport
             | Self::MethodMenu
+            | Self::TableMenu
             | Self::WorkspaceMenu => Layer::Anchored,
             Self::ScriptPreview
             | Self::Cookies
@@ -264,6 +280,24 @@ impl OverlayHost {
         })
     }
 
+    /// The entry whose history menu is open.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn history_menu(&self) -> Option<HistoryId> {
+        self.entries.iter().find_map(|entry| match &entry.kind {
+            OverlayKind::HistoryMenu(id) => Some(*id),
+            _ => None,
+        })
+    }
+
+    /// The saved request whose welcome row menu is open.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn welcome_menu(&self) -> Option<RequestId> {
+        self.entries.iter().find_map(|entry| match &entry.kind {
+            OverlayKind::WelcomeMenu(target) => Some(*target),
+            _ => None,
+        })
+    }
+
     /// The open move picker's target.
     pub fn move_picker(&self) -> Option<&MoveTarget> {
         self.entries.iter().find_map(|entry| match &entry.kind {
@@ -344,6 +378,7 @@ impl OverlayHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use posthaste_core::model::RequestId;
 
     fn row_menu(slug: &str) -> OverlayKind {
         OverlayKind::RowMenu(RowMenuTarget::Collection {
@@ -420,6 +455,93 @@ mod tests {
             "the popover hosts the row menu"
         );
         assert_eq!(host.top(), Some(&menu));
+    }
+
+    #[test]
+    fn the_history_menu_is_an_anchored_capturing_menu() {
+        assert_eq!(
+            OverlayKind::HistoryMenu(HistoryId::new()).layer(),
+            Layer::Anchored
+        );
+        assert!(OverlayKind::HistoryMenu(HistoryId::new()).captures_input());
+
+        let mut host = OverlayHost::new();
+        host.open(OverlayKind::TabMenu(7));
+        host.open(OverlayKind::HistoryMenu(HistoryId::new()));
+        assert!(
+            host.tab_menu().is_none(),
+            "the history menu closes the tab menu"
+        );
+
+        host.open(row_menu("alpha"));
+        assert!(
+            host.history_menu().is_none(),
+            "a row menu closes the history menu"
+        );
+    }
+
+    #[test]
+    fn reopening_the_history_menu_retargets_it() {
+        let mut host = OverlayHost::new();
+        let first = HistoryId::new();
+        let second = HistoryId::new();
+        host.open(OverlayKind::HistoryMenu(first));
+        host.open(OverlayKind::HistoryMenu(second));
+
+        assert_eq!(host.history_menu(), Some(second));
+        assert_eq!(host.iter().count(), 1);
+    }
+
+    #[test]
+    fn the_welcome_row_menu_is_an_anchored_capturing_menu() {
+        let welcome = OverlayKind::WelcomeMenu(RequestId::new());
+        assert_eq!(welcome.layer(), Layer::Anchored);
+        assert!(welcome.captures_input());
+
+        let mut host = OverlayHost::new();
+        host.open(OverlayKind::TabMenu(7));
+        host.open(welcome);
+        assert!(
+            host.tab_menu().is_none(),
+            "the welcome menu closes the tab menu"
+        );
+
+        host.open(row_menu("alpha"));
+        assert!(
+            host.welcome_menu().is_none(),
+            "a row menu closes the welcome menu"
+        );
+    }
+
+    #[test]
+    fn reopening_the_welcome_menu_retargets_it() {
+        let mut host = OverlayHost::new();
+        let first = RequestId::new();
+        let second = RequestId::new();
+        host.open(OverlayKind::WelcomeMenu(first));
+        host.open(OverlayKind::WelcomeMenu(second));
+
+        assert_eq!(host.welcome_menu(), Some(second));
+        assert_eq!(
+            host.iter().count(),
+            1,
+            "the menu is retargeted, not stacked"
+        );
+    }
+
+    #[test]
+    fn the_table_menu_is_an_anchored_capturing_menu() {
+        assert_eq!(OverlayKind::TableMenu.layer(), Layer::Anchored);
+        assert!(OverlayKind::TableMenu.captures_input());
+
+        let mut host = OverlayHost::new();
+        host.open(row_menu("alpha"));
+        host.open(OverlayKind::TableMenu);
+        assert!(
+            host.row_menu().is_none(),
+            "the table menu replaces the sidebar row menu"
+        );
+        assert_eq!(host.top(), Some(&OverlayKind::TableMenu));
     }
 
     #[test]

@@ -175,6 +175,9 @@ where
         .rounded(px(4.))
         .bg(theme::border::subtle())
         .child(thumb)
+        // A scrollbar owns both buttons: a right press on it must not open a
+        // context menu on the surface it floats over.
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         // The jump happens on mouse-down so a host's own press handler (the
         // text editor places its caret that way) never sees the press.
         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {

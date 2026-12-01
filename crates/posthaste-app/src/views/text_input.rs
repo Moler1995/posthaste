@@ -22,6 +22,7 @@ use posthaste_core::variables::VariableCatalog;
 use crate::i18n::{self, Key};
 use crate::metrics::{TypeStyle as _, layout, type_role};
 use crate::theme;
+use crate::views::context_menu::{self, ContextMenuItem, ContextMenuState};
 use crate::views::text_area::Syntax;
 use crate::views::text_engine::{TextEngine, TextMode};
 use crate::views::text_history::{EditKind, Selection};
@@ -131,6 +132,42 @@ pub enum FieldChrome {
     Flat,
 }
 
+/// One editing command the field can run from its keyboard shortcuts or its
+/// pointer menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditCommand {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// Which editing commands currently change the field.
+///
+/// Paste and Select All are always available; Undo and Redo follow the history
+/// and Cut and Copy need a selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EditAvailability {
+    pub(crate) undo: bool,
+    pub(crate) redo: bool,
+    pub(crate) cut: bool,
+    pub(crate) copy: bool,
+}
+
+impl EditAvailability {
+    pub(crate) fn enabled(&self, command: EditCommand) -> bool {
+        match command {
+            EditCommand::Undo => self.undo,
+            EditCommand::Redo => self.redo,
+            EditCommand::Cut => self.cut,
+            EditCommand::Copy => self.copy,
+            EditCommand::Paste | EditCommand::SelectAll => true,
+        }
+    }
+}
+
 /// Single-line editable text.
 pub struct TextInput {
     focus_handle: FocusHandle,
@@ -170,6 +207,13 @@ pub struct TextInput {
     /// The card last shown to the host, compared on each render so unrelated
     /// repaints do not ask for a redraw.
     overlay_seen: Option<variable_assist::OverlaySignature>,
+    /// Whether a right-click opens the editing menu. Form fields that are not
+    /// a text surface, such as the settings numbers, turn it off: a debugging
+    /// menu of Undo and Paste does not belong on them.
+    context_menu_enabled: bool,
+    /// The pointer menu, while one is open. The field keeps focus, so the menu
+    /// needs no focus owner.
+    context_menu: Option<ContextMenuState>,
 }
 
 impl TextInput {
@@ -200,7 +244,16 @@ impl TextInput {
             root_hosted: false,
             on_overlay_change: None,
             overlay_seen: Some(variable_assist::OverlaySignature::default()),
+            context_menu_enabled: true,
+            context_menu: None,
         }
+    }
+
+    /// Leaves right-click to the surrounding surface instead of opening the
+    /// editing menu.
+    pub(crate) fn without_context_menu(mut self) -> Self {
+        self.context_menu_enabled = false;
+        self
     }
 
     /// Marks the field as one whose floating card the request editor mounts at
@@ -320,6 +373,11 @@ impl TextInput {
         self.engine.assist.has_overlay()
     }
 
+    /// Whether this field currently has an editing menu open.
+    pub(crate) fn has_context_menu(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
     /// Whether an assignment card, rather than a completion list, is open.
     pub(crate) fn has_variable_assignment(&self) -> bool {
         self.engine.assist.assignment().is_some()
@@ -357,6 +415,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_context_menu(cx);
         self.engine.load_select_all(content);
         self.reset_history();
         self.sync_assist(cx);
@@ -367,6 +426,9 @@ impl TextInput {
     /// Replaces the content and selects it, without firing [`Self::on_change`].
     /// Used when loading a value into the editor.
     pub(crate) fn set_content_quiet(&mut self, content: impl Into<SharedString>) {
+        // No `Context` here, but a loaded value ends the menu just as a typed
+        // edit would. The caller is already repainting the new content.
+        self.context_menu = None;
         self.engine.load_select_all(content);
         self.reset_history();
     }
@@ -383,6 +445,7 @@ impl TextInput {
         content: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) {
+        self.close_context_menu(cx);
         self.engine.load_caret_end(content);
         self.reset_history();
         self.sync_assist(cx);
@@ -447,10 +510,100 @@ impl TextInput {
     /// The view side of any edit: scroll to the caret, refresh the assist
     /// list, and report the new content.
     fn after_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
         self.scroll_follow = true;
         self.sync_assist(cx);
         self.notify_change(window, cx);
         cx.notify();
+    }
+
+    /// Closes an open pointer menu, repainting only when one was open.
+    fn close_context_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.context_menu.take().is_some() {
+            self.emit_overlay_change(cx);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Which menu commands currently change the field.
+    pub(crate) fn edit_availability(&self) -> EditAvailability {
+        let selected = !self.engine.selected_range.is_empty();
+        EditAvailability {
+            undo: self.engine.history.undo_len() > 0,
+            redo: self.engine.history.redo_len() > 0,
+            cut: selected,
+            copy: selected,
+        }
+    }
+
+    /// Runs one editing command, whether it came from a shortcut or the
+    /// pointer menu.
+    ///
+    /// The menu closes first on every command, including Copy and Select All,
+    /// which produce no edit the change path could otherwise observe. Paste
+    /// keeps the single-line field's habit of collapsing newlines to spaces.
+    pub(crate) fn perform_edit(
+        &mut self,
+        command: EditCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_context_menu(cx);
+        match command {
+            EditCommand::Undo => {
+                if self.engine.undo(Instant::now()).changed {
+                    self.after_edit(window, cx);
+                }
+            }
+            EditCommand::Redo => {
+                if self.engine.redo(Instant::now()).changed {
+                    self.after_edit(window, cx);
+                }
+            }
+            EditCommand::Cut => {
+                if let Some(text) = self.engine.selected_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                    self.engine
+                        .replace_text_in_range(None, "", EditKind::Cut, Instant::now());
+                    self.after_edit(window, cx);
+                }
+            }
+            EditCommand::Copy => {
+                // A selection dragged out of the hover card is what the pointer
+                // last picked, so it wins over the field's own selection.
+                if let Some(text) = self.engine.assist.hover_selection_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    return;
+                }
+                if !self.engine.selected_range.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        self.engine.content[self.engine.selected_range.clone()].to_string(),
+                    ));
+                }
+            }
+            EditCommand::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.engine.replace_text_in_range(
+                        None,
+                        &text.replace('\n', " "),
+                        EditKind::Paste,
+                        Instant::now(),
+                    );
+                    self.after_edit(window, cx);
+                }
+            }
+            EditCommand::SelectAll => {
+                self.engine.select_all();
+                // Selecting everything shows the beginning, not the caret at
+                // the end.
+                self.scroll_follow = false;
+                self.sync_assist(cx);
+                cx.notify();
+            }
+        }
     }
 
     fn move_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
@@ -473,12 +626,8 @@ impl TextInput {
         self.after_caret_move(cx);
     }
 
-    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        self.engine.select_all();
-        // Selecting everything shows the beginning, not the caret at the end.
-        self.scroll_follow = false;
-        self.sync_assist(cx);
-        cx.notify();
+    fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.perform_edit(EditCommand::SelectAll, window, cx);
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
@@ -502,50 +651,23 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.engine.replace_text_in_range(
-                None,
-                &text.replace('\n', " "),
-                EditKind::Paste,
-                Instant::now(),
-            );
-            self.after_edit(window, cx);
-        }
+        self.perform_edit(EditCommand::Paste, window, cx);
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        // A selection dragged out of the hover card is what the pointer last
-        // picked, so it wins over the field's own selection.
-        if let Some(text) = self.engine.assist.hover_selection_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            return;
-        }
-        if !self.engine.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.engine.content[self.engine.selected_range.clone()].to_string(),
-            ));
-        }
+    fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        self.perform_edit(EditCommand::Copy, window, cx);
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.engine.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-            self.engine
-                .replace_text_in_range(None, "", EditKind::Cut, Instant::now());
-            self.after_edit(window, cx);
-        }
+        self.perform_edit(EditCommand::Cut, window, cx);
     }
 
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
-        if self.engine.undo(Instant::now()).changed {
-            self.after_edit(window, cx);
-        }
+        self.perform_edit(EditCommand::Undo, window, cx);
     }
 
     fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
-        if self.engine.redo(Instant::now()).changed {
-            self.after_edit(window, cx);
-        }
+        self.perform_edit(EditCommand::Redo, window, cx);
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
@@ -577,6 +699,11 @@ impl TextInput {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        // The first Escape only closes the menu; it must not also run the
+        // host's cancel callback.
+        if self.close_context_menu(cx) {
+            return;
+        }
         if self.engine.is_composing() {
             return;
         }
@@ -813,12 +940,169 @@ impl TextInput {
         ))
     }
 
+    /// The pointer menu, when one is open and this field paints it.
+    ///
+    /// The caller passes the field's entity so the panel's dismissal callback
+    /// can reach the field during the shell's render, where no
+    /// `Context<TextInput>` is held. Root-hosted fields never paint this
+    /// themselves; the request editor asks for it by name.
+    pub(crate) fn context_menu_overlay(&self, entity: Entity<TextInput>) -> Option<AnyElement> {
+        self.context_menu_overlay_at(entity, 30)
+    }
+
+    /// [`Self::context_menu_overlay`] at an explicit deferred priority. The
+    /// shell uses this for fields inside a dialog, where the default priority
+    /// would paint the menu under the dialog's own deferred layer.
+    pub(crate) fn context_menu_overlay_at(
+        &self,
+        entity: Entity<TextInput>,
+        priority: usize,
+    ) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        let dismiss = move |_: &mut Window, cx: &mut App| {
+            entity.update(cx, |input, cx| {
+                input.close_context_menu(cx);
+            });
+        };
+        Some(context_menu::overlay_at(
+            priority,
+            menu.position,
+            context_menu::panel(&context_menu::actions(&menu.items), dismiss),
+        ))
+    }
+
+    fn edit_menu_item(
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &'static str,
+        enabled: bool,
+        command: EditCommand,
+    ) -> ContextMenuItem {
+        let owner = cx.entity().downgrade();
+        ContextMenuItem::new(id, label, enabled, move |window, cx| {
+            if let Some(input) = owner.upgrade() {
+                input.update(cx, |input, cx| input.perform_edit(command, window, cx));
+            }
+        })
+    }
+
+    fn edit_menu_items(&self, cx: &mut Context<Self>) -> Vec<ContextMenuItem> {
+        let available = self.edit_availability();
+        vec![
+            Self::edit_menu_item(
+                cx,
+                "text-input-edit-undo",
+                i18n::t(Key::ActionUndo),
+                available.enabled(EditCommand::Undo),
+                EditCommand::Undo,
+            ),
+            Self::edit_menu_item(
+                cx,
+                "text-input-edit-redo",
+                i18n::t(Key::ActionRedo),
+                available.enabled(EditCommand::Redo),
+                EditCommand::Redo,
+            ),
+            Self::edit_menu_item(
+                cx,
+                "text-input-edit-cut",
+                i18n::t(Key::ActionCut),
+                available.enabled(EditCommand::Cut),
+                EditCommand::Cut,
+            ),
+            Self::edit_menu_item(
+                cx,
+                "text-input-edit-copy",
+                i18n::t(Key::ActionCopy),
+                available.enabled(EditCommand::Copy),
+                EditCommand::Copy,
+            ),
+            Self::edit_menu_item(
+                cx,
+                "text-input-edit-paste",
+                i18n::t(Key::ActionPaste),
+                true,
+                EditCommand::Paste,
+            ),
+            Self::edit_menu_item(
+                cx,
+                "text-input-edit-select-all",
+                i18n::t(Key::ActionSelectAll),
+                true,
+                EditCommand::SelectAll,
+            ),
+        ]
+    }
+
+    /// Opens the menu with the pointer's final, clamped top-left.
+    fn open_context_menu(
+        &mut self,
+        pointer: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // An action that cannot run is left out rather than dimmed: the menu
+        // lists what it can do now, and its height follows.
+        let mut items = self.edit_menu_items(cx);
+        items.retain(|item| item.enabled);
+        if items.is_empty() {
+            return;
+        }
+        let position = context_menu::clamped_position(
+            pointer,
+            context_menu::size_actions(&items),
+            window.viewport_size(),
+        );
+        self.context_menu = Some(ContextMenuState { position, items });
+        self.emit_overlay_change(cx);
+        cx.notify();
+    }
+
+    /// Tells a root-hosting shell that the floating overlays changed. The shell
+    /// paints them, so the field's own repaint cannot reach it.
+    fn emit_overlay_change(&self, cx: &mut Context<Self>) {
+        if let Some(handler) = self.on_overlay_change.as_ref() {
+            let handler = handler.clone();
+            cx.defer(move |cx| handler(cx));
+        }
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The field claims the press: an enclosing row or tab must not also
+        // open its own menu.
+        cx.stop_propagation();
+        window.focus(&self.focus_handle);
+        self.engine.history.end_group();
+        self.pending_assignment_click = None;
+        self.drag = None;
+        let offset = self.index_for_mouse_position(event.position);
+        if !self.engine.selected_range.contains(&offset) {
+            self.engine.selected_range = offset..offset;
+            self.engine.selection_reversed = false;
+        }
+        // An open list or card would overlap the menu and reopen at the moved
+        // caret, so both are dismissed rather than synced.
+        self.engine.assist.dismiss_completion();
+        self.engine.assist.clear_hover();
+        if self.engine.assist.assignment().is_some() {
+            self.cancel_assignment(window, cx);
+        }
+        self.scroll_follow = true;
+        self.open_context_menu(event.position, window, cx);
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_context_menu(cx);
         self.engine.history.end_group();
         self.engine.assist.clear_hover();
         self.pending_assignment_click = None;
@@ -1439,6 +1723,7 @@ impl Render for TextInput {
         if self.blur_subscription.is_none() {
             self.blur_subscription =
                 Some(cx.on_blur(&self.focus_handle, window, |this, window, cx| {
+                    this.close_context_menu(cx);
                     this.engine.end_group();
                     this.engine.assist.dismiss_completion();
                     this.engine.assist.clear_hover();
@@ -1461,12 +1746,15 @@ impl Render for TextInput {
             }
         }
 
-        // Root-hosted fields leave the card to the shell; standalone fields
-        // (and the widget's own tests) paint it beside themselves.
-        let overlay = if self.root_hosted {
-            None
+        // Root-hosted fields leave both floating layers to the shell; standalone
+        // fields (and the widget's own tests) paint them beside themselves.
+        let (assist_overlay, menu_overlay) = if self.root_hosted {
+            (None, None)
         } else {
-            self.variable_overlay(cx.entity(), window)
+            (
+                self.variable_overlay(cx.entity(), window),
+                self.context_menu_overlay(cx.entity()),
+            )
         };
         let key_context = if self.engine.assist.completion_open() {
             "TextInput VariableCompletion"
@@ -1480,7 +1768,7 @@ impl Render for TextInput {
         } else {
             text_field_shell(focused, self.accent)
         };
-        shell
+        let shell = shell
             // A hover listener needs an interactive identity; the focus handle
             // is stable per field and already identifies it.
             .id(&self.focus_handle)
@@ -1513,7 +1801,13 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::accept_completion))
             .on_action(cx.listener(Self::dismiss_completion))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down));
+        let shell = if self.context_menu_enabled {
+            shell.on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+        } else {
+            shell
+        };
+        shell
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_pointer_move))
@@ -1522,7 +1816,8 @@ impl Render for TextInput {
             .py(px(3.))
             .text_role(type_role::CODE)
             .child(TextElement { input: cx.entity() })
-            .children(overlay)
+            .children(assist_overlay)
+            .children(menu_overlay)
     }
 }
 
@@ -1785,6 +2080,297 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn menu_paste_inserts_like_the_shortcut_and_is_one_undo_step(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|app| app.bind_keys(key_bindings()));
+        cx.update(|app| app.write_to_clipboard(ClipboardItem::new_string("hello".to_owned())));
+
+        let (menu, cx) = cx.add_window_view(|_, cx| TextInput::new("abcd", "Name", cx));
+        cx.update(|window, app| {
+            window.focus(menu.read(app).focus_handle());
+            menu.update(app, |input, _| input.engine.move_to(2));
+        });
+        cx.update(|window, app| {
+            menu.update(app, |input, cx| {
+                input.perform_edit(EditCommand::Paste, window, cx)
+            });
+        });
+        let from_menu = cx.update(|_, app| {
+            let input = menu.read(app);
+            (input.content().to_owned(), input.engine.history.undo_len())
+        });
+        assert_eq!(from_menu, ("abhellocd".to_owned(), 1));
+
+        let (shortcut, cx) = cx.add_window_view(|_, cx| TextInput::new("abcd", "Name", cx));
+        cx.update(|window, app| {
+            window.focus(shortcut.read(app).focus_handle());
+            shortcut.update(app, |input, _| input.engine.move_to(2));
+        });
+        cx.simulate_keystrokes("secondary-v");
+        cx.update(|_, app| assert_eq!(shortcut.read(app).content(), from_menu.0));
+    }
+
+    #[gpui::test]
+    async fn right_click_keeps_a_selection_it_lands_in_and_clears_one_it_misses(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("hello world", "Name", cx));
+        cx.update(|window, app| {
+            window.focus(input.read(app).focus_handle());
+            input.update(app, |input, _| {
+                input.engine.selected_range = 0..5;
+                input.engine.selection_reversed = false;
+            });
+            window.draw(app).clear();
+        });
+
+        let inside = cx.update(|_, app| pointer_at(input.read(app), 2));
+        right_press(&input, inside, cx);
+        cx.update(|_, app| {
+            let input = input.read(app);
+            assert_eq!(input.engine.selected_range, 0..5);
+            assert!(input.context_menu.is_some());
+        });
+
+        let outside = cx.update(|_, app| pointer_at(input.read(app), 8));
+        right_press(&input, outside, cx);
+        cx.update(|_, app| {
+            let input = input.read(app);
+            assert_eq!(input.engine.selected_range, 8..8);
+            assert!(input.context_menu.is_some());
+        });
+    }
+
+    #[gpui::test]
+    async fn the_menu_lists_commands_with_history_and_selection_availability(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|app| app.bind_keys(key_bindings()));
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("abc", "Name", cx));
+        cx.update(|window, app| window.focus(input.read(app).focus_handle()));
+
+        // A fresh field selects its content, so Cut and Copy are available but
+        // there is no history yet.
+        let availability = cx.update(|_, app| input.read(app).edit_availability());
+        assert!(!availability.undo);
+        assert!(!availability.redo);
+        assert!(availability.cut);
+        assert!(availability.copy);
+        cx.update(|window, app| window.draw(app).clear());
+        let position = cx.update(|_, app| pointer_at(input.read(app), 3));
+        right_press(&input, position, cx);
+        cx.update(|_, app| {
+            let input = input.read(app);
+            let items = &input.context_menu.as_ref().expect("the menu opened").items;
+            // Undo and Redo have nothing to run yet, so they are absent rather
+            // than dimmed; the selection keeps Cut and Copy.
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|item| item.id.as_ref())
+                    .collect::<Vec<_>>(),
+                [
+                    "text-input-edit-cut",
+                    "text-input-edit-copy",
+                    "text-input-edit-paste",
+                    "text-input-edit-select-all",
+                ]
+            );
+            assert!(items.iter().all(|item| item.enabled));
+        });
+
+        // Typing ends the group and makes Undo available without moving the
+        // caret; the menu closes on the edit and is reopened here.
+        cx.simulate_input("x");
+        cx.update(|window, app| window.draw(app).clear());
+        let position = cx.update(|_, app| pointer_at(input.read(app), 1));
+        right_press(&input, position, cx);
+        cx.update(|_, app| {
+            let input = input.read(app);
+            assert!(input.edit_availability().undo);
+            assert!(!input.edit_availability().redo);
+            let items = &input
+                .context_menu
+                .as_ref()
+                .expect("the menu reopened")
+                .items;
+            assert!(items[0].enabled, "Undo is available after an edit");
+        });
+    }
+
+    #[gpui::test]
+    async fn opening_the_menu_dismisses_an_open_assist_card(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| app.bind_keys(key_bindings()));
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("", "URL", cx));
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_variable_catalog(assist_catalog(), cx)
+            });
+            window.focus(input.read(app).focus_handle());
+        });
+
+        cx.simulate_input("{{");
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|_, app| assert!(input.read(app).completion().is_some()));
+
+        let position = cx.update(|_, app| input.read(app).last_bounds.unwrap().center());
+        right_press(&input, position, cx);
+        cx.update(|_, app| {
+            let input = input.read(app);
+            assert!(input.completion().is_none(), "the assist card closes");
+            assert!(input.context_menu.is_some(), "the editing menu opens");
+        });
+    }
+
+    #[gpui::test]
+    async fn typing_closes_the_menu_and_inserts_at_the_caret(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| app.bind_keys(key_bindings()));
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("abcd", "Name", cx));
+        cx.update(|window, app| {
+            window.focus(input.read(app).focus_handle());
+            window.draw(app).clear();
+        });
+        let position = cx.update(|_, app| pointer_at(input.read(app), 4));
+        right_press(&input, position, cx);
+
+        cx.simulate_input("x");
+        cx.update(|_, app| {
+            let input = input.read(app);
+            assert_eq!(input.content(), "abcdx");
+            assert!(input.context_menu.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn the_first_escape_closes_the_menu_without_cancelling_the_field(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|app| app.bind_keys(key_bindings()));
+        let cancelled = Rc::new(RefCell::new(false));
+        let cancelled_handler = cancelled.clone();
+        let (input, cx) = cx.add_window_view(|_, cx| {
+            TextInput::new("abcd", "Name", cx).on_cancel(move |_, _| {
+                *cancelled_handler.borrow_mut() = true;
+            })
+        });
+        cx.update(|window, app| {
+            window.focus(input.read(app).focus_handle());
+            window.draw(app).clear();
+        });
+        let position = cx.update(|_, app| pointer_at(input.read(app), 1));
+        right_press(&input, position, cx);
+        cx.update(|_, app| {
+            input.update(app, |input, _| {
+                input.engine.selected_range = 1..3;
+                input.engine.selection_reversed = false;
+            });
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, app| {
+            let input = input.read(app);
+            assert!(input.context_menu.is_none());
+            assert!(!*cancelled.borrow(), "the field's cancel waits");
+            assert_eq!(input.content(), "abcd");
+            assert_eq!(input.engine.selected_range, 1..3);
+            assert!(input.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    async fn a_click_outside_the_menu_closes_it_without_editing(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| app.bind_keys(key_bindings()));
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("abcd", "Name", cx));
+        cx.update(|window, app| {
+            window.focus(input.read(app).focus_handle());
+            window.draw(app).clear();
+        });
+        let position = cx.update(|_, app| pointer_at(input.read(app), 1));
+        right_press(&input, position, cx);
+        cx.update(|window, app| window.draw(app).clear());
+
+        cx.simulate_click(gpui::point(px(2.), px(2.)), gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let input = input.read(app);
+            assert!(input.context_menu.is_none());
+            assert_eq!(input.content(), "abcd");
+        });
+    }
+
+    #[gpui::test]
+    async fn blurring_the_field_closes_the_menu(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("abcd", "Name", cx));
+        let other = cx.new(|cx| TextInput::new("", "Other", cx));
+        cx.update(|window, app| {
+            window.focus(input.read(app).focus_handle());
+            window.draw(app).clear();
+        });
+        let position = cx.update(|_, app| pointer_at(input.read(app), 1));
+        right_press(&input, position, cx);
+        cx.update(|_, app| assert!(input.read(app).context_menu.is_some()));
+
+        cx.update(|window, app| window.focus(other.read(app).focus_handle()));
+        cx.update(|_, app| assert!(input.read(app).context_menu.is_none()));
+    }
+
+    #[gpui::test]
+    async fn loading_content_closes_the_menu(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("abcd", "Name", cx));
+        cx.update(|window, app| {
+            window.focus(input.read(app).focus_handle());
+            window.draw(app).clear();
+        });
+        let position = cx.update(|_, app| pointer_at(input.read(app), 1));
+        right_press(&input, position, cx);
+
+        cx.update(|window, app| {
+            input.update(app, |input, cx| input.set_content("loaded", window, cx));
+        });
+        cx.update(|_, app| {
+            let input = input.read(app);
+            assert!(input.context_menu.is_none());
+            assert_eq!(input.content(), "loaded");
+        });
+    }
+
+    #[gpui::test]
+    async fn a_menu_opened_at_the_bottom_right_edge_stays_inside_the_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("abcd", "Name", cx));
+        cx.update(|window, app| {
+            window.focus(input.read(app).focus_handle());
+            window.draw(app).clear();
+        });
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let pointer = gpui::point(viewport.width - px(2.), viewport.height - px(2.));
+        right_press(&input, pointer, cx);
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|window, app| window.draw(app).clear());
+
+        let menu = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        // The press cleared the selection and the field has no history, so the
+        // menu is Paste and Select All.
+        let expected = cx.update(|_, app| {
+            let input = input.read(app);
+            let menu = input.context_menu.as_ref().expect("the menu is open");
+            context_menu::size_actions(&menu.items)
+        });
+        assert_eq!(menu.size, expected);
+        assert!(menu.left() >= px(0.));
+        assert!(menu.top() >= px(0.));
+        assert!(menu.right() <= viewport.width);
+        assert!(menu.bottom() <= viewport.height);
+        assert!(menu.right() <= pointer.x, "it shifts left of the pointer");
+        assert!(menu.bottom() <= pointer.y, "it flips above the pointer");
+    }
+
+    #[gpui::test]
     async fn loading_content_clears_history_without_reporting_a_change(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1856,6 +2442,29 @@ mod tests {
         cx.simulate_keystrokes("secondary-z");
         assert_eq!(seen.borrow().len(), 4);
         assert_eq!(seen.borrow().last().map(String::as_str), Some(""));
+    }
+
+    /// Opens the field's editing menu with a right press at `position`.
+    fn right_press(
+        input: &Entity<TextInput>,
+        position: Point<Pixels>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.on_right_mouse_down(
+                    &MouseDownEvent {
+                        position,
+                        modifiers: gpui::Modifiers::default(),
+                        button: MouseButton::Right,
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
     }
 
     /// The pointer position that resolves to `offset` in a painted field.

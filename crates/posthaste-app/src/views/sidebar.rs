@@ -21,6 +21,7 @@ use crate::history::{HistoryState, format_timestamp_ms};
 use crate::i18n::{self, Key, MessageKey, counted};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
 use crate::theme;
+use crate::views::context_menu::{self, ContextMenuEntry, ContextMenuItem};
 use crate::views::environment_panel::EnvironmentPanel;
 use crate::views::navigation::{NavFolder, NavRequest, NavigationModel, SidebarItem};
 use crate::views::response_pane::{format_duration, format_duration_exact};
@@ -336,6 +337,38 @@ pub fn render(
         .min_h_0()
     });
 
+    // The tree and its status rows share one listener region: a right press
+    // anywhere in it that no row claimed opens the blank-space menu. Rows stop
+    // their own right presses, so they never reach this handler.
+    let press_shell = shell.clone();
+    let collections_body = div()
+        .id("collections-body")
+        .debug_selector(|| "collections-body".to_owned())
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap(space::S4)
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let Some(shell) = press_shell.upgrade() else {
+                return;
+            };
+            let pointer = event.position;
+            let focus = shell.update(cx, |shell, cx| {
+                let menu_size = {
+                    let app = shell.state.read(cx);
+                    context_menu::size(&blank_menu_entries(press_shell.clone(), app))
+                };
+                let position =
+                    context_menu::clamped_position(pointer, menu_size, window.viewport_size());
+                shell.open_blank_menu(position, cx)
+            });
+            window.focus(&focus);
+        })
+        .children(tree_list)
+        .children(collections_state);
+
     let middle = div()
         .id("sidebar-scroll")
         .debug_selector(|| "sidebar-scroll".to_owned())
@@ -374,8 +407,17 @@ pub fn render(
                 }),
             )),
         ))
-        .children(tree_list)
-        .children(collections_state);
+        .child(collections_body);
+
+    let blank_menu = widgets.blank_menu().map(|menu| {
+        let entries = blank_menu_entries(shell.clone(), app);
+        blank_menu_panel(
+            shell.clone(),
+            widgets.blank_menu_focus.as_ref(),
+            menu.position,
+            &entries,
+        )
+    });
 
     let card = div()
         .debug_selector(|| "sidebar".to_owned())
@@ -424,6 +466,15 @@ pub fn render(
                 .pt(space::S8)
                 .border_t_1()
                 .border_color(theme::border::subtle())
+                // The band carries the list's cap itself. A scroll list's
+                // intrinsic height is its whole content (taffy measures a
+                // scroll container's contribution from its flex basis), so
+                // bounding only the list would leave the band reporting every
+                // measured row and starve the collections area — pushing the
+                // footer below the card's clip. The cap never cuts content:
+                // it is exactly the header, its gap, the top inset, the
+                // divider and the list's own maximum viewport.
+                .max_h(HISTORY_LIST_MAX + space::S8 + px(1.) + px(24.) + space::S2)
                 .child(history_header)
                 .children(history_list),
         )
@@ -452,6 +503,7 @@ pub fn render(
                         .child(settings_control(shell.clone(), settings_failed)),
                 ),
         )
+        .children(blank_menu)
 }
 
 /// The settings entry point in the sidebar footer: the same control the title
@@ -699,11 +751,12 @@ pub(crate) fn variables_popover(
             accent,
         )
     };
-    let panel: AnyElement = if show_environment {
-        widgets.environment_panel.clone().into_any_element()
+    let body_panel = if show_environment {
+        widgets.environment_panel.clone()
     } else {
-        widgets.global_panel.clone().into_any_element()
+        widgets.global_panel.clone()
     };
+    let panel: AnyElement = body_panel.clone().into_any_element();
 
     let table = div()
         .id("variables-table")
@@ -737,10 +790,22 @@ pub(crate) fn variables_popover(
                 .min_h_0()
                 .overflow_y_scroll()
                 .p(space::S8)
-                .child(panel),
+                .child(panel)
+                // Rows and fields claim their own presses before they bubble
+                // here; what reaches the body is the column header, the empty
+                // state, or the space below the rows.
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let pointer = event.position;
+                    let viewport = window.viewport_size();
+                    let focus = body_panel
+                        .update(cx, |panel, cx| panel.open_blank_menu(pointer, viewport, cx));
+                    window.focus(&focus);
+                }),
         );
 
     let close_shell = shell.clone();
+    let dismiss_shell = shell.clone();
     let next_focus_shell = shell.clone();
     let previous_focus_shell = shell.clone();
     Some(
@@ -767,7 +832,16 @@ pub(crate) fn variables_popover(
             // well as to the eye: its empty areas sit over the request pane and
             // the splitter, so a press there must not move a body caret or
             // start a drag underneath.
-            .on_click(|_, _, cx| cx.stop_propagation())
+            //
+            // Because the popover keeps its clicks from the shell's dismissal
+            // pass, it repeats that pass for the one menu it can host: an
+            // environment row menu closes on any click the menu itself did not
+            // consume. The row menu panel and its actions stop their clicks,
+            // as does the `⋮` toggle, so this cannot race them.
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                dismiss_shell.update(cx, |shell, cx| shell.close_row_menu(cx));
+            })
             .occlude()
             .absolute()
             .left(layout::SIDEBAR + space::S4)
@@ -1056,6 +1130,11 @@ fn history_state_row(selector: &'static str, message: &'static str) -> Div {
         )
 }
 
+/// The tallest the history rows may grow before they scroll: roughly three
+/// three-line rows. The pinned band caps its own height at this viewport plus
+/// its chrome so the list's measured content never crowds out the tree.
+const HISTORY_LIST_MAX: Pixels = px(200.);
+
 /// The history rows as the cached model selected them.
 ///
 /// The rows are three lines tall and differ from each other, so the list is
@@ -1120,9 +1199,9 @@ fn history_list(
                     .into_any_element()
             })
             .w_full()
-            // The history band grows with its rows up to a bounded height and
-            // scrolls past it, so it never pushes the footer out of view.
-            .max_h(px(200.))
+            // The list grows with its rows up to a bounded height and scrolls
+            // past it; the pinned band repeats the cap for the same reason.
+            .max_h(HISTORY_LIST_MAX)
             .with_sizing_behavior(ListSizingBehavior::Infer),
         );
     }
@@ -1144,6 +1223,7 @@ fn history_row(
     // The row is a hover group so its delete control appears only while the
     // pointer is on the row.
     let group = SharedString::from(id.clone());
+    let press_shell = shell.clone();
     let row_shell = shell;
     let delete_state = state;
     let row_id = entry.id;
@@ -1179,6 +1259,7 @@ fn history_row(
     let origin = origin.to_owned();
     let path = tail_chars(path, URL_PATH_CHARS);
     let full_url = entry.request.url.clone();
+    let menu_url = entry.request.url.clone();
     // A run that still links to its saved request shows that request's current
     // name, so a rename after the send is reflected here. The name stays quiet
     // beside the timestamp: a run is identified by its request, not by which
@@ -1214,6 +1295,26 @@ fn history_row(
             if let Some(shell) = row_shell.upgrade() {
                 shell.update(cx, |shell, cx| shell.select_history(row_id, cx));
             }
+        })
+        // A right press opens the entry's menu without selecting it. The
+        // pointer is clamped against the same entries the menu paints.
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let Some(shell) = press_shell.upgrade() else {
+                return;
+            };
+            let pointer = event.position;
+            let focus = shell.update(cx, |shell, cx| {
+                let menu = context_menu::size(&super::history_menu_entries(
+                    press_shell.clone(),
+                    row_id,
+                    &menu_url,
+                ));
+                let position =
+                    context_menu::clamped_position(pointer, menu, window.viewport_size());
+                shell.open_history_menu(row_id, menu_url.clone(), position, cx)
+            });
+            window.focus(&focus);
         })
         // The timestamp heads the row: it names the run, and the linked
         // request follows it as the quieter half of that title.
@@ -3086,6 +3187,127 @@ fn create_folder_action(
             });
         }
     }
+}
+
+/// The blank-space menu's rows.
+///
+/// The menu holds only panel-level actions: it creates a collection or imports
+/// one, never a request or folder, so the right-click needs no selected
+/// collection or open request. Availability is read from current state on
+/// every paint, so an entry that cannot run is omitted rather than painted
+/// disabled. Clear Search is introduced by a separator only while the search
+/// holds text. Every action closes the menu before delegating to the same path
+/// its row or header counterpart uses.
+fn blank_menu_entries(
+    shell: gpui::WeakEntity<super::AppShell>,
+    app: &AppState,
+) -> Vec<ContextMenuEntry> {
+    let workspace = app.workspace();
+    let mut entries: Vec<ContextMenuEntry> = Vec::new();
+
+    let collection_shell = shell.clone();
+    entries.push(
+        ContextMenuItem::new(
+            "blank-menu-new-collection",
+            i18n::t(Key::SidebarNewCollection),
+            true,
+            move |window, cx| {
+                if let Some(shell) = collection_shell.upgrade() {
+                    shell.update(cx, |shell, cx| shell.close_blank_menu(cx));
+                }
+                create_collection_action(collection_shell.clone(), window, cx);
+            },
+        )
+        .into(),
+    );
+
+    if workspace.store.is_some() && !app.importing() {
+        let import_shell = shell.clone();
+        entries.push(
+            ContextMenuItem::new(
+                "blank-menu-import",
+                i18n::t(Key::SidebarImportFromFile),
+                true,
+                move |_, cx| {
+                    if let Some(shell) = import_shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            shell.close_blank_menu(cx);
+                            shell.choose_import_file(cx);
+                        });
+                    }
+                },
+            )
+            .into(),
+        );
+    }
+
+    if !app.sidebar_filter().is_empty() {
+        let clear_shell = shell.clone();
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(
+            ContextMenuItem::new(
+                "blank-menu-clear-search",
+                i18n::t(Key::SidebarClearSearch),
+                true,
+                move |_, cx| {
+                    if let Some(shell) = clear_shell.upgrade() {
+                        shell.update(cx, |shell, cx| {
+                            shell.close_blank_menu(cx);
+                            shell.clear_sidebar_search(cx);
+                        });
+                    }
+                },
+            )
+            .into(),
+        );
+    }
+
+    entries
+}
+
+/// Paints the blank-space menu at its stored window position.
+///
+/// The wrapper takes the menu's focus so `Escape` closes it and returns the
+/// keyboard to the active request editor; an outside press only closes it.
+fn blank_menu_panel(
+    shell: gpui::WeakEntity<super::AppShell>,
+    focus: Option<&FocusHandle>,
+    position: gpui::Point<Pixels>,
+    entries: &[ContextMenuEntry],
+) -> AnyElement {
+    let dismiss_shell = shell.clone();
+    let escape_shell = shell;
+    let panel = context_menu::panel(entries, move |_, cx| {
+        if let Some(shell) = dismiss_shell.upgrade() {
+            shell.update(cx, |shell, cx| {
+                if shell.widgets().blank_menu_open() {
+                    shell.close_blank_menu(cx);
+                }
+            });
+        }
+    });
+
+    let mut wrapper = div()
+        .key_context("BlankMenu")
+        .on_key_down(move |event, window, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                if let Some(shell) = escape_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        if shell.widgets().blank_menu_open() {
+                            shell.close_blank_menu(cx);
+                            let state = shell.state.clone();
+                            state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+                        }
+                    });
+                }
+            }
+        })
+        .child(panel);
+    if let Some(focus) = focus {
+        wrapper = wrapper.track_focus(focus);
+    }
+    context_menu::overlay(position, wrapper.into_any_element())
 }
 
 /// Branch guide rails for a row at `depth`. Each rail marks one ancestor

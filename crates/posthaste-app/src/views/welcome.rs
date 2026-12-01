@@ -15,8 +15,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, WeakEntity, div, img, px,
+    AnyElement, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, WeakEntity, div, img, px,
 };
 
 use crate::app::AppState;
@@ -26,7 +26,7 @@ use crate::i18n::{self, Key};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
 use crate::theme;
 use crate::views::scrollbar::{ScrollSource, Scrollbars, scroll_frame};
-use crate::views::{AppShell, shortcuts, sidebar, ui};
+use crate::views::{AppShell, context_menu, shortcuts, sidebar, ui};
 use posthaste_core::history::{HistoryEntry, HistoryOutcome};
 use posthaste_core::model::{HttpMethod, RequestId, RequestProtocol};
 
@@ -378,6 +378,7 @@ fn saved_request_row(
     method: HttpMethod,
 ) -> AnyElement {
     let selector = format!("welcome-recent-request-{id}");
+    let press_shell = shell.clone();
     div()
         .id(gpui::SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
@@ -408,11 +409,29 @@ fn saved_request_row(
                 });
             }
         })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let Some(shell) = press_shell.upgrade() else {
+                return;
+            };
+            let pointer = event.position;
+            let focus = shell.update(cx, |shell, cx| {
+                let entries = super::welcome_menu_entries(press_shell.clone(), id);
+                let menu = context_menu::size(&entries);
+                let position =
+                    context_menu::clamped_position(pointer, menu, window.viewport_size());
+                shell.open_welcome_menu(id, position, cx)
+            });
+            window.focus(&focus);
+        })
         .into_any_element()
 }
 
 fn history_row(shell: WeakEntity<AppShell>, entry: &HistoryEntry) -> AnyElement {
     let id = entry.id;
+    let click_shell = shell.clone();
+    let press_shell = shell;
+    let menu_url = entry.request.url.clone();
     let selector = format!("welcome-recent-history-{id}");
     let outcome = outcome_label(&entry.outcome);
     let outcome_color = match &entry.outcome {
@@ -465,13 +484,31 @@ fn history_row(shell: WeakEntity<AppShell>, entry: &HistoryEntry) -> AnyElement 
                 .child(format_timestamp_ms(entry.timestamp_ms)),
         )
         .on_click(move |_, window, cx| {
-            if let Some(shell) = shell.upgrade() {
+            if let Some(shell) = click_shell.upgrade() {
                 shell.update(cx, |shell, cx| {
                     shell.select_history(id, cx);
                     let state = shell.state.clone();
                     state.update(cx, |state, cx| state.focus_active_editor(window, cx));
                 });
             }
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let Some(shell) = press_shell.upgrade() else {
+                return;
+            };
+            let pointer = event.position;
+            let focus = shell.update(cx, |shell, cx| {
+                let menu = context_menu::size(&super::history_menu_entries(
+                    press_shell.clone(),
+                    id,
+                    &menu_url,
+                ));
+                let position =
+                    context_menu::clamped_position(pointer, menu, window.viewport_size());
+                shell.open_history_menu(id, menu_url.clone(), position, cx)
+            });
+            window.focus(&focus);
         })
         .into_any_element()
 }

@@ -60,6 +60,12 @@ text_table! {
     CommonSave => "Save" / "保存",
     CommonDelete => "Delete" / "删除",
     CommonCopyValue => "Copy value" / "复制值",
+    ActionUndo => "Undo" / "撤销",
+    ActionRedo => "Redo" / "重做",
+    ActionCut => "Cut" / "剪切",
+    ActionCopy => "Copy" / "复制",
+    ActionPaste => "Paste" / "粘贴",
+    ActionSelectAll => "Select all" / "全选",
     ActionNewRequest => "New request" / "新建请求",
     ActionSend => "Send" / "发送",
     ActionConnect => "Connect" / "连接",
@@ -88,6 +94,7 @@ text_table! {
     // Plain notices and validation.
     SavePickerChooseDestination => "Choose where to save this request." / "请选择此请求的保存位置。",
     SavePickerEnterName => "Enter a request name." / "请输入请求名称。",
+    SavePickerEditorHint => "Enter confirms · Esc discards" / "回车确认 · Esc 撤回",
     RenameNameRequired => "Name is required." / "请输入名称。",
     RenameCollectionTaken => "A collection with this name already exists." / "已存在同名集合。",
     RenameFolderTaken => "A folder with this name already exists." / "已存在同名文件夹。",
@@ -138,6 +145,7 @@ text_table! {
     SidebarChooseFile => "Choose file…" / "选择文件…",
     SidebarConfirm => "Confirm" / "确认",
     SidebarClear => "Clear" / "清除",
+    SidebarClearSearch => "Clear search" / "清除搜索",
     SidebarRename => "Rename" / "重命名",
     SidebarDuplicate => "Duplicate" / "复制",
     SidebarMoveTo => "Move to" / "移动到",
@@ -150,6 +158,10 @@ text_table! {
     HistoryFailed => "Failed" / "失败",
     HistoryCancelled => "Cancelled" / "已取消",
     HistoryClosed => "Closed" / "已关闭",
+    // The history row menu, shared by the sidebar and the welcome screen.
+    HistoryMenuOpen => "Open" / "打开",
+    HistoryMenuCopyUrl => "Copy URL" / "复制 URL",
+    HistoryMenuDeleteEntry => "Delete Entry" / "删除记录",
 
     // Variables.
     PlaceholderVariableName => "name" / "名称",
@@ -158,6 +170,12 @@ text_table! {
     EnvironmentValueHeader => "Value" / "值",
     EnvironmentNoVariables => "No variables yet" / "尚无变量",
     EnvironmentOverridesGlobal => "Overrides the global value" / "覆盖全局值",
+    // The variable row menu, shared by the active environment and the
+    // workspace defaults.
+    VariableMenuDuplicate => "Duplicate Variable" / "复制变量",
+    VariableMenuInsertBelow => "Insert Variable Below" / "在下方插入变量",
+    VariableMenuDelete => "Delete Variable" / "删除变量",
+    VariableMenuAdd => "Add Variable" / "添加变量",
     AssistClickToSet => "Click to set a value." / "点击以设置值。",
     AssistEmptyValue => "empty value" / "空值",
     AssistScopeDefault => "default" / "默认值",
@@ -253,6 +271,7 @@ text_table! {
     TabMenuCloseOthers => "Close others" / "关闭其他标签页",
     TabMenuCloseLeft => "Close to the left" / "关闭左侧标签页",
     TabMenuCloseRight => "Close to the right" / "关闭右侧标签页",
+    TabMenuCloseAll => "Close all tabs" / "关闭全部标签页",
     TabMenuSaveAs => "Save as…" / "另存为…",
     TabScrollHint => "Scroll to see more tabs" / "滚动以查看更多标签页",
     TabNew => "New tab" / "新建标签页",
@@ -296,6 +315,8 @@ text_table! {
     TreeCopyPath => "Copy path" / "复制路径",
     ResponseReceiving => "Receiving the response…" / "正在接收响应…",
     ResponseCopyBody => "Copy body" / "复制正文",
+    ResponseCopySelection => "Copy selection" / "复制所选内容",
+    ResponseFindInBody => "Find in body…" / "在正文中查找…",
     ResponseExpandAll => "Expand all" / "全部展开",
     ResponseCollapseAll => "Collapse all" / "全部折叠",
     NoticeLimit => "Limit" / "限制",
@@ -379,6 +400,17 @@ text_table! {
     EditorChooseFile => "Choose…" / "选择…",
     EditorNoFile => "No file chosen" / "未选择文件",
     EditorMissingFile => "File not found" / "文件不存在",
+    // The key/value table's row and blank-surface menu.
+    EditorDuplicateRow => "Duplicate row" / "复制行",
+    EditorInsertRowBelow => "Insert row below" / "在下方插入行",
+    EditorEnableRow => "Enable row" / "启用行",
+    EditorDisableRow => "Disable row" / "禁用行",
+    EditorDeleteRow => "Delete row" / "删除行",
+    EditorAddRow => "Add row" / "添加行",
+    EditorAddHeaderItem => "Add header" / "添加请求头",
+    EditorAddParameterItem => "Add parameter" / "添加参数",
+    EditorAddFieldItem => "Add field" / "添加字段",
+    EditorAddFileItem => "Add file" / "添加文件",
     EditorFormat => "Format" / "格式化",
     EditorGeneratedHeaders => "Generated at send time" / "发送时生成",
     EditorAutoTag => "Auto" / "自动",
@@ -444,6 +476,10 @@ text_table! {
     CookiesPersistenceSaved => "Saved for this workspace." / "已为此工作区保存。",
     CookieClearDetail => "This removes every stored cookie and deletes this workspace's saved cookie file. Other workspaces keep theirs." / "这会移除所有已存储的 Cookie，并删除此工作区保存的 Cookie 文件；其他工作区不受影响。",
     CookieSession => "Session" / "会话",
+    // The cookie row's right-press menu.
+    CookieMenuCopyName => "Copy Name" / "复制名称",
+    CookieMenuCopyValue => "Copy Value" / "复制值",
+    CookieMenuDelete => "Delete Cookie" / "删除 Cookie",
     // Cookie attribute names are protocol tokens.
     CookieFlagSecure => "Secure" / "Secure",
     CookieFlagHttpOnly => "HttpOnly" / "HttpOnly",
@@ -456,6 +492,8 @@ message_table! {
     // normally shows the status bar's own sentence; this keeps it from closing
     // silently if that status is ever missing.
     SavePickerWriteFailed => "The request could not be saved." / "无法保存此请求。",
+    // The tail of the pinned new-folder action; {} is the selected destination.
+    SavePickerFolderTarget => "in “{}”" / "在 “{}” 中",
     SettingsWriteFailed => "Preferences write failed: {}" / "偏好设置写入失败：{}",
 
     // Workspace notices.

@@ -18,11 +18,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use gpui::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Div, DragMoveEvent, Entity, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, KeyBinding, ListHorizontalSizingBehavior,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Rgba,
-    ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, Task, UniformListScrollHandle, Window, actions, div, point, px, uniform_list,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, DragMoveEvent, Entity,
+    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, Rgba, ScrollHandle, ScrollStrategy, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement, Styled, Task, UniformListScrollHandle, WeakEntity,
+    Window, actions, div, point, px, uniform_list,
 };
 use posthaste_core::binary::{
     BinaryMeta, SNIFF_LIMIT as BINARY_SNIFF_LIMIT, attachment_name, classify, declared_binary,
@@ -33,9 +34,10 @@ use posthaste_core::model::{HttpMethod, ResponseCookie, ResponseRecord};
 use serde_json::Value;
 
 use super::code_lines::{
-    CodeInteraction, CodeLines, CodeSearch, MatchInstance, code_view, gutter_width,
+    CodeInteraction, CodeLines, CodeRightPress, CodeSearch, MatchInstance, code_view, gutter_width,
     offset_for_point,
 };
+use super::context_menu::{self, ContextMenuEntry, ContextMenuItem};
 use super::cookie_selection::CookieSelection;
 use super::event_stream::{
     FRAMES_TEXT_LIMIT, FrameStream, Frames, FramesProduct, MAX_FRAMES, build_frames,
@@ -1047,6 +1049,13 @@ pub struct ResponseViewer {
     selection_anchor: Option<(ScrollTarget, usize)>,
     /// The press a drag started from, while the left button is down.
     selection_drag: Option<SelectionDrag>,
+    /// Window position of the body's context menu while it is open. The
+    /// entries are rebuilt from current state on every frame, so the menu
+    /// never acts on stale text.
+    body_menu: Option<Point<Pixels>>,
+    /// Focused while the body menu is open, so `Escape` closes it and
+    /// returns the keyboard to the body.
+    body_menu_focus: FocusHandle,
     /// Measured horizontal overflow of the active body list, refreshed after
     /// layout so the scrollbar reflects the real content width.
     hscroll: Option<HScrollMetrics>,
@@ -1198,6 +1207,8 @@ impl ResponseViewer {
             selection: None,
             selection_anchor: None,
             selection_drag: None,
+            body_menu: None,
+            body_menu_focus: cx.focus_handle(),
             hscroll: None,
             hscroll_drag: None,
             vscroll: None,
@@ -2615,6 +2626,10 @@ impl ResponseViewer {
     /// Selects the whole presented text of the Pretty or Raw view and gives
     /// the body focus so Copy acts on it.
     fn select_all_body(&mut self, _: &SelectAllBody, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_all_body_text(window, cx);
+    }
+
+    fn select_all_body_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((target, _)) = self.active_hscroll() else {
             return;
         };
@@ -2729,11 +2744,16 @@ impl ResponseViewer {
         self.selection = None;
         self.selection_anchor = None;
         self.selection_drag = None;
+        self.body_menu = None;
     }
 
     /// Copies the selected body text while the body has focus. Line numbers
     /// are chrome and never enter the selection.
     fn copy_selection(&mut self, _: &CopySelection, _window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_selection_text(cx);
+    }
+
+    fn copy_selection_text(&mut self, cx: &mut Context<Self>) {
         let Some(selection) = &self.selection else {
             return;
         };
@@ -2761,7 +2781,30 @@ impl ResponseViewer {
     ) -> CodeInteraction {
         let press_viewer = viewer.clone();
         let move_viewer = viewer.clone();
+        let right_press_viewer = viewer.clone();
         let up_viewer = viewer;
+        // Only the completed text of the Pretty and Raw views offers the body
+        // menu. Frames, the parsed Tree and Table models, the binary-as-text
+        // fallback, and an in-flight stream keep their right-click behavior.
+        let on_right_press = if matches!(target, ScrollTarget::Pretty | ScrollTarget::Raw)
+            && self.streaming.is_none()
+            && self
+                .completed
+                .as_ref()
+                .is_some_and(|completed| completed.preview.binary.is_none())
+        {
+            let hook: CodeRightPress = Rc::new(
+                move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                    let position = event.position;
+                    right_press_viewer.update(cx, |viewer, cx| {
+                        viewer.open_body_menu(position, window, cx);
+                    });
+                },
+            );
+            Some(hook)
+        } else {
+            None
+        };
         // The caret and the wash share the request's method hue, so the body
         // reads as part of the same request as the fields that sent it.
         let accent = theme::http_method(self.method);
@@ -2800,7 +2843,169 @@ impl ResponseViewer {
                     viewer.end_body_selection(position, cx);
                 });
             }),
+            on_right_press,
         }
+    }
+
+    /// Opens the body menu at a right press. The entries are resolved before
+    /// clamping so the first painted frame already fits the window, and the
+    /// menu takes focus so `Escape` can close it. Nothing about the selection,
+    /// caret, scroll, or view changes here.
+    fn open_body_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = self.body_menu_entries(cx.entity().downgrade());
+        let size = context_menu::size(&entries);
+        let position = context_menu::clamped_position(position, size, window.viewport_size());
+        self.body_menu = Some(position);
+        window.focus(&self.body_menu_focus);
+        cx.notify();
+    }
+
+    /// Closes the body menu without touching the selection, so a right press
+    /// that moves it or an outside click leaves the text as it was.
+    fn close_body_menu(&mut self, cx: &mut Context<Self>) {
+        if self.body_menu.is_some() {
+            self.body_menu = None;
+            cx.notify();
+        }
+    }
+
+    /// The entries the menu offers in the viewer's current state. Copy
+    /// Selection is offered only with a selection; Save Body… only when the
+    /// response has a save. Unavailable actions are omitted rather than dimmed.
+    fn body_menu_entries(&self, viewer: WeakEntity<ResponseViewer>) -> Vec<ContextMenuEntry> {
+        let mut entries = Vec::new();
+        if self.selection.is_some() {
+            let copy_viewer = viewer.clone();
+            entries.push(
+                ContextMenuItem::new(
+                    "response-menu-copy-selection",
+                    i18n::t(Key::ResponseCopySelection),
+                    true,
+                    move |window, cx| {
+                        let Some(viewer) = copy_viewer.upgrade() else {
+                            return;
+                        };
+                        viewer.update(cx, |viewer, cx| {
+                            viewer.close_body_menu(cx);
+                            viewer.copy_selection_text(cx);
+                            window.focus(&viewer.body_focus);
+                        });
+                    },
+                )
+                .into(),
+            );
+        }
+        let copy_body_viewer = viewer.clone();
+        entries.push(
+            ContextMenuItem::new(
+                "response-menu-copy-body",
+                i18n::t(Key::ResponseCopyBody),
+                true,
+                move |_, cx| {
+                    let Some(viewer) = copy_body_viewer.upgrade() else {
+                        return;
+                    };
+                    viewer.update(cx, |viewer, cx| {
+                        viewer.close_body_menu(cx);
+                        viewer.copy_body(cx);
+                    });
+                },
+            )
+            .into(),
+        );
+        let select_all_viewer = viewer.clone();
+        entries.push(
+            ContextMenuItem::new(
+                "response-menu-select-all",
+                i18n::t(Key::ActionSelectAll),
+                true,
+                move |window, cx| {
+                    let Some(viewer) = select_all_viewer.upgrade() else {
+                        return;
+                    };
+                    viewer.update(cx, |viewer, cx| {
+                        viewer.close_body_menu(cx);
+                        viewer.select_all_body_text(window, cx);
+                    });
+                },
+            )
+            .into(),
+        );
+        let find_viewer = viewer.clone();
+        entries.push(
+            ContextMenuItem::new(
+                "response-menu-find",
+                i18n::t(Key::ResponseFindInBody),
+                true,
+                move |window, cx| {
+                    let Some(viewer) = find_viewer.upgrade() else {
+                        return;
+                    };
+                    viewer.update(cx, |viewer, cx| {
+                        viewer.close_body_menu(cx);
+                        viewer.open_find(window, cx);
+                    });
+                },
+            )
+            .into(),
+        );
+        if self.save_target().is_some() {
+            let save_viewer = viewer;
+            entries.push(ContextMenuEntry::Separator);
+            entries.push(
+                ContextMenuItem::new(
+                    "response-menu-save",
+                    i18n::t(Key::ResponseSaveBody),
+                    true,
+                    move |_, cx| {
+                        let Some(viewer) = save_viewer.upgrade() else {
+                            return;
+                        };
+                        viewer.update(cx, |viewer, cx| {
+                            viewer.close_body_menu(cx);
+                            viewer.save_body(cx);
+                        });
+                    },
+                )
+                .into(),
+            );
+        }
+        entries
+    }
+
+    /// Paints the body menu at its stored position, above the body's clip.
+    fn render_body_menu(&self, viewer: Entity<ResponseViewer>) -> Option<AnyElement> {
+        let position = self.body_menu?;
+        let entries = self.body_menu_entries(viewer.downgrade());
+        let dismiss_viewer = viewer.downgrade();
+        let panel = context_menu::panel(&entries, move |_, cx| {
+            if let Some(viewer) = dismiss_viewer.upgrade() {
+                viewer.update(cx, |viewer, cx| viewer.close_body_menu(cx));
+            }
+        });
+        let escape_viewer = viewer.downgrade();
+        let wrapper = div()
+            .key_context("ResponseBodyMenu")
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if let Some(viewer) = escape_viewer.upgrade() {
+                        viewer.update(cx, |viewer, cx| {
+                            viewer.close_body_menu(cx);
+                            window.focus(&viewer.body_focus);
+                        });
+                    }
+                }
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .track_focus(&self.body_menu_focus)
+            .child(panel);
+        Some(context_menu::overlay(position, wrapper.into_any_element()))
     }
 
     fn set_body_query(&mut self, text: String, cx: &mut Context<Self>) {
@@ -3580,6 +3785,19 @@ impl ResponseViewer {
     #[cfg(test)]
     pub(crate) fn copied(&self) -> Option<CopyTarget> {
         self.copied
+    }
+
+    /// Whether the body menu is open. The shell's menu-exclusivity tests read
+    /// this; the entries themselves are rebuilt on every frame.
+    #[cfg(test)]
+    pub(crate) fn body_menu_open(&self) -> bool {
+        self.body_menu.is_some()
+    }
+
+    /// The clamped window origin the body menu stores, for placement tests.
+    #[cfg(test)]
+    pub(crate) fn body_menu_position(&self) -> Option<Point<Pixels>> {
+        self.body_menu
     }
 
     /// Whether the Body section is showing the lossy text fallback instead of
@@ -5410,6 +5628,7 @@ impl Render for ResponseViewer {
         let toolbar = self.render_toolbar(&view, viewer.clone());
         let find_bar = self.render_find(&view, viewer.clone());
         let content = self.render_section(&view, viewer.clone(), focused, cx);
+        let body_menu = self.render_body_menu(viewer);
 
         div()
             .id("response-completed")
@@ -5432,7 +5651,8 @@ impl Render for ResponseViewer {
                     .flex()
                     .flex_col()
                     .child(content)
-                    .children(find_bar),
+                    .children(find_bar)
+                    .children(body_menu),
             )
             .into_any_element()
     }
@@ -11110,5 +11330,789 @@ mod tests {
             after_append,
             "clearing the stream advances the generation"
         );
+    }
+
+    /// Right-presses a window point and paints the result.
+    fn right_press_at(cx: &mut VisualTestContext, position: Point<Pixels>) {
+        cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+    }
+
+    /// Right-presses an element's center.
+    fn right_press(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing debug selector {selector}"));
+        right_press_at(cx, bounds.center());
+    }
+
+    /// Right-presses text on a row, away from the gutter and the scrollbars.
+    /// A row's own center can sit far outside the viewport when its line is
+    /// wider than the window, so the press lands just inside the code cell.
+    fn right_press_line(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing debug selector {selector}"));
+        right_press_at(cx, point(bounds.left() + px(20.), bounds.center().y));
+    }
+
+    fn body_menu_open(viewer: &gpui::Entity<ResponseViewer>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|_, app| viewer.read(app).body_menu_open())
+    }
+
+    fn body_menu_position(
+        viewer: &gpui::Entity<ResponseViewer>,
+        cx: &mut VisualTestContext,
+    ) -> Option<Point<Pixels>> {
+        cx.update(|_, app| viewer.read(app).body_menu_position())
+    }
+
+    /// The entries the menu would show for the viewer's current state.
+    fn current_entries(
+        viewer: &gpui::Entity<ResponseViewer>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<ContextMenuEntry> {
+        cx.update(|_, app| {
+            let entity = viewer.read(app);
+            entity.body_menu_entries(viewer.downgrade())
+        })
+    }
+
+    fn action_ids(entries: &[ContextMenuEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ContextMenuEntry::Action(item) if item.enabled => Some(item.id.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn action_labels(entries: &[ContextMenuEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ContextMenuEntry::Action(item) if item.enabled => Some(item.label.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn separator_count(entries: &[ContextMenuEntry]) -> usize {
+        entries
+            .iter()
+            .filter(|entry| matches!(entry, ContextMenuEntry::Separator))
+            .count()
+    }
+
+    /// A right press on completed text opens the menu at the pointer with the
+    /// actions a selection-less body offers. The painted panel is the shared
+    /// menu, so its size is the size the clamp used.
+    #[gpui::test]
+    async fn a_right_press_on_text_opens_the_menu_at_the_pointer(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta\ngamma", false);
+        settle(cx);
+
+        let code = cx
+            .debug_bounds("response-raw-body-code-0")
+            .expect("first text row");
+        let pointer = point(code.left() + px(20.), code.center().y);
+        right_press_at(cx, pointer);
+
+        assert!(body_menu_open(&viewer, cx));
+        assert_eq!(
+            action_ids(&current_entries(&viewer, cx)),
+            [
+                "response-menu-copy-body",
+                "response-menu-select-all",
+                "response-menu-find",
+            ]
+            .map(String::from),
+            "no selection means no Copy Selection row"
+        );
+        assert!(
+            cx.update(|_, app| viewer.read(app).selection.is_none()),
+            "opening the menu creates no selection"
+        );
+
+        let entries = current_entries(&viewer, cx);
+        let expected = context_menu::size(&entries);
+        assert_eq!(body_menu_position(&viewer, cx), Some(pointer));
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        assert_eq!(panel.origin, pointer);
+        assert_eq!(panel.size, expected);
+    }
+
+    /// The gutter and both scrollbars keep a right press for themselves; only
+    /// the text area opens the menu.
+    #[gpui::test]
+    async fn the_gutter_and_the_scrollbars_keep_their_right_presses(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        let mut body = "a".repeat(6_000);
+        body.push('\n');
+        body.push_str(&"line\n".repeat(200));
+        show(&viewer, cx, body.as_bytes(), false);
+        settle(cx);
+        assert!(cx.debug_bounds("response-hscroll").is_some());
+        assert!(cx.debug_bounds("response-vscroll").is_some());
+
+        right_press(cx, "response-raw-body-gutter-0");
+        assert!(!body_menu_open(&viewer, cx), "the gutter opens no menu");
+
+        let track = cx.debug_bounds("response-hscroll").expect("horizontal bar");
+        right_press_at(cx, track.center());
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "the horizontal bar keeps its right press"
+        );
+
+        let track = cx.debug_bounds("response-vscroll").expect("vertical bar");
+        right_press_at(cx, track.center());
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "the vertical bar keeps its right press"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_pretty_and_raw_views_open_the_menu(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, br#"{"alpha":1,"beta":2}"#, false);
+        settle(cx);
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).mode()),
+            ViewMode::Pretty
+        );
+
+        right_press_line(cx, "response-pretty-body-code-0");
+        assert!(
+            body_menu_open(&viewer, cx),
+            "the Pretty view opens the menu"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(!body_menu_open(&viewer, cx));
+
+        click(cx, "response-view-raw");
+        assert_eq!(cx.update(|_, app| viewer.read(app).mode()), ViewMode::Raw);
+        right_press_line(cx, "response-raw-body-code-0");
+        assert!(
+            body_menu_open(&viewer, cx),
+            "the Raw view opens the same menu"
+        );
+        assert_eq!(
+            action_ids(&current_entries(&viewer, cx)),
+            [
+                "response-menu-copy-body",
+                "response-menu-select-all",
+                "response-menu-find",
+            ]
+            .map(String::from)
+        );
+    }
+
+    #[gpui::test]
+    async fn the_frames_view_keeps_the_right_button(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show_event_stream(&viewer, cx, b"data: {\"a\":1}\n\n", false);
+        settle(cx);
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).mode()),
+            ViewMode::Frames
+        );
+
+        right_press_line(cx, "response-frames-body-code-0");
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "the Frames view opens no menu"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_tree_and_table_views_keep_the_right_button(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, br#"{"alpha":{"beta":1}}"#, false);
+        settle(cx);
+        click(cx, "response-view-tree");
+        settle(cx);
+        assert_eq!(cx.update(|_, app| viewer.read(app).mode()), ViewMode::Tree);
+        right_press(cx, "response-tree-row-0");
+        assert!(!body_menu_open(&viewer, cx), "the Tree view opens no menu");
+
+        show(&viewer, cx, br#"[{"a":1},{"a":2}]"#, false);
+        settle(cx);
+        click(cx, "response-view-table");
+        settle(cx);
+        assert_eq!(cx.update(|_, app| viewer.read(app).mode()), ViewMode::Table);
+        right_press(cx, "response-table-row-0");
+        assert!(!body_menu_open(&viewer, cx), "the Table view opens no menu");
+    }
+
+    /// While a large preview parses, the placeholder is not a code view, so
+    /// the right button keeps doing nothing there.
+    #[gpui::test]
+    async fn a_parse_in_progress_keeps_the_right_button(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        let large = format!(r#"{{"pad":"{}"}}"#, "x".repeat(FORMAT_DEFAULT_LIMIT + 1));
+        show(&viewer, cx, large.as_bytes(), false);
+        cx.update(|_, app| {
+            viewer.update(app, |viewer, cx| viewer.set_mode(ViewMode::Tree, cx));
+        });
+        redraw(cx);
+        assert!(cx.update(|_, app| viewer.read(app).is_parsing()));
+        let placeholder = cx
+            .debug_bounds("response-parsing")
+            .expect("the parsing placeholder paints");
+        cx.simulate_mouse_down(
+            placeholder.center(),
+            MouseButton::Right,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            placeholder.center(),
+            MouseButton::Right,
+            Modifiers::default(),
+        );
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "the parsing placeholder opens no menu"
+        );
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn the_binary_as_text_fallback_keeps_the_right_button(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show_with_headers(
+            &viewer,
+            cx,
+            png_headers(),
+            &[0x89, b'P', b'N', b'G', 0, 1, 2, 3],
+            false,
+        );
+        settle(cx);
+        click(cx, "response-view-as-text");
+        settle(cx);
+        assert!(cx.update(|_, app| viewer.read(app).binary_as_text()));
+
+        right_press_line(cx, "response-binary-text-body-code-0");
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "the binary-as-text fallback opens no menu"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_streaming_response_keeps_the_right_button(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        start_streaming(&viewer, cx, 200, Vec::new());
+        append(&viewer, cx, b"alpha\nbeta");
+        settle(cx);
+        assert!(cx.update(|_, app| viewer.read(app).streaming.is_some()));
+
+        right_press_line(cx, "response-streaming-body-code-0");
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "a streaming body opens no menu"
+        );
+    }
+
+    /// The menu lists what it can do: Copy Selection follows the selection,
+    /// Save Body… follows the response's save, and unavailable entries are
+    /// omitted rather than dimmed.
+    #[gpui::test]
+    async fn the_menu_lists_only_the_actions_that_can_run(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta\ngamma", false);
+        settle(cx);
+
+        let entries = current_entries(&viewer, cx);
+        assert_eq!(
+            action_ids(&entries),
+            [
+                "response-menu-copy-body",
+                "response-menu-select-all",
+                "response-menu-find",
+            ]
+            .map(String::from)
+        );
+        assert_eq!(separator_count(&entries), 0);
+        assert_eq!(
+            action_labels(&entries),
+            [
+                i18n::t(Key::ResponseCopyBody).to_owned(),
+                i18n::t(Key::ActionSelectAll).to_owned(),
+                i18n::t(Key::ResponseFindInBody).to_owned(),
+            ],
+            "the labels come from the catalogue"
+        );
+
+        drag_rows(cx, "response-raw-body-line-0", "response-raw-body-line-1");
+        let entries = current_entries(&viewer, cx);
+        assert_eq!(
+            action_ids(&entries),
+            [
+                "response-menu-copy-selection",
+                "response-menu-copy-body",
+                "response-menu-select-all",
+                "response-menu-find",
+            ]
+            .map(String::from)
+        );
+        assert_eq!(
+            action_labels(&entries)[0],
+            i18n::t(Key::ResponseCopySelection),
+            "a selection adds Copy Selection first"
+        );
+
+        show_with_headers(&viewer, cx, text_file_headers(), b"hello", false);
+        settle(cx);
+        let entries = current_entries(&viewer, cx);
+        assert_eq!(
+            action_ids(&entries),
+            [
+                "response-menu-copy-body",
+                "response-menu-select-all",
+                "response-menu-find",
+                "response-menu-save",
+            ]
+            .map(String::from)
+        );
+        assert_eq!(separator_count(&entries), 1);
+        assert!(matches!(&entries[3], ContextMenuEntry::Separator));
+        assert_eq!(
+            action_labels(&entries)[3],
+            i18n::t(Key::ResponseSaveBody),
+            "a named text response offers Save Body… after a separator"
+        );
+
+        show_with_headers(
+            &viewer,
+            cx,
+            vec![("content-type".into(), "text/plain; charset=utf-8".into())],
+            b"hello",
+            false,
+        );
+        settle(cx);
+        let entries = current_entries(&viewer, cx);
+        assert_eq!(
+            action_ids(&entries),
+            [
+                "response-menu-copy-body",
+                "response-menu-select-all",
+                "response-menu-find",
+            ]
+            .map(String::from),
+            "an unnamed text response offers no save"
+        );
+        assert_eq!(separator_count(&entries), 0);
+    }
+
+    #[gpui::test]
+    async fn menu_copy_selection_matches_the_shortcut(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys(key_bindings()));
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta\ngamma", false);
+        settle(cx);
+
+        drag_rows(cx, "response-raw-body-line-0", "response-raw-body-line-1");
+        cx.simulate_keystrokes("secondary-c");
+        let expected = clipboard(cx);
+        assert_eq!(expected, "alpha\nbeta");
+
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+        right_press_line(cx, "response-raw-body-code-0");
+        assert!(body_menu_open(&viewer, cx));
+        click(cx, "response-menu-copy-selection");
+
+        assert_eq!(
+            clipboard(cx),
+            expected,
+            "the menu copies exactly what the shortcut copies"
+        );
+        assert!(!body_menu_open(&viewer, cx));
+    }
+
+    #[gpui::test]
+    async fn menu_copy_body_matches_the_strip(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        let body = vec![b'a'; PREVIEW_LIMIT + 1_000];
+        show(&viewer, cx, &body, false);
+        settle(cx);
+
+        let list = cx.debug_bounds("response-raw-body").expect("body");
+        right_press_at(cx, point(list.left() + px(80.), list.top() + px(8.)));
+        assert!(body_menu_open(&viewer, cx));
+        click(cx, "response-menu-copy-body");
+        let from_menu = clipboard(cx);
+        assert_eq!(from_menu.len(), body.len());
+        assert!(from_menu.bytes().all(|byte| byte == b'a'));
+
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+        click(cx, "response-copy-body");
+        assert_eq!(
+            clipboard(cx),
+            from_menu,
+            "the menu matches the strip's Copy body"
+        );
+    }
+
+    #[gpui::test]
+    async fn menu_select_all_matches_the_shortcut(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys(key_bindings()));
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta", false);
+        settle(cx);
+
+        press_body(&viewer, cx, ScrollTarget::Raw, 0, 1);
+        redraw(cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_keystrokes("secondary-c");
+        let expected = clipboard(cx);
+        assert_eq!(expected, "alpha\nbeta");
+
+        show(&viewer, cx, b"alpha\nbeta", false);
+        settle(cx);
+        right_press_line(cx, "response-raw-body-code-0");
+        click(cx, "response-menu-select-all");
+
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).selection.clone()),
+            Some(BodySelection {
+                target: ScrollTarget::Raw,
+                range: 0..10,
+            })
+        );
+        assert!(
+            cx.update(|window, app| viewer.read(app).body_focus.is_focused(window)),
+            "Select All from the menu focuses the body"
+        );
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(clipboard(cx), expected);
+    }
+
+    #[gpui::test]
+    async fn menu_find_opens_and_focuses_the_field(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta\ngamma", false);
+        settle(cx);
+
+        right_press_line(cx, "response-raw-body-code-0");
+        assert!(body_menu_open(&viewer, cx));
+        click(cx, "response-menu-find");
+
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "choosing Find closes the menu"
+        );
+        assert!(cx.update(|_, app| viewer.read(app).find_open));
+        assert!(cx.debug_bounds("response-find-bar").is_some());
+        assert!(
+            cx.update(|window, app| viewer
+                .read(app)
+                .body_search
+                .read(app)
+                .focus_handle()
+                .is_focused(window)),
+            "the field takes the keyboard"
+        );
+    }
+
+    #[gpui::test]
+    async fn menu_save_body_opens_the_save_dialog(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        let dir = tempfile::tempdir().expect("temp directory");
+        let target = dir.path().join("notes.txt");
+        show_with_headers(&viewer, cx, text_file_headers(), b"notes body", false);
+        settle(cx);
+
+        right_press_line(cx, "response-raw-body-code-0");
+        assert!(body_menu_open(&viewer, cx));
+        assert!(cx.debug_bounds("response-menu-save").is_some());
+        click(cx, "response-menu-save");
+        assert!(!body_menu_open(&viewer, cx));
+
+        let chosen = target.clone();
+        cx.simulate_new_path_selection(move |_| Some(chosen));
+        cx.run_until_parked();
+        redraw(cx);
+
+        assert_eq!(
+            std::fs::read(&target).expect("the file is written"),
+            b"notes body"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).save_feedback()),
+            Some(SaveFeedback::Saved {
+                path: target.clone(),
+                partial: false,
+            })
+        );
+    }
+
+    /// A right press changes nothing but the menu: the selection, its anchor,
+    /// the scroll offset, and the active view survive both an inside and an
+    /// outside press.
+    #[gpui::test]
+    async fn a_right_press_preserves_the_selection_anchor_scroll_and_view(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        let mut body = String::from("alpha\nbeta\ngamma\n");
+        body.push_str(&"line\n".repeat(200));
+        show(&viewer, cx, body.as_bytes(), false);
+        settle(cx);
+
+        drag_rows(cx, "response-raw-body-line-0", "response-raw-body-line-1");
+        let selection = Some(BodySelection {
+            target: ScrollTarget::Raw,
+            range: 0..10,
+        });
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).selection.clone()),
+            selection
+        );
+
+        // A real offset, so the check below is not zero against zero.
+        let list = cx.debug_bounds("response-raw-body").expect("body");
+        wheel(cx, list.center(), -1.);
+        let offset = cx.update(|_, app| list_offset(&viewer.read(app).raw_scroll).y);
+        assert!(offset < px(0.), "the wheel moved the body");
+
+        right_press_line(cx, "response-raw-body-code-1");
+        assert!(body_menu_open(&viewer, cx));
+        cx.update(|_, app| {
+            let viewer = viewer.read(app);
+            assert_eq!(viewer.selection.clone(), selection, "inside the selection");
+            assert_eq!(viewer.selection_anchor, Some((ScrollTarget::Raw, 0)));
+            assert!(viewer.selection_drag.is_none());
+            assert_eq!(viewer.mode(), ViewMode::Raw);
+            assert_eq!(viewer.section(), ResponseSection::Body);
+        });
+        assert_eq!(
+            cx.update(|_, app| list_offset(&viewer.read(app).raw_scroll).y),
+            offset,
+            "opening the menu does not scroll the body"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        right_press_line(cx, "response-raw-body-code-2");
+        assert!(body_menu_open(&viewer, cx));
+        cx.update(|_, app| {
+            let viewer = viewer.read(app);
+            assert_eq!(viewer.selection.clone(), selection, "outside the selection");
+            assert_eq!(viewer.selection_anchor, Some((ScrollTarget::Raw, 0)));
+            assert!(viewer.selection_drag.is_none());
+        });
+        assert_eq!(
+            cx.update(|_, app| list_offset(&viewer.read(app).raw_scroll).y),
+            offset
+        );
+    }
+
+    #[gpui::test]
+    async fn escape_closes_the_menu_and_returns_focus_to_the_body(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta\ngamma", false);
+        settle(cx);
+        drag_rows(cx, "response-raw-body-line-0", "response-raw-body-line-1");
+
+        right_press_line(cx, "response-raw-body-code-0");
+        assert!(body_menu_open(&viewer, cx));
+        assert!(
+            cx.update(|window, app| viewer.read(app).body_menu_focus.is_focused(window)),
+            "the menu takes the keyboard while it is open"
+        );
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+
+        assert!(!body_menu_open(&viewer, cx));
+        assert!(
+            cx.update(|window, app| viewer.read(app).body_focus.is_focused(window)),
+            "Escape hands the keyboard back to the body"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).selection.clone()),
+            Some(BodySelection {
+                target: ScrollTarget::Raw,
+                range: 0..10,
+            }),
+            "Escape leaves the selection alone"
+        );
+    }
+
+    #[gpui::test]
+    async fn outside_clicks_close_the_menu_without_acting(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta\ngamma", false);
+        settle(cx);
+        drag_rows(cx, "response-raw-body-line-0", "response-raw-body-line-1");
+        let selection = Some(BodySelection {
+            target: ScrollTarget::Raw,
+            range: 0..10,
+        });
+
+        // The strip's flexible filler between the tabs and Copy body is inert.
+        let cookies = cx
+            .debug_bounds("response-tab-cookies")
+            .expect("the cookies tab");
+        let copy = cx
+            .debug_bounds("response-copy-body")
+            .expect("the copy control");
+        let outside = point((cookies.right() + copy.left()) / 2., cookies.center().y);
+
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+        right_press_line(cx, "response-raw-body-code-0");
+        assert!(body_menu_open(&viewer, cx));
+        cx.simulate_click(outside, Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "a left click outside closes the menu"
+        );
+        assert_eq!(clipboard(cx), "sentinel", "no action ran");
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).selection.clone()),
+            selection
+        );
+
+        right_press_line(cx, "response-raw-body-code-0");
+        assert!(body_menu_open(&viewer, cx));
+        right_press_at(cx, outside);
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "a right click outside closes the menu"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).selection.clone()),
+            selection
+        );
+    }
+
+    #[gpui::test]
+    async fn a_right_click_on_the_panel_leaves_it_open(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta\ngamma", false);
+        settle(cx);
+        drag_rows(cx, "response-raw-body-line-0", "response-raw-body-line-1");
+        let selection = Some(BodySelection {
+            target: ScrollTarget::Raw,
+            range: 0..10,
+        });
+
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".to_owned()));
+        right_press_line(cx, "response-raw-body-code-0");
+        let position = body_menu_position(&viewer, cx).expect("the menu is open");
+        right_press(cx, "context-menu-panel");
+
+        assert!(
+            body_menu_open(&viewer, cx),
+            "a right press inside the panel is consumed"
+        );
+        assert_eq!(body_menu_position(&viewer, cx), Some(position));
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).selection.clone()),
+            selection
+        );
+        assert_eq!(clipboard(cx), "sentinel", "a right press runs no action");
+    }
+
+    #[gpui::test]
+    async fn a_second_right_click_moves_the_menu(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta\ngamma", false);
+        settle(cx);
+
+        right_press_line(cx, "response-raw-body-code-0");
+        let first = body_menu_position(&viewer, cx).expect("the menu is open");
+
+        // Far right on the first row, clear of the open panel.
+        let list = cx.debug_bounds("response-raw-body").expect("body");
+        let pointer = point(list.right() - px(24.), list.top() + px(10.));
+        right_press_at(cx, pointer);
+
+        assert!(body_menu_open(&viewer, cx), "the menu stays open");
+        let entries = current_entries(&viewer, cx);
+        let menu = context_menu::size(&entries);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let expected = context_menu::clamped_position(pointer, menu, viewport);
+        assert_ne!(expected, first, "the menu moved");
+        assert_eq!(body_menu_position(&viewer, cx), Some(expected));
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        assert_eq!(panel.origin, expected);
+    }
+
+    #[gpui::test]
+    async fn a_new_response_closes_the_menu(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta", false);
+        settle(cx);
+
+        right_press_line(cx, "response-raw-body-code-0");
+        assert!(body_menu_open(&viewer, cx));
+        show(&viewer, cx, b"fresh", false);
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "a new response closes the menu"
+        );
+
+        right_press_line(cx, "response-raw-body-code-0");
+        assert!(body_menu_open(&viewer, cx));
+        start_streaming(&viewer, cx, 200, Vec::new());
+        assert!(
+            !body_menu_open(&viewer, cx),
+            "a stream replacing the body closes the menu"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_body_menu_near_the_window_edge_stays_inside_the_viewport(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        cx.simulate_resize(Size::new(px(400.), px(600.)));
+        cx.run_until_parked();
+        redraw(cx);
+        show(&viewer, cx, b"alpha\nbeta\ngamma", false);
+        settle(cx);
+
+        let list = cx.debug_bounds("response-raw-body").expect("body");
+        let pointer = point(list.right() - px(4.), list.bottom() - px(4.));
+        let entries = current_entries(&viewer, cx);
+        let menu = context_menu::size(&entries);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        assert!(
+            pointer.x + menu.width > viewport.width,
+            "the press must overflow the right edge to exercise the clamp"
+        );
+        assert!(
+            pointer.y + menu.height > viewport.height,
+            "the press must overflow the bottom edge to exercise the clamp"
+        );
+
+        right_press_at(cx, pointer);
+
+        assert!(body_menu_open(&viewer, cx));
+        let expected = context_menu::clamped_position(pointer, menu, viewport);
+        assert_ne!(expected, pointer, "the clamp moved the menu");
+        assert_eq!(body_menu_position(&viewer, cx), Some(expected));
+        let panel = cx
+            .debug_bounds("context-menu-panel")
+            .expect("the menu paints");
+        assert_eq!(panel.origin, expected);
+        assert_eq!(panel.size, menu);
+        assert!(panel.left() >= px(0.));
+        assert!(panel.top() >= px(0.));
+        assert!(panel.right() <= viewport.width);
+        assert!(panel.bottom() <= viewport.height);
     }
 }

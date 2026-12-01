@@ -225,6 +225,7 @@ impl RequestEditor {
                 _ => tab_scroll_region(
                     editor.clone(),
                     &self.tab_scroll,
+                    None,
                     div()
                         .debug_selector(|| "request-auth-body".to_owned())
                         .flex()

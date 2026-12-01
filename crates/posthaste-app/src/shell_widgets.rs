@@ -11,11 +11,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use gpui::{App, AppContext as _, Context, Entity, FocusHandle, Rgba, WeakEntity};
+use gpui::{App, AppContext as _, Context, Entity, FocusHandle, Pixels, Point, Rgba, WeakEntity};
 
+use posthaste_core::history::HistoryId;
+use posthaste_core::model::{FolderId, RequestId};
 use posthaste_core::preferences::Preferences;
 
-use crate::app::{AppState, NumberSetting, PendingClose, SettingsNumbers, TabId};
+use crate::app::{AppState, NumberSetting, PendingClose, SaveDestination, SettingsNumbers, TabId};
 use crate::overlay::{Layer, OverlayHost, OverlayKind};
 use crate::theme;
 use crate::views::AppShell;
@@ -23,6 +25,70 @@ use crate::views::environment_panel::EnvironmentPanel;
 use crate::views::text_area::TextArea;
 use crate::views::text_input::TextInput;
 use crate::workspace::{MoveTarget, RowMenuTarget, VariableTarget};
+
+/// Which kind of workspace item the save dialog is creating.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SavePickerCreateKind {
+    Collection,
+    Folder,
+}
+
+/// The inline name editor on an item the save dialog just created.
+///
+/// The dialog keeps its own editor instead of driving the sidebar's rename
+/// target: the sidebar renders that entity in the matching collection row on
+/// the same frame, which would mount one `TextInput` twice and put the
+/// sidebar's rename hint and error panel behind the modal.
+pub(crate) struct SavePickerCreateEdit {
+    pub(crate) kind: SavePickerCreateKind,
+    /// The collection slug the item lives under; for a collection, its own
+    /// slug. Cleared on success, when a collection rename may move the slug.
+    pub(crate) slug: String,
+    /// The new folder, when [`Self::kind`] is `Folder`.
+    pub(crate) folder_id: Option<FolderId>,
+    /// The destination selected before the item was created, restored when an
+    /// unconfirmed item is withdrawn.
+    pub(crate) previous_destination: Option<SaveDestination>,
+    pub(crate) input: Entity<TextInput>,
+    /// A copy of the input's focus handle. Submit and cancel run inside the
+    /// field's own update, where reading the entity would be a double lease;
+    /// these handlers refocus through this copy.
+    pub(crate) focus: FocusHandle,
+}
+
+/// The open blank-space menu: its anchor.
+///
+/// The menu holds only panel-level actions and builds its entries from current
+/// state at paint time, so it stores nothing but where it anchors.
+pub(crate) struct BlankMenuState {
+    /// The clamped window-space top-left.
+    pub(crate) position: Point<Pixels>,
+}
+
+/// The open history row menu.
+///
+/// The URL is captured at open time: Delete Entry can remove the entry while
+/// the menu is open, and Copy URL must still write what the row showed.
+pub(crate) struct HistoryMenuState {
+    /// The clamped window-space top-left.
+    pub(crate) position: Point<Pixels>,
+    /// The entry the menu targets.
+    pub(crate) id: HistoryId,
+    /// The entry's recorded request URL, captured when the menu opened.
+    pub(crate) url: String,
+    /// The panel's focus, so `Escape` reaches it.
+    pub(crate) focus: FocusHandle,
+}
+
+/// The open welcome screen menu.
+pub(crate) struct WelcomeMenuState {
+    /// The clamped window-space top-left.
+    pub(crate) position: Point<Pixels>,
+    /// The Recent saved request the menu targets.
+    pub(crate) target: RequestId,
+    /// The panel's focus, so `Escape` reaches it.
+    pub(crate) focus: FocusHandle,
+}
 
 /// The widgets the shell owns, created after the state they describe.
 pub(crate) struct ShellWidgets {
@@ -48,6 +114,14 @@ pub(crate) struct ShellWidgets {
     pub(crate) move_picker_focus: Option<FocusHandle>,
     /// Focus for the open collections menu.
     pub(crate) collections_menu_focus: Option<FocusHandle>,
+    /// The open blank-space menu's anchor.
+    pub(crate) blank_menu: Option<BlankMenuState>,
+    /// Focus for the open blank-space menu, created lazily and reused.
+    pub(crate) blank_menu_focus: Option<FocusHandle>,
+    /// The open history row menu, with the entry it targets.
+    pub(crate) history_menu: Option<HistoryMenuState>,
+    /// The open welcome screen menu, with the surface it targets.
+    pub(crate) welcome_menu: Option<WelcomeMenuState>,
     /// Focus for the export confirmation panel.
     pub(crate) export_focus: Option<FocusHandle>,
     /// Focus for the open workspace menu. Only Windows draws the title bar
@@ -60,6 +134,17 @@ pub(crate) struct ShellWidgets {
     pub(crate) workspace_open_focus: Option<FocusHandle>,
     /// The name editor inside the save dialog, created when it opens.
     pub(crate) save_picker_name: Option<Entity<TextInput>>,
+    /// The open save dialog's name-field focus handle, cached when the dialog
+    /// opens. The create editor hands the keyboard back to it, and the submit
+    /// runs inside the editor's own update, so reading the name entity there
+    /// would be a double lease.
+    pub(crate) save_picker_name_focus: Option<FocusHandle>,
+    /// The inline name editor on an item created from the save dialog.
+    pub(crate) save_picker_create: Option<SavePickerCreateEdit>,
+    /// The open save-dialog create editor's focus handle, cached when the
+    /// editor is built. A rejected rename keeps the keyboard in the editor
+    /// through this copy for the same double-lease reason.
+    pub(crate) save_picker_create_focus: Option<FocusHandle>,
     /// The collection name editor inside the cURL panel.
     pub(crate) curl_import_name: Option<Entity<TextInput>>,
     /// The request name editor inside the cURL panel.
@@ -178,6 +263,17 @@ impl ShellWidgets {
             )
         });
 
+        // Deleting the last variable leaves nowhere in the table to type, so
+        // both panels fall back to the sidebar search field. The handle is
+        // stable for the life of the widget bundle.
+        let search_focus = sidebar_search.read(cx).focus_handle().clone();
+        global_panel.update(cx, |panel, _| {
+            panel.set_fallback_focus(search_focus.clone());
+        });
+        environment_panel.update(cx, |panel, _| {
+            panel.set_fallback_focus(search_focus);
+        });
+
         let loaded_slug = Some(slug);
         Self {
             shell,
@@ -188,11 +284,18 @@ impl ShellWidgets {
             row_menu_focus: None,
             move_picker_focus: None,
             collections_menu_focus: None,
+            blank_menu: None,
+            blank_menu_focus: None,
+            history_menu: None,
+            welcome_menu: None,
             export_focus: None,
             workspace_menu_focus: None,
             workspace_init_focus: None,
             workspace_open_focus: None,
             save_picker_name: None,
+            save_picker_name_focus: None,
+            save_picker_create: None,
+            save_picker_create_focus: None,
             curl_import_name: None,
             curl_import_request_name: None,
             curl_import_text: None,
@@ -346,6 +449,52 @@ impl ShellWidgets {
         self.overlays.contains(&OverlayKind::CollectionsMenu)
     }
 
+    /// The blank-space menu's state, while the host has it open.
+    ///
+    /// The host is the authority: a row, tab, or Collections menu opening
+    /// replaces this entry even before the stored state is cleared.
+    pub(crate) fn blank_menu(&self) -> Option<&BlankMenuState> {
+        if !self.blank_menu_open() {
+            return None;
+        }
+        self.blank_menu.as_ref()
+    }
+
+    /// Whether the blank-space menu is open.
+    pub(crate) fn blank_menu_open(&self) -> bool {
+        self.overlays.contains(&OverlayKind::BlankMenu)
+    }
+
+    /// The history menu's state, while the host has it open.
+    ///
+    /// The host is the authority: a menu opened straight through
+    /// [`Self::overlays`] replaces this entry even before the stored state is
+    /// cleared.
+    pub(crate) fn history_menu(&self) -> Option<&HistoryMenuState> {
+        if !self
+            .overlays
+            .contains_where(|kind| matches!(kind, OverlayKind::HistoryMenu(_)))
+        {
+            return None;
+        }
+        self.history_menu.as_ref()
+    }
+
+    /// The welcome menu's state, while the host has it open.
+    ///
+    /// The host is the authority: a menu opened straight through
+    /// [`Self::overlays`] replaces this entry even before the stored state is
+    /// cleared.
+    pub(crate) fn welcome_menu(&self) -> Option<&WelcomeMenuState> {
+        if !self
+            .overlays
+            .contains_where(|kind| matches!(kind, OverlayKind::WelcomeMenu(_)))
+        {
+            return None;
+        }
+        self.welcome_menu.as_ref()
+    }
+
     /// Whether the cURL import panel is open.
     pub(crate) fn curl_import_open(&self) -> bool {
         self.overlays.contains(&OverlayKind::CurlImport)
@@ -393,6 +542,11 @@ impl ShellWidgets {
         self.save_picker_name.as_ref()
     }
 
+    /// The inline editor on an item created from the save dialog.
+    pub(crate) fn save_picker_create(&self) -> Option<&SavePickerCreateEdit> {
+        self.save_picker_create.as_ref()
+    }
+
     /// The inline rename editor, when one is open.
     pub(crate) fn rename_input(&self) -> Option<&Entity<TextInput>> {
         self.rename_input.as_ref()
@@ -420,10 +574,11 @@ impl ShellWidgets {
 
     /// Opens a docked overlay, respecting the one-capturing-surface rule.
     ///
-    /// The method menu and the jar dialog leave inside the editor because they
-    /// render its draft, so the host cannot dismiss them by itself. Closing
-    /// them here keeps the rule true whichever surface opens next. The script
-    /// preview does not capture input, so it stays visible.
+    /// The method menu, the table menu, and the jar dialog live inside the
+    /// editor because they render its draft, so the host cannot dismiss them
+    /// by itself. Closing them here keeps the rule true whichever surface
+    /// opens next. The script preview does not capture input, so it stays
+    /// visible.
     pub(crate) fn open_overlay(
         &mut self,
         state: &mut AppState,
@@ -439,10 +594,112 @@ impl ShellWidgets {
             let editor = state.request_editor().clone();
             editor.update(cx, |editor, cx| {
                 editor.close_method_menu(cx);
+                editor.close_table_menu(cx);
                 editor.close_cookies(cx);
             });
         }
+        if !matches!(kind, OverlayKind::BlankMenu) {
+            self.blank_menu = None;
+        }
+        if !matches!(kind, OverlayKind::HistoryMenu(_)) {
+            self.history_menu = None;
+        }
+        if !matches!(kind, OverlayKind::WelcomeMenu(_)) {
+            self.welcome_menu = None;
+        }
         self.overlays.open(kind);
+    }
+
+    /// Opens the blank-space menu at `position`.
+    ///
+    /// The caller has already clamped `position` against the viewport. The
+    /// focus handle is created on first use and reused afterwards.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_blank_menu(
+        &mut self,
+        state: &mut AppState,
+        position: Point<Pixels>,
+        cx: &mut Context<AppState>,
+    ) -> FocusHandle {
+        self.open_overlay(state, OverlayKind::BlankMenu, cx);
+        self.blank_menu = Some(BlankMenuState { position });
+        let focus = self
+            .blank_menu_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        cx.notify();
+        focus
+    }
+
+    /// Closes the blank-space menu without notifying, for callers that notify
+    /// anyway.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn close_blank_menu(&mut self) {
+        self.blank_menu = None;
+        self.overlays.close(&OverlayKind::BlankMenu);
+    }
+
+    /// Opens the history row menu at `position` and returns its focus handle.
+    ///
+    /// The caller has already clamped `position` against the viewport. `url` is
+    /// the entry's recorded request URL captured now, so Copy URL keeps working
+    /// after the menu has opened.
+    pub(crate) fn open_history_menu(
+        &mut self,
+        state: &mut AppState,
+        position: Point<Pixels>,
+        id: HistoryId,
+        url: String,
+        cx: &mut Context<AppState>,
+    ) -> FocusHandle {
+        self.open_overlay(state, OverlayKind::HistoryMenu(id), cx);
+        let focus = cx.focus_handle();
+        self.history_menu = Some(HistoryMenuState {
+            position,
+            id,
+            url,
+            focus: focus.clone(),
+        });
+        cx.notify();
+        focus
+    }
+
+    /// Closes the history menu without notifying, for callers that notify
+    /// anyway. Returns whether one was open.
+    pub(crate) fn close_history_menu(&mut self) -> bool {
+        self.history_menu = None;
+        self.overlays
+            .close_where(|kind| matches!(kind, OverlayKind::HistoryMenu(_)))
+    }
+
+    /// Opens the Recent saved request's menu at `position` and returns its
+    /// focus handle.
+    ///
+    /// The caller has already clamped `position` against the viewport.
+    pub(crate) fn open_welcome_menu(
+        &mut self,
+        state: &mut AppState,
+        position: Point<Pixels>,
+        target: RequestId,
+        cx: &mut Context<AppState>,
+    ) -> FocusHandle {
+        self.open_overlay(state, OverlayKind::WelcomeMenu(target), cx);
+        let focus = cx.focus_handle();
+        self.welcome_menu = Some(WelcomeMenuState {
+            position,
+            target,
+            focus: focus.clone(),
+        });
+        cx.notify();
+        focus
+    }
+
+    /// Closes the welcome menu without notifying, for callers that notify
+    /// anyway. Returns whether one was open.
+    pub(crate) fn close_welcome_menu(&mut self) -> bool {
+        self.welcome_menu = None;
+        self.overlays
+            .close_where(|kind| matches!(kind, OverlayKind::WelcomeMenu(_)))
     }
 
     /// Closes every anchored overlay: the menus, popovers, and the cURL panel.
@@ -452,8 +709,14 @@ impl ShellWidgets {
     /// their own backdrop.
     pub(crate) fn close_anchored_overlays(&mut self, state: &AppState, cx: &mut Context<AppState>) {
         let closed = self.overlays.close_layer(Layer::Anchored);
+        self.blank_menu = None;
+        self.history_menu = None;
+        self.welcome_menu = None;
         let editor = state.request_editor().clone();
-        editor.update(cx, |editor, cx| editor.close_method_menu(cx));
+        editor.update(cx, |editor, cx| {
+            editor.close_method_menu(cx);
+            editor.close_table_menu(cx);
+        });
         if closed {
             cx.notify();
         }
@@ -461,10 +724,10 @@ impl ShellWidgets {
 
     /// Mirrors the active editor's own overlays into the host.
     ///
-    /// The method menu, the script preview, and the Cookies dialog live inside
-    /// the editor because they render its draft. The host still needs to know
-    /// about them: they take part in mutual exclusion, and the preview is the
-    /// one non-capturing surface. This reads the active editor after its update
+    /// The method menu, the table menu, the script preview, and the Cookies
+    /// dialog live inside the editor because they render its draft. The host
+    /// still needs to know about them: they take part in mutual exclusion, and
+    /// the preview is the one non-capturing surface. This reads the active editor after its update
     /// ends, so the host never disagrees with what is painted.
     pub(crate) fn sync_editor_overlays(&mut self, state: &AppState, cx: &App) {
         if state.shows_welcome() {
@@ -473,12 +736,18 @@ impl ShellWidgets {
         let editor = state.request_editor().clone();
         let view = editor.read(cx);
         let method_open = view.method_menu_open();
+        let table_open = view.table_menu_open();
         let cookies_open = view.cookies_open();
         let preview_open = view.script_preview_format().is_some();
         if method_open {
             self.overlays.open(OverlayKind::MethodMenu);
         } else {
             self.overlays.close(&OverlayKind::MethodMenu);
+        }
+        if table_open {
+            self.overlays.open(OverlayKind::TableMenu);
+        } else {
+            self.overlays.close(&OverlayKind::TableMenu);
         }
         if cookies_open {
             self.overlays.open(OverlayKind::Cookies);

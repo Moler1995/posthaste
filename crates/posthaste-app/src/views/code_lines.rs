@@ -428,11 +428,16 @@ pub(crate) struct CodeInteraction {
     pub on_move: CodeDragMove,
     /// The left button's release, which ends the drag.
     pub on_up: CodeDragEnd,
+    /// The right button's press on the text surface, with the full event so
+    /// the host can anchor a menu at the pointer. `None` when the host offers
+    /// no context menu there.
+    pub on_right_press: Option<CodeRightPress>,
 }
 
 pub(crate) type CodePress = Rc<dyn Fn(usize, usize, bool, &mut Window, &mut App)>;
 pub(crate) type CodeDragMove = Rc<dyn Fn(&MouseMoveEvent, &mut Window, &mut App)>;
 pub(crate) type CodeDragEnd = Rc<dyn Fn(&MouseUpEvent, &mut App)>;
+pub(crate) type CodeRightPress = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
 
 /// The byte range a code view paints a wash behind, with its color. `None`
 /// when the host has nothing selected there.
@@ -589,6 +594,8 @@ pub(crate) fn code_view_with(
             .track_focus(&interaction.focus);
         let on_press = interaction.on_press.clone();
         let press_scroll = scroll;
+        let right_press_scroll = press_scroll.clone();
+        let right_press_lines = press_lines.clone();
         body = body.on_mouse_down(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
@@ -619,6 +626,33 @@ pub(crate) fn code_view_with(
                 on_press(at, event.click_count, event.modifiers.shift, window, cx);
             },
         );
+        // A right press may anchor a context menu, but only on the text
+        // surface: the same bounds and gutter guards as the left press keep
+        // scrollbar and gutter presses with their owners.
+        if let Some(on_right_press) = interaction.on_right_press.clone() {
+            body = body.on_mouse_down(
+                MouseButton::Right,
+                move |event: &MouseDownEvent, window, cx| {
+                    if window.default_prevented() {
+                        return;
+                    }
+                    let (bounds, _offset) = {
+                        let state = right_press_scroll.0.borrow();
+                        let base = &state.base_handle;
+                        (base.bounds(), base.offset())
+                    };
+                    if !bounds.contains(&event.position) {
+                        return;
+                    }
+                    let gutter = gutter_width(window, right_press_lines.line_count());
+                    if event.position.x - bounds.left() < gutter {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    on_right_press(event, window, cx);
+                },
+            );
+        }
         // A drag that leaves the list no longer hovers it, so the moves are
         // taken from the window for as long as the button is down.
         let on_move = interaction.on_move.clone();

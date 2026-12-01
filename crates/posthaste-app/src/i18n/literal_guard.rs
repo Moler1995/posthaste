@@ -556,6 +556,28 @@ mod tests {
     }
 
     #[test]
+    fn raw_context_menu_labels_are_reported() {
+        // A menu label written inline instead of taken from the catalogue is
+        // prose like any other. One-word labels such as "Open" are not
+        // distinguishable from identifiers, so the multi-word ones carry this
+        // check.
+        let source = concat!(
+            "fn menu() {\n",
+            "    let copy = \"Copy URL\";\n",
+            "    let delete = \"Delete Entry\";\n",
+            "    let duplicate = \"Duplicate Variable\";\n",
+            "    let insert = \"Insert Variable Below\";\n",
+            "    let copy_name = \"Copy Name\";\n",
+            "    let copy_value = \"Copy Value\";\n",
+            "    let delete_cookie = \"Delete Cookie\";\n",
+            "    let open_workspace = \"Open Another Workspace…\";\n",
+            "    let create_workspace = \"Create Workspace Here\";\n",
+            "}\n",
+        );
+        assert_eq!(planted(source).len(), 9);
+    }
+
+    #[test]
     fn a_cfg_test_item_is_skipped_to_the_end_of_its_braces() {
         let source = concat!(
             "fn production() {}\n",

@@ -19,7 +19,8 @@ use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
 use crate::shell_widgets::ShellWidgets;
 use crate::theme;
 use crate::views::AppShell;
-use crate::views::ui::{menu_action, menu_action_disabled, menu_separator};
+use crate::views::context_menu::{self, ContextMenuItem};
+use crate::views::ui::{menu_action, menu_separator};
 
 /// Width of the edge the chips run out of view behind: the gradient's span, and
 /// the arrow's hit area.
@@ -693,6 +694,7 @@ fn tab_menu(
     let others_state = shell.clone();
     let left_state = shell.clone();
     let right_state = shell.clone();
+    let all_state = shell.clone();
     let save_state = shell.clone();
     let outside_state = shell.clone();
     let escape_state = shell.clone();
@@ -744,11 +746,11 @@ fn tab_menu(
                 });
             },
         ))
-        // The bulk actions stay in place so the menu keeps its shape, but one
-        // with nothing to close is dimmed instead of offering an action that
-        // would do nothing: a lone tab has no others, the first tab has nothing
-        // to its left, and the last tab has nothing to its right.
-        .child(if can_close_others {
+        // A bulk action with nothing to close is left out rather than dimmed:
+        // the menu lists what it can do now. A lone tab has no others, the
+        // first tab has nothing to its left, and the last tab has nothing to
+        // its right.
+        .children(can_close_others.then(|| {
             menu_action(
                 SharedString::from("tab-menu-close-others"),
                 i18n::t(Key::TabMenuCloseOthers),
@@ -761,13 +763,8 @@ fn tab_menu(
                     });
                 },
             )
-        } else {
-            menu_action_disabled(
-                SharedString::from("tab-menu-close-others"),
-                i18n::t(Key::TabMenuCloseOthers),
-            )
-        })
-        .child(if can_close_to_left {
+        }))
+        .children(can_close_to_left.then(|| {
             menu_action(
                 SharedString::from("tab-menu-close-left"),
                 i18n::t(Key::TabMenuCloseLeft),
@@ -780,13 +777,8 @@ fn tab_menu(
                     });
                 },
             )
-        } else {
-            menu_action_disabled(
-                SharedString::from("tab-menu-close-left"),
-                i18n::t(Key::TabMenuCloseLeft),
-            )
-        })
-        .child(if can_close_to_right {
+        }))
+        .children(can_close_to_right.then(|| {
             menu_action(
                 SharedString::from("tab-menu-close-right"),
                 i18n::t(Key::TabMenuCloseRight),
@@ -799,12 +791,10 @@ fn tab_menu(
                     });
                 },
             )
-        } else {
-            menu_action_disabled(
-                SharedString::from("tab-menu-close-right"),
-                i18n::t(Key::TabMenuCloseRight),
-            )
-        })
+        }))
+        // Every tab's menu offers this, even a lone tab's: closing the last
+        // tab is exactly what returns to the welcome screen.
+        .child(context_menu::item_row(&close_all_tabs_item(all_state)))
         .children(
             save_action
                 .map(|action| {
@@ -859,6 +849,27 @@ fn tab_menu(
     )
     .with_priority(10)
     .into_any_element()
+}
+
+/// The Close All Tabs row.
+///
+/// Built from the shared menu model rather than inline so the destructive mark
+/// is part of the row's data, which the menu test can pin without reading
+/// painted colors.
+pub(crate) fn close_all_tabs_item(shell: Entity<AppShell>) -> ContextMenuItem {
+    ContextMenuItem::new(
+        "tab-menu-close-all",
+        i18n::t(Key::TabMenuCloseAll),
+        true,
+        move |window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.close_all_tabs(cx);
+                let state = shell.state.clone();
+                state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+            });
+        },
+    )
+    .destructive()
 }
 
 /// How far above the strip's bottom edge the flare starts to open. The chip's

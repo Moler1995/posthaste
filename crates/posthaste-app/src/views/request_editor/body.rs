@@ -114,7 +114,15 @@ impl RequestEditor {
                 .flex_col()
                 .child(body_area)
                 .into_any_element(),
-            _ => tab_scroll_region(editor.clone(), &self.tab_scroll, body_area).into_any_element(),
+            _ => {
+                let blank_menu = match view.mode {
+                    BodyMode::Form => Some(RowKind::Form),
+                    BodyMode::Multipart => Some(RowKind::Multipart),
+                    _ => None,
+                };
+                tab_scroll_region(editor.clone(), &self.tab_scroll, blank_menu, body_area)
+                    .into_any_element()
+            }
         };
 
         // The mode row is the body tab's toolbar: it stays put while the

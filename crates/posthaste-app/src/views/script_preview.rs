@@ -449,6 +449,7 @@ impl Render for ScriptPreview {
             on_up: Rc::new(move |_: &MouseUpEvent, cx| {
                 up_view.update(cx, |view, _| view.end_selection());
             }),
+            on_right_press: None,
         };
 
         let boxed = div()
