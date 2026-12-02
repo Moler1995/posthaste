@@ -10929,6 +10929,70 @@ mod tests {
         );
     }
 
+    // The caption band reaches past the chips: the top of the row drags above
+    // the add control and above the window buttons too, so the whole width of
+    // the caption row's top behaves like a native caption.
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    async fn the_caption_drag_reaches_above_the_add_control_and_the_window_buttons(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, _view, cx) = shell_window(cx);
+        redraw(cx);
+
+        let row = cx.debug_bounds("caption-row").expect("caption row");
+        let add = cx.debug_bounds("new-tab").expect("add control");
+        let band = cx
+            .debug_bounds("tab-strip-caption-band")
+            .expect("caption band");
+        assert_eq!(
+            band.origin.y, row.origin.y,
+            "the band starts at the row's top edge"
+        );
+        assert_eq!(
+            band.origin.y + band.size.height,
+            add.origin.y,
+            "the band ends where the chips and the add control begin"
+        );
+        assert!(
+            band.origin.x + band.size.width >= add.origin.x + add.size.width,
+            "the band spans the caption above the add control, not just above the chips"
+        );
+
+        let controls = cx
+            .debug_bounds("caption-controls")
+            .expect("caption controls");
+        let controls_band = cx
+            .debug_bounds("caption-controls-drag")
+            .expect("the controls carry a drag band");
+        let minimize = cx
+            .debug_bounds("caption-minimize")
+            .expect("minimize control");
+        assert_eq!(
+            controls_band.origin.y, row.origin.y,
+            "the controls band starts at the row's top edge"
+        );
+        assert_eq!(
+            controls_band.size.height,
+            layout::CAPTION - layout::CAPTION_CONTROL,
+            "the controls band covers the stretch above the buttons"
+        );
+        assert_eq!(
+            controls_band.origin.x, controls.origin.x,
+            "the controls band spans the window controls"
+        );
+        assert_eq!(
+            controls_band.origin.x + controls_band.size.width,
+            controls.origin.x + controls.size.width,
+            "the controls band reaches the controls' right edge"
+        );
+        assert_eq!(
+            controls_band.origin.y + controls_band.size.height,
+            minimize.origin.y,
+            "the band ends where the buttons begin, so their presses stay clicks"
+        );
+    }
+
     #[gpui::test]
     async fn ctrl_tab_cycles_through_tabs_with_wrap(cx: &mut TestAppContext) {
         let (_dir, view, cx) = shell_window(cx);

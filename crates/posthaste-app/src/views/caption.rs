@@ -12,7 +12,7 @@
 //! previous mouse position, so a press could arrive with a stale area and do
 //! nothing. A click is a click everywhere else in the shell, so the controls are
 //! buttons, and the drag hands the window to the system's move loop itself (see
-//! [`window_frame::begin_move`](super::window_frame::begin_move)) — which keeps
+//! [`window_frame::queue_move`](super::window_frame::queue_move)) — which keeps
 //! snapping and double-click maximize, because that is the same loop a native
 //! caption enters.
 
@@ -36,19 +36,22 @@ pub(crate) const CONTROL_WIDTH: f32 = 46.;
 pub(crate) const DRAG_MIN: Pixels = px(CONTROL_WIDTH);
 
 /// The minimize, maximize-or-restore, and close controls at the caption row's
-/// right edge.
+/// right edge, and the bare caption above them.
 ///
-/// They sit on the row's bottom edge. The stretch above them stays free for
-/// the resize edge and the drag area; the tab strip's add control follows the
-/// chips instead, so it does not share their height.
+/// The buttons sit on the row's bottom edge. The stretch above them is caption
+/// space too, so it carries the same drag press as the rest of the row's top;
+/// the buttons begin below it, so their presses stay clicks. The tab strip's
+/// add control follows the chips instead, so it does not share their height.
 pub(crate) fn controls(window: &Window) -> impl IntoElement {
     let maximized = window.is_maximized();
     div()
         .debug_selector(|| "caption-controls".to_owned())
+        .relative()
         .flex()
         .items_end()
         .flex_shrink_0()
         .h_full()
+        .child(controls_band())
         .child(control(
             "caption-minimize",
             assets::MINIMIZE,
@@ -59,7 +62,7 @@ pub(crate) fn controls(window: &Window) -> impl IntoElement {
             "caption-maximize",
             maximize_glyph(maximized),
             false,
-            |window, _| window.zoom_window(),
+            |window, _| window_frame::zoom_or_restore(window),
         ))
         .child(control(
             "caption-close",
@@ -67,6 +70,24 @@ pub(crate) fn controls(window: &Window) -> impl IntoElement {
             true,
             |window, _| window_frame::request_close(window),
         ))
+}
+
+/// The caption space above the window controls.
+///
+/// It takes the same press as the drag area, which keeps the row's top usable
+/// for moving the window directly above the buttons. The system's top resize
+/// edge covers the first
+/// [`window_frame::TOP_BAND`](super::window_frame::TOP_BAND) of it, so the
+/// pressable part starts below that, just as it does above the chips.
+fn controls_band() -> impl IntoElement {
+    div()
+        .debug_selector(|| "caption-controls-drag".to_owned())
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(layout::CAPTION - layout::CAPTION_CONTROL)
+        .on_mouse_down(MouseButton::Left, press)
 }
 
 /// The stretch of the caption row that behaves like a native caption.
@@ -91,12 +112,14 @@ pub(crate) fn drag_area() -> impl IntoElement {
 /// toggles maximize, a single press hands the window to the system's move loop.
 ///
 /// It is shared with the tab strip's caption band, which is caption space above
-/// the chips rather than beside them.
+/// the chips rather than beside them. The move is queued rather than started
+/// here, so the system's loop does not run inside gpui's input dispatch; see
+/// [`window_frame::queue_move`](super::window_frame::queue_move).
 pub(crate) fn press(event: &gpui::MouseDownEvent, window: &mut Window, _: &mut App) {
     if event.click_count >= 2 {
-        window.zoom_window();
+        window_frame::zoom_or_restore(window);
     } else {
-        window_frame::begin_move(window);
+        window_frame::queue_move(window);
     }
 }
 

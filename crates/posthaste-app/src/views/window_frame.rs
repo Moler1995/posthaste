@@ -17,7 +17,7 @@
 //!   the window without gpui repainting the whole shell for every step.
 //!
 //! The caption itself ([`super::caption`]) uses the same direct approach for the
-//! move loop ([`begin_move`]) and for closing ([`request_close`]), so neither
+//! move loop ([`queue_move`]) and for closing ([`request_close`]), so neither
 //! depends on gpui's non-client routing.
 //!
 //! The subclass is installed once, on the window's own thread, and removes
@@ -51,9 +51,15 @@ const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_NCMOUSEMOVE: u32 = 0x00A0;
 const WM_NCDESTROY: u32 = 0x0082;
+/// Posted by a caption press to start the system's move loop once the current
+/// input dispatch has returned. See [`queue_move`].
+const WM_CAPTION_DRAG: u32 = 0x8000 + 0x4D2;
 
 const GWL_STYLE: i32 = -16;
 const WS_THICKFRAME: u32 = 0x0004_0000;
+
+const SW_MAXIMIZE: i32 = 3;
+const SW_RESTORE: i32 = 9;
 
 const HTCAPTION: isize = 2;
 const HTLEFT: isize = 10;
@@ -115,6 +121,7 @@ unsafe extern "system" {
     fn ReleaseCapture() -> i32;
     fn SetCursor(cursor: *mut c_void) -> *mut c_void;
     fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn ShowWindowAsync(hwnd: *mut c_void, command: i32) -> i32;
 }
 
 /// The edge or corner of the window frame under a point.
@@ -279,13 +286,42 @@ fn drag_in_progress() -> bool {
     DRAG_IN_PROGRESS.with(Cell::get)
 }
 
+/// Queues the system's move loop for a press on caption space.
+///
+/// The move loop is not entered from the press handler itself: it pumps this
+/// thread's message queue until the drag ends, and gpui dispatches the press
+/// while the `App` is mutably borrowed. Reentrant messages during gpui's move
+/// loop (its timer, repaint requests, and queued tasks) then reach the shell
+/// through an `App` that is still borrowed, and a task that edits an entity
+/// panics on the second borrow. The panic unwinds out of the window procedure,
+/// which is `extern "system"`, so the process aborts.
+///
+/// Posting a message instead lets the press handler return and release the
+/// borrow first. The message is handled by [`subclass_proc`] at the top of the
+/// queue, where [`begin_move`] starts the loop exactly as a native caption
+/// would, and every reentrant message finds a free `App`.
+pub(crate) fn queue_move(window: &Window) {
+    let Some(hwnd) = hwnd_of(window) else {
+        return;
+    };
+    // SAFETY: called on the window's own thread; the message is processed by
+    // the loop that is already running.
+    unsafe {
+        let mut point = Point::default();
+        if GetCursorPos(&mut point) == 0 {
+            return;
+        }
+        PostMessageW(hwnd, WM_CAPTION_DRAG, 0, move_lparam((point.x, point.y)));
+    }
+}
+
 /// Hands the window to the system's move loop, as a press on a native caption
-/// does.
+/// does. `press` is the press point in screen coordinates, as `WM_NCLBUTTONDOWN`
+/// carries it.
 ///
 /// The loop is the one Windows enters for `HTCAPTION`, so Aero snap,
 /// double-click maximize, and "dragging a maximized window restores it" keep
-/// working without being reimplemented. It runs until the button is released,
-/// which is why the caption calls it straight from the press handler.
+/// working without being reimplemented. It runs until the button is released.
 ///
 /// `DefWindowProcW` is called directly instead of posting the message: the
 /// message would come back through this subclass and gpui's input dispatch, and
@@ -298,17 +334,17 @@ fn drag_in_progress() -> bool {
 /// does not change when the window only moves, so the moves are swallowed and
 /// the final position is delivered once when the loop ends, keeping gpui's
 /// recorded origin and display current.
-pub(crate) fn begin_move(window: &Window) {
-    let Some(hwnd) = hwnd_of(window) else {
-        return;
-    };
-    // SAFETY: called on the window's own thread from its input handler; the
-    // loop pumps this thread's message queue until the drag ends.
+unsafe fn begin_move(hwnd: *mut c_void, press: (i32, i32)) {
     unsafe {
         let before = client_origin(hwnd);
         let drag = DragGuard::enter();
         ReleaseCapture();
-        DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+        DefWindowProcW(
+            hwnd,
+            WM_NCLBUTTONDOWN,
+            HTCAPTION as usize,
+            move_lparam(press),
+        );
         drop(drag);
         if let Some(after) = client_origin(hwnd)
             && before != Some(after)
@@ -330,12 +366,34 @@ unsafe fn client_origin(hwnd: *mut c_void) -> Option<(i32, i32)> {
     }
 }
 
-/// Packs a screen point the way `WM_MOVE` carries it: the x coordinate in the
-/// low word and y in the high word. Negative coordinates (a monitor left of or
-/// above the primary one) stay in the signed word.
+/// Packs a screen point the way `WM_MOVE` and `WM_NCLBUTTONDOWN` carry it: the
+/// x coordinate in the low word and y in the high word. Negative coordinates (a
+/// monitor left of or above the primary one) stay in the signed word.
 fn move_lparam(origin: (i32, i32)) -> isize {
     let (x, y) = origin;
     (((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as isize
+}
+
+/// Maximizes the window, or restores it when it is already maximized, the way
+/// a double click on a native caption and its maximize button toggle.
+///
+/// gpui's [`Window::zoom_window`](gpui::Window::zoom_window) only ever
+/// maximizes: the restore half of the toggle lives in the platform's
+/// non-client hit test, which the shell's caption does not route through.
+pub(crate) fn zoom_or_restore(window: &Window) {
+    let Some(hwnd) = hwnd_of(window) else {
+        return;
+    };
+    // SAFETY: called on the window's own thread; the command only applies to
+    // this window's state and does not touch gpui's borrows.
+    unsafe {
+        let command = if IsZoomed(hwnd) != 0 {
+            SW_RESTORE
+        } else {
+            SW_MAXIMIZE
+        };
+        ShowWindowAsync(hwnd, command);
+    }
 }
 
 /// Closes the window the way the system close button does.
@@ -396,6 +454,12 @@ unsafe extern "system" fn subclass_proc(
                     set_cursor(hit.cursor());
                 }
                 result
+            }
+            // A caption press is only a request: the move loop starts here, at
+            // the top of the queue, where no dispatch borrow is held.
+            WM_CAPTION_DRAG => {
+                begin_move(hwnd, screen_point_of(lparam));
+                0
             }
             // A caption drag moves the window without changing anything it
             // paints. gpui would refresh the whole scene for each step; hold

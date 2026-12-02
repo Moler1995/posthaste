@@ -139,8 +139,10 @@ pub(crate) fn render(
         .flex_1()
         .min_w(px(0.))
         .h_full()
-        .child(caption_column(viewport.into_any_element()))
-        .child(add_control(shell));
+        .child(caption_column(
+            viewport.into_any_element(),
+            add_control(shell),
+        ));
     // Only Windows hides the native title bar, so only there does the strip's
     // leftover width act as the window's drag area. The filler follows the add
     // control, so it never takes the chips' clicks, and its floor keeps the
@@ -150,22 +152,36 @@ pub(crate) fn render(
     strip
 }
 
-/// The chips and the bare caption band above them.
+/// The chips, the add control, and the bare caption band above both.
 ///
-/// The chips sit on the row's bottom edge, so the caption space above them is
-/// empty canvas. On Windows that band belongs to the caption: a press there
-/// drags the window, the way the stretch past the add control does, so the whole
-/// width of the row's top is usable for moving the window and not just the gap
-/// next to the window controls. Elsewhere the native title bar already provides
-/// that surface, and the column is the viewport alone.
-fn caption_column(viewport: AnyElement) -> AnyElement {
+/// The chips and the add control sit on the row's bottom edge, so the caption
+/// space above them is empty canvas. On Windows that band belongs to the
+/// caption: a press there drags the window, the way the stretch past the add
+/// control does, so the whole width of the row's top is usable for moving the
+/// window — above the chips and above the add control alike. Elsewhere the
+/// native title bar already provides that surface, and the column is the
+/// controls alone.
+fn caption_column(viewport: AnyElement, add: AnyElement) -> AnyElement {
+    let row = div()
+        .flex()
+        .items_end()
+        .gap_1()
+        .flex_1()
+        .min_w(px(0.))
+        .child(viewport)
+        .child(add);
     let column = div().flex_col().h_full().flex_shrink().min_w(px(0.));
     #[cfg(target_os = "windows")]
     let column = column.child(caption_band());
-    column.child(viewport).into_any_element()
+    column.child(row).into_any_element()
 }
 
-/// The empty stretch of caption above the chips.
+/// The empty stretch of caption above the chips and the add control.
+///
+/// It spans the column's full width, so the top of the row drags everywhere
+/// between the chips' leading edge and the drag area beside the window
+/// controls. The band ends where the chips and the add control begin; their
+/// presses stay clicks.
 #[cfg(target_os = "windows")]
 fn caption_band() -> AnyElement {
     div()
@@ -177,8 +193,9 @@ fn caption_band() -> AnyElement {
         .into_any_element()
 }
 
-/// Height of the bare caption above the chips: the row's height less the chips
-/// that sit on its bottom edge. The system's top resize edge covers the first
+/// Height of the bare caption above the chips and the add control: the row's
+/// height less the controls that sit on its bottom edge. The system's top
+/// resize edge covers the first
 /// [`window_frame::TOP_BAND`](super::window_frame::TOP_BAND) of it, so the
 /// pressable part starts below that.
 #[cfg(target_os = "windows")]
