@@ -579,6 +579,9 @@ pub mod layout {
     pub const SEND: Pixels = px(76.);
     /// Body copy control (`Copy body` / `Copied`).
     pub const COPY_BODY: Pixels = px(84.);
+    /// Save-feedback copy control (`Copy path` / `Copied`). The label swaps in
+    /// place, so the width stays put and the message beside it never reflows.
+    pub const COPY_PATH: Pixels = px(84.);
     /// Header-row copy control (`Copy` / `Copied`).
     pub const COPY_HEADER: Pixels = px(60.);
     /// Name column of the response headers table. Wide enough for the longest
@@ -1022,6 +1025,7 @@ mod tests {
         assert_eq!(layout::METHOD_TRIGGER, px(88.));
         assert_eq!(layout::SEND, px(76.));
         assert_eq!(layout::COPY_BODY, px(84.));
+        assert_eq!(layout::COPY_PATH, px(84.));
         assert_eq!(layout::COPY_HEADER, px(60.));
         assert_eq!(layout::HEADER_NAME, px(220.));
         assert_eq!(layout::STATUS_MAX, px(220.));

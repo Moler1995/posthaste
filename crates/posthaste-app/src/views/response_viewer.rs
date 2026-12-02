@@ -747,6 +747,7 @@ pub struct StreamingMeta {
 pub(crate) enum SaveFeedback {
     Saved { path: PathBuf, partial: bool },
     Failed { path: PathBuf, error: String },
+    Missing { path: PathBuf },
 }
 
 /// What a save action writes: the bytes the viewer retains, the name to suggest
@@ -3246,18 +3247,16 @@ impl ResponseViewer {
     }
 
     /// Asks where to save a body and writes the retained bytes there. The
-    /// dialog opens in the directory of the last successful save, and the write
-    /// runs off the UI thread; its outcome is shown under the card until
-    /// another response replaces it. A metadata-only history entry has no bytes
-    /// to save and offers no action.
+    /// dialog opens in the directory of the last successful save, or in its
+    /// nearest surviving parent if the user has deleted it, and the write runs
+    /// off the UI thread; its outcome is shown under the card until another
+    /// response replaces it. A metadata-only history entry has no bytes to save
+    /// and offers no action.
     pub fn save_body(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.save_target() else {
             return;
         };
-        let directory = self
-            .last_save_dir
-            .clone()
-            .unwrap_or_else(crate::app::export_directory);
+        let directory = self.save_dialog_directory();
         let dialog = cx.prompt_for_new_path(&directory, Some(&target.file_name));
         let bytes = target.bytes;
         let partial = target.partial;
@@ -3325,6 +3324,17 @@ impl ResponseViewer {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The directory a save dialog opens in. The last successful save's
+    /// directory is used while it still exists; after the user deletes it, the
+    /// nearest surviving parent is used so the dialog still lands in a
+    /// filesystem folder instead of its home page.
+    fn save_dialog_directory(&self) -> PathBuf {
+        self.last_save_dir
+            .as_deref()
+            .and_then(existing_directory)
+            .unwrap_or_else(crate::app::export_directory)
     }
 
     /// The directory Save to Downloads writes to. Tests point it at a
@@ -3401,12 +3411,30 @@ impl ResponseViewer {
         cx.notify();
     }
 
-    /// Opens the containing folder of a saved file. A missing file manager is
-    /// ignored: the path stays visible and copyable.
+    /// Reveals the file behind a saved-path row. A file deleted after the save
+    /// would make Explorer open its home page, so the row reports the missing
+    /// file instead and leaves the path copyable.
+    fn reveal_saved_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if path.exists() {
+            Self::reveal_in_file_manager(path);
+            return;
+        }
+        self.save_feedback = Some(SaveFeedback::Missing {
+            path: path.to_path_buf(),
+        });
+        cx.notify();
+    }
+
+    /// Opens the containing folder of a saved file and selects it. The caller
+    /// checks that the file still exists, because Explorer opens its home page
+    /// for a deleted path. A missing file manager is ignored: the path stays
+    /// visible and copyable.
     fn reveal_in_file_manager(path: &Path) {
         #[cfg(target_os = "windows")]
+        use std::os::windows::process::CommandExt as _;
+        #[cfg(target_os = "windows")]
         let command = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
+            .raw_arg(explorer_select_argument(path))
             .spawn();
         #[cfg(target_os = "macos")]
         let command = std::process::Command::new("open")
@@ -3552,6 +3580,7 @@ impl ResponseViewer {
                 let reveal_path = path.clone();
                 let copy_path = path.display().to_string();
                 let viewer = cx.entity();
+                let reveal_viewer = viewer.clone();
                 let label: &'static str = if self.copied == Some(CopyTarget::SavePath) {
                     i18n::t(Key::CommonCopied)
                 } else {
@@ -3587,13 +3616,16 @@ impl ResponseViewer {
                                     roles,
                                 )
                                 .debug_selector(|| "response-reveal".to_owned())
-                                .on_click(move |_, _, _| {
-                                    Self::reveal_in_file_manager(&reveal_path);
+                                .on_click(move |_, _, cx| {
+                                    reveal_viewer.update(cx, |viewer, cx| {
+                                        viewer.reveal_saved_file(&reveal_path, cx);
+                                    });
                                 }),
                             )
                             .child(
                                 super::ui::ghost_button_with("response-copy-path", label, roles)
                                     .debug_selector(|| "response-copy-path".to_owned())
+                                    .w(layout::COPY_PATH)
                                     .on_click(move |_, _, cx| {
                                         let contents = copy_path.clone();
                                         viewer.update(cx, |viewer, cx| {
@@ -3601,6 +3633,45 @@ impl ResponseViewer {
                                         });
                                     }),
                             ),
+                    )
+                    .into_any_element()
+            }
+            SaveFeedback::Missing { path } => {
+                let copy_path = path.display().to_string();
+                let viewer = cx.entity();
+                let label: &'static str = if self.copied == Some(CopyTarget::SavePath) {
+                    i18n::t(Key::CommonCopied)
+                } else {
+                    i18n::t(Key::ResponseCopyPath)
+                };
+                div()
+                    .debug_selector(|| "response-save-missing".to_owned())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(space::S8)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_role(type_role::META)
+                            .text_color(theme::status::warning())
+                            .child(i18n::msg(
+                                MessageKey::ResponseBodyFileMissing,
+                                &[&path.display()],
+                            )),
+                    )
+                    .child(
+                        super::ui::ghost_button_with("response-copy-path", label, roles)
+                            .debug_selector(|| "response-copy-path".to_owned())
+                            .w(layout::COPY_PATH)
+                            .flex_none()
+                            .on_click(move |_, _, cx| {
+                                let contents = copy_path.clone();
+                                viewer.update(cx, |viewer, cx| {
+                                    viewer.copy(CopyTarget::SavePath, contents, cx);
+                                });
+                            }),
                     )
                     .into_any_element()
             }
@@ -4162,6 +4233,24 @@ fn save_action_buttons(
         })
         .into_any_element(),
     ]
+}
+
+/// The nearest existing directory at or above `path`. A remembered save
+/// directory the user has deleted falls back to its surviving parent chain.
+fn existing_directory(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|candidate| candidate.is_dir())
+        .map(Path::to_path_buf)
+}
+
+/// The single argument Explorer's `/select` wants. Explorer parses its own
+/// command line: a token quoted as a whole is treated as a path, so passing
+/// `/select,<path>` through normal argument quoting makes it ignore the switch
+/// and open its default folder whenever the path contains a space (as in
+/// `response (1).png`). Quoting only the path keeps the switch readable.
+#[cfg(target_os = "windows")]
+fn explorer_select_argument(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
 }
 
 /// The first free quick-save path: `name (n).ext` when `name.ext` is taken, so
@@ -11034,6 +11123,77 @@ mod tests {
         assert_eq!(
             std::fs::read(second.path().join("plot.png")).expect("the second save is written"),
             bytes
+        );
+    }
+
+    #[gpui::test]
+    async fn a_deleted_save_directory_falls_back_to_an_existing_parent(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        let root = tempfile::tempdir().expect("temp directory");
+        let gone = root.path().join("gone");
+        std::fs::create_dir(&gone).expect("create the directory");
+        std::fs::remove_dir(&gone).expect("delete it");
+        let bytes = [0x89, b'P', b'N', b'G'];
+        show_with_headers(&viewer, cx, png_headers(), &bytes, false);
+        cx.update(|_, app| {
+            viewer.update(app, |viewer, _| viewer.last_save_dir = Some(gone.clone()));
+        });
+
+        let seen = Rc::new(std::cell::RefCell::new(None));
+        let recorded = seen.clone();
+        cx.update(|_, app| {
+            viewer.update(app, |viewer, cx| viewer.save_body(cx));
+        });
+        cx.simulate_new_path_selection(move |directory| {
+            *recorded.borrow_mut() = Some(directory.to_path_buf());
+            None
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            seen.borrow().clone(),
+            Some(root.path().to_path_buf()),
+            "a deleted save directory falls back to its nearest existing parent"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_explorer_select_argument_quotes_only_the_path() {
+        assert_eq!(
+            explorer_select_argument(Path::new(r"C:\Users\me\Downloads\response (1).png")),
+            r#"/select,"C:\Users\me\Downloads\response (1).png""#,
+            "a space in the file name must not make Explorer drop the switch"
+        );
+        assert_eq!(
+            explorer_select_argument(Path::new(r"C:\Users\me\Downloads\response.png")),
+            r#"/select,"C:\Users\me\Downloads\response.png""#,
+            "a plain file name is quoted the same way"
+        );
+    }
+
+    #[gpui::test]
+    async fn revealing_a_deleted_file_reports_it_instead_of_opening_a_folder(
+        cx: &mut TestAppContext,
+    ) {
+        let (viewer, cx) = viewer_window(cx);
+        let root = tempfile::tempdir().expect("temp directory");
+        let gone = root.path().join("plot.png");
+        let bytes = [0x89, b'P', b'N', b'G'];
+        show_with_headers(&viewer, cx, png_headers(), &bytes, false);
+
+        cx.update(|_, app| {
+            viewer.update(app, |viewer, cx| viewer.reveal_saved_file(&gone, cx));
+        });
+
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).save_feedback()),
+            Some(SaveFeedback::Missing { path: gone })
+        );
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("response-save-missing").is_some(),
+            "the row tells the user the saved file is gone"
         );
     }
 

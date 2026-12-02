@@ -566,6 +566,7 @@ message_table! {
     ResponseBodySaved => "Saved to {}" / "已保存到 {}",
     ResponseBodySavedPartial => "Saved the retained prefix to {}; the response was truncated." / "已保存保留的前缀到 {}；响应已被截断。",
     ResponseBodySaveFailed => "Could not save to {}: {}" / "无法保存到 {}：{}",
+    ResponseBodyFileMissing => "The saved file no longer exists: {}" / "保存的文件已不存在：{}",
 
     // The request editor's dialogs and validation.
     CookiesSummarySent => "{} stored · {} sent with this request" / "已存储 {} · 本请求将发送 {}",
