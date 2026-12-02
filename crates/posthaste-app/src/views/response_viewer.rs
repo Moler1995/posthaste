@@ -19,11 +19,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, DragMoveEvent, Entity,
-    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding,
-    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, Rgba, ScrollHandle, ScrollStrategy, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, Task, UniformListScrollHandle, WeakEntity,
-    Window, actions, div, point, px, uniform_list,
+    FocusHandle, InteractiveElement, IntoElement, KeyBinding, ListHorizontalSizingBehavior,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, Rgba, ScrollHandle, ScrollStrategy, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, Task, UniformListScrollHandle, WeakEntity, Window, actions,
+    div, point, px, uniform_list,
 };
 use posthaste_core::binary::{
     BinaryMeta, SNIFF_LIMIT as BINARY_SNIFF_LIMIT, attachment_name, classify, declared_binary,
@@ -54,7 +54,7 @@ use super::ui::{EmptyStateScale, empty_state};
 use crate::history::format_timestamp_ms;
 use crate::i18n::{self, Key, MessageKey, counted};
 use crate::metrics::{
-    TypeRole, TypeStyle as _, editor_font_size, layout, mono_font, radius, resolve_type_role,
+    TypeRole, TypeStyle as _, editor_font_size, layout, radius, resolve_type_role, role_font,
     space, type_role,
 };
 use crate::theme;
@@ -193,7 +193,7 @@ struct VScrollDragState {
 /// the line-number gutter, divided by the code font's advance, floored at one.
 fn wrap_columns(window: &mut Window, width: Pixels, line_count: usize) -> usize {
     let gutter = gutter_width(window, line_count);
-    let font = gpui::font(mono_font());
+    let font = role_font(type_role::CODE);
     let font_id = window.text_system().resolve_font(&font);
     let advance = window
         .text_system()
@@ -1118,6 +1118,7 @@ impl ResponseViewer {
             move |cx| {
                 let cancel_weak = weak.clone();
                 TextInput::new("", i18n::t(Key::SearchKeysPlaceholder), cx)
+                    .with_text_role(type_role::FIELD)
                     .on_change(move |text, _, cx| {
                         if let Some(viewer) = weak.upgrade() {
                             viewer.update(cx, |viewer, cx| viewer.set_search(text, cx));
@@ -1137,6 +1138,7 @@ impl ResponseViewer {
                 let submit_weak = weak.clone();
                 let back_weak = weak.clone();
                 TextInput::new("", i18n::t(Key::SearchBodyPlaceholder), cx)
+                    .with_text_role(type_role::FIELD)
                     .on_change(move |text, _, cx| {
                         if let Some(viewer) = change_weak.upgrade() {
                             viewer.update(cx, |viewer, cx| viewer.set_body_query(text, cx));
@@ -4366,7 +4368,7 @@ fn tree_row(
         .flex()
         .items_center()
         .gap_1()
-        .h(px(22.))
+        .h(type_role::BODY.line_height())
         .px(space::S4)
         .rounded(radius::ROW)
         .pl(px(
@@ -4879,7 +4881,6 @@ pub(crate) fn cookie_group_header(domain: &str, count: usize) -> AnyElement {
         .child(
             div()
                 .flex_none()
-                .font_weight(FontWeight::NORMAL)
                 .text_color(theme::text::tertiary())
                 .child(count),
         )
@@ -7775,8 +7776,8 @@ mod tests {
                 .debug_bounds(selector)
                 .unwrap_or_else(|| panic!("missing {selector}"));
             assert!(
-                bounds.size.height < px(22.),
-                "{selector} must fit the 22 px row"
+                bounds.size.height < type_role::BODY.line_height(),
+                "{selector} must fit inside the tree row's body line height"
             );
             assert!(
                 bounds.top() >= row.top() && bounds.bottom() <= row.bottom(),

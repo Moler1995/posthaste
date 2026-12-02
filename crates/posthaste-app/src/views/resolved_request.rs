@@ -363,7 +363,7 @@ fn section(title: Key, body: impl IntoElement) -> AnyElement {
         .child(
             div()
                 .text_role(type_role::SECTION)
-                .text_color(theme::text::tertiary())
+                .text_color(theme::text::secondary())
                 .child(i18n::t(title)),
         )
         .child(body)

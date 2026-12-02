@@ -20,7 +20,7 @@ use gpui::{
 use posthaste_core::variables::VariableCatalog;
 
 use crate::i18n::{self, Key};
-use crate::metrics::{TypeStyle as _, layout, type_role};
+use crate::metrics::{TypeRole, TypeStyle as _, layout, type_role};
 use crate::theme;
 use crate::views::context_menu::{self, ContextMenuItem, ContextMenuState};
 use crate::views::text_area::Syntax;
@@ -186,6 +186,9 @@ pub struct TextInput {
     accent: Rgba,
     /// Whether this field paints its own resting fill and focus outline.
     chrome: FieldChrome,
+    /// The typographic role the field's text is drawn in. Fields hold
+    /// code-bearing values by default; names and search opt into `FIELD`.
+    text_role: TypeRole,
     on_submit: Option<SubmitHandler>,
     /// Shift+Enter, for fields that step through results in two directions.
     on_submit_back: Option<SubmitHandler>,
@@ -233,6 +236,7 @@ impl TextInput {
             drag: None,
             accent: theme::accent::base(),
             chrome: FieldChrome::Standalone,
+            text_role: type_role::CODE,
             on_submit: None,
             on_submit_back: None,
             on_cancel: None,
@@ -268,6 +272,14 @@ impl TextInput {
     /// and need no callback.
     pub(crate) fn on_overlay_change(mut self, handler: impl Fn(&mut App) + 'static) -> Self {
         self.on_overlay_change = Some(Rc::new(handler));
+        self
+    }
+
+    /// Sets the typographic role the field's text is drawn in. The default is
+    /// `CODE`, which keeps technical values in the code family; names, search,
+    /// and numbers use `FIELD` and the interface family.
+    pub(crate) fn with_text_role(mut self, role: TypeRole) -> Self {
+        self.text_role = role;
         self
     }
 
@@ -1814,7 +1826,7 @@ impl Render for TextInput {
             .on_hover(cx.listener(Self::on_pointer_hover))
             .px(if flat { layout::COLUMN_INSET } else { px(6.) })
             .py(px(3.))
-            .text_role(type_role::CODE)
+            .text_role(self.text_role)
             .child(TextElement { input: cx.entity() })
             .children(assist_overlay)
             .children(menu_overlay)
@@ -1861,6 +1873,32 @@ mod tests {
             assert_eq!(standalone.read(app).chrome(), FieldChrome::Standalone);
             assert_eq!(flat.read(app).chrome(), FieldChrome::Flat);
         });
+    }
+
+    #[gpui::test]
+    async fn a_text_input_defaults_to_the_code_role_and_opts_into_field(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (code, cx) = cx.add_window_view(|_, cx| TextInput::new("", "URL", cx));
+        let (field, cx) = cx.add_window_view(|_, cx| {
+            TextInput::new("", "Name", cx).with_text_role(type_role::FIELD)
+        });
+        cx.update(|_, app| {
+            assert_eq!(code.read(app).text_role, type_role::CODE);
+            assert_eq!(field.read(app).text_role, type_role::FIELD);
+        });
+    }
+
+    #[test]
+    fn the_field_role_draws_in_the_interface_family() {
+        let face = crate::metrics::role_font(type_role::FIELD);
+        assert_eq!(face.family.to_string(), crate::metrics::ui_font());
+
+        let field = crate::metrics::resolve_type_role(type_role::FIELD);
+        assert_eq!(field.size(), px(14.));
+        assert_eq!(field.line_height(), px(22.));
+        assert_eq!(field.weight(), gpui::FontWeight::NORMAL);
+        assert!(!field.is_mono());
     }
 
     #[gpui::test]

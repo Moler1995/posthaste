@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle,
     InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, ParentElement,
     Pixels, Point, Render, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     WeakEntity, Window, actions, div, point, px, svg,
@@ -632,6 +632,7 @@ impl RequestEditor {
         let weak = cx.weak_entity();
         cx.new(|cx| {
             TextInput::new("", "30000", cx)
+                .with_text_role(type_role::FIELD)
                 .with_accent(accent)
                 .on_change(move |text, window, cx| {
                     if loading.get() {

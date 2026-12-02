@@ -6,10 +6,10 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Div, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyBinding, ListSizingBehavior, MouseButton, ParentElement,
-    Pixels, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    actions, div, img, list, px, svg, uniform_list,
+    AnyElement, App, AppContext as _, ClickEvent, Div, Entity, FocusHandle, InteractiveElement,
+    IntoElement, KeyBinding, ListSizingBehavior, MouseButton, ParentElement, Pixels,
+    ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, actions,
+    div, img, list, px, svg, uniform_list,
 };
 
 use posthaste_core::history::{HistoryEntry, HistoryId};
@@ -1444,8 +1444,8 @@ fn history_delete_button(
         .flex()
         .items_center()
         .justify_center()
-        .w(px(18.))
-        .h(px(18.))
+        .w(type_role::MICRO.line_height())
+        .h(type_role::MICRO.line_height())
         .rounded(radius::ROW)
         .cursor_pointer()
         .text_role(type_role::MICRO)
@@ -1843,8 +1843,7 @@ fn curl_import_panel(
             })
             .child(
                 div()
-                    .text_role(type_role::CONTROL)
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_role(type_role::ACTION)
                     .text_color(theme::text::primary())
                     .child(i18n::t(Key::SidebarFromCurl)),
             )

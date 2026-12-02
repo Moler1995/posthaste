@@ -12,7 +12,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, BoxShadow, ClickEvent, Context, Div, FocusHandle, FontWeight,
+    AnyElement, App, AppContext as _, BoxShadow, ClickEvent, Context, Div, FocusHandle,
     InteractiveElement, IntoElement, ParentElement, Pixels, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, TextAlign, Window, div, point, px, relative, svg,
 };
@@ -591,9 +591,11 @@ impl EmptyStateScale {
     }
 
     fn title_role(self) -> crate::metrics::TypeRole {
+        // A table empty state heads its region just as a pane one does, so
+        // both scales take the pane title role and the builder needs no
+        // weight override.
         match self {
-            Self::Pane => type_role::PANE_TITLE,
-            Self::Table => type_role::META,
+            Self::Pane | Self::Table => type_role::PANE_TITLE,
         }
     }
 
@@ -692,7 +694,6 @@ impl EmptyState {
         self.root = self.root.child(
             div()
                 .text_role(scale.title_role())
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(scale.title_color())
                 .child(title.into()),
         );
@@ -972,7 +973,6 @@ pub(crate) fn meta_count(count: usize) -> Div {
         .child(
             div()
                 .text_role(type_role::MICRO)
-                .font_weight(FontWeight::NORMAL)
                 .text_color(theme::text::tertiary())
                 .child(count.to_string()),
         )

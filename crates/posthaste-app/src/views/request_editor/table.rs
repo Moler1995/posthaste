@@ -812,7 +812,7 @@ fn table_header(kind: RowKind) -> gpui::Div {
 fn auto_header_tag() -> gpui::Div {
     div()
         .flex_none()
-        .h(px(16.))
+        .h(type_role::MICRO.line_height())
         .px(space::S4)
         .flex()
         .items_center()

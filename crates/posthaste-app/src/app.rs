@@ -1584,6 +1584,7 @@ fn number_input(
     let blur_shell = shell;
     cx.new(move |cx| {
         TextInput::new(value, "0", cx)
+            .with_text_role(metrics::type_role::FIELD)
             .with_accent(accent)
             // A settings number is a form control, not a text surface: a
             // right-click has no editing menu to offer.
@@ -3210,6 +3211,7 @@ impl AppState {
         let weak_overlay = widgets.shell.clone();
         let input = cx.new(|cx| {
             TextInput::new("", i18n::t(Key::PlaceholderWorkspaceName), cx)
+                .with_text_role(metrics::type_role::FIELD)
                 // The dialog is a deferred layer; the shell paints the field's
                 // menu above it so the menu is not a deferred element inside
                 // the dialog's own deferred prepaint.
@@ -4592,6 +4594,7 @@ impl AppState {
                     i18n::t(Key::PlaceholderCollectionName),
                     cx,
                 )
+                .with_text_role(metrics::type_role::FIELD)
                 .on_cancel(move |window, cx| {
                     if let Some(shell) = shell.upgrade() {
                         shell.update(cx, |shell, cx| {
@@ -4604,15 +4607,15 @@ impl AppState {
         if widgets.curl_import_request_name.is_none() {
             let shell = widgets.shell.clone();
             widgets.curl_import_request_name = Some(cx.new(move |cx| {
-                TextInput::new("", i18n::t(Key::PlaceholderCurlRequestName), cx).on_cancel(
-                    move |window, cx| {
+                TextInput::new("", i18n::t(Key::PlaceholderCurlRequestName), cx)
+                    .with_text_role(metrics::type_role::FIELD)
+                    .on_cancel(move |window, cx| {
                         if let Some(shell) = shell.upgrade() {
                             shell.update(cx, |shell, cx| {
                                 shell.close_curl_import_and_focus_editor(window, cx);
                             });
                         }
-                    },
-                )
+                    })
             }));
         }
         if widgets.curl_import_text.is_none() {
@@ -6371,6 +6374,7 @@ impl AppState {
             let cancel_shell = shell.clone();
             let overlay_shell = shell.clone();
             TextInput::new(name, i18n::t(Key::PlaceholderRequestName), cx)
+                .with_text_role(metrics::type_role::FIELD)
                 .with_accent(accent)
                 // The dialog is a deferred layer; the shell paints the field's
                 // menu above it so the menu is not a deferred element inside
@@ -6599,6 +6603,7 @@ impl AppState {
             let overlay_shell = shell.clone();
             let cancel_shell = shell;
             TextInput::new(name, i18n::t(Key::PlaceholderName), cx)
+                .with_text_role(metrics::type_role::FIELD)
                 .with_accent(accent)
                 // The dialog is a deferred layer; the shell paints the field's
                 // menu above it so the menu is not a deferred element inside
@@ -7495,6 +7500,7 @@ impl AppState {
             let cancel_shell = shell.clone();
             let blur_shell = shell.clone();
             TextInput::new(current_name, i18n::t(Key::PlaceholderName), cx)
+                .with_text_role(metrics::type_role::FIELD)
                 .on_submit(move |text, window, cx| {
                     if let Some(shell) = submit_shell.upgrade() {
                         shell.update(cx, |shell, cx| {

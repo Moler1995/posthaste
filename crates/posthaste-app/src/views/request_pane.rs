@@ -2,9 +2,9 @@
 //! Cancel command.
 
 use gpui::{
-    AnyElement, App, AppContext as _, Entity, FontWeight, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
-    Window, actions, div, px, svg,
+    AnyElement, App, AppContext as _, Entity, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, actions,
+    div, px, svg,
 };
 use posthaste_core::model::{FolderId, HttpMethod, RequestProtocol};
 
@@ -1102,7 +1102,7 @@ fn command_bar(
             .debug_selector(|| "send-button".to_owned())
             .flex_none()
             .w(layout::SEND)
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_role(type_role::ACTION)
             .on_click(move |_, _, cx| {
                 state.update(cx, |state, cx| {
                     state.toggle_send(cx);

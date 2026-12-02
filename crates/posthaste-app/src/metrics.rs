@@ -328,16 +328,27 @@ pub mod type_role {
     /// Persistent pane-region label.
     pub const PANE_TITLE: TypeRole = TypeRole::new(16., 24., FontWeight::SEMIBOLD, false);
     /// `Headers`, `Body`, `History` — sentence-case copy at the call site.
-    pub const SECTION: TypeRole = TypeRole::new(12., 18., FontWeight::SEMIBOLD, false);
-    /// Default UI text.
-    pub const BODY: TypeRole = TypeRole::new(14., 22., FontWeight::NORMAL, false);
+    pub const SECTION: TypeRole = TypeRole::new(13., 20., FontWeight::SEMIBOLD, false);
+    /// Default UI text, with the 1.64 line height wrapped prose needs.
+    pub const BODY: TypeRole = TypeRole::new(14., 23., FontWeight::NORMAL, false);
+    /// Body copy that must stand out from the prose around it, such as an
+    /// emphasized value. The only 600 body label.
+    pub const BODY_STRONG: TypeRole = TypeRole::new(14., 23., FontWeight::SEMIBOLD, false);
+    /// A text field's value in the interface family. Its 22 px line height plus
+    /// the control's vertical padding keeps the standard 32 px control height,
+    /// one pixel below `BODY` so a single-line field never outgrows its shell.
+    pub const FIELD: TypeRole = TypeRole::new(14., 22., FontWeight::NORMAL, false);
     /// Duration, size, timestamps, hints.
-    pub const META: TypeRole = TypeRole::new(13., 18., FontWeight::NORMAL, false);
+    pub const META: TypeRole = TypeRole::new(13., 20., FontWeight::NORMAL, false);
     /// Badges and shortcut hints. The weight is the body weight: the many small
     /// labels (tab captions, hints, counters) carried semibold and made a dense
     /// row read heavier than its hierarchy needed, so only the section eyebrows
-    /// above them stay semibold.
-    pub const MICRO: TypeRole = TypeRole::new(12., 16., FontWeight::NORMAL, false);
+    /// above them stay semibold. The 1.5 line height keeps wrapped Chinese from
+    /// touching its neighbours.
+    pub const MICRO: TypeRole = TypeRole::new(12., 18., FontWeight::NORMAL, false);
+    /// A small label that must stand out inside micro copy, such as a matched
+    /// variable name. The only 600 micro label.
+    pub const MICRO_STRONG: TypeRole = TypeRole::new(12., 18., FontWeight::SEMIBOLD, false);
     /// URLs, JSON, and bodies.
     pub const CODE: TypeRole = TypeRole::new(14., 22., FontWeight::NORMAL, true);
     /// Header table and history rows.
@@ -345,7 +356,10 @@ pub mod type_role {
     /// Button and tab labels. Same weight as body text: the control geometry
     /// (fill, border, hover wash) already sets them apart, and semibold labels
     /// made every action read as a heading.
-    pub const CONTROL: TypeRole = TypeRole::new(13., 18., FontWeight::NORMAL, false);
+    pub const CONTROL: TypeRole = TypeRole::new(13., 20., FontWeight::NORMAL, false);
+    /// The one filled primary action on a surface, such as Send. The only 600
+    /// control label.
+    pub const ACTION: TypeRole = TypeRole::new(13., 20., FontWeight::SEMIBOLD, false);
     /// A lone glyph in an icon-sized control (`+`). A symbol has no lowercase
     /// body to carry it, so it sits a step above body text and keeps the
     /// semibold weight the other controls use.
@@ -596,48 +610,56 @@ mod tests {
     use super::*;
     use gpui::px;
 
+    fn assert_role(role: TypeRole, size: f32, line_height: f32, weight: FontWeight, mono: bool) {
+        assert_eq!(role.size(), px(size), "size");
+        assert_eq!(role.line_height(), px(line_height), "line height");
+        assert_eq!(role.weight(), weight, "weight");
+        assert_eq!(role.is_mono(), mono, "family kind");
+    }
+
     #[test]
     fn type_roles_match_the_documented_scale() {
-        assert_eq!(type_role::DISPLAY.size(), px(20.));
-        assert_eq!(type_role::DISPLAY.line_height(), px(28.));
-        assert_eq!(type_role::DISPLAY.weight(), FontWeight::SEMIBOLD);
-        assert!(!type_role::DISPLAY.is_mono());
+        assert_role(type_role::DISPLAY, 20., 28., FontWeight::SEMIBOLD, false);
+        assert_role(type_role::PANE_TITLE, 16., 24., FontWeight::SEMIBOLD, false);
+        assert_role(type_role::SECTION, 13., 20., FontWeight::SEMIBOLD, false);
+        assert_role(type_role::BODY, 14., 23., FontWeight::NORMAL, false);
+        assert_role(
+            type_role::BODY_STRONG,
+            14.,
+            23.,
+            FontWeight::SEMIBOLD,
+            false,
+        );
+        assert_role(type_role::FIELD, 14., 22., FontWeight::NORMAL, false);
+        assert_role(type_role::META, 13., 20., FontWeight::NORMAL, false);
+        assert_role(type_role::MICRO, 12., 18., FontWeight::NORMAL, false);
+        assert_role(
+            type_role::MICRO_STRONG,
+            12.,
+            18.,
+            FontWeight::SEMIBOLD,
+            false,
+        );
+        assert_role(type_role::CODE, 14., 22., FontWeight::NORMAL, true);
+        assert_role(type_role::CODE_COMPACT, 13., 20., FontWeight::NORMAL, true);
+        assert_role(type_role::CONTROL, 13., 20., FontWeight::NORMAL, false);
+        assert_role(type_role::ACTION, 13., 20., FontWeight::SEMIBOLD, false);
+        assert_role(type_role::GLYPH, 18., 18., FontWeight::SEMIBOLD, false);
+    }
 
-        assert_eq!(type_role::PANE_TITLE.size(), px(16.));
-        assert_eq!(type_role::PANE_TITLE.line_height(), px(24.));
-        assert_eq!(type_role::PANE_TITLE.weight(), FontWeight::SEMIBOLD);
+    #[test]
+    fn role_collisions_are_documented_not_accidental() {
+        // A role is a semantic slot, not a unique metric tuple. `SECTION` and
+        // `ACTION` are both 13/20/600, and `CONTROL` and `META` are both
+        // 13/20/400. The hierarchy is carried by the set of roles in a region,
+        // not by every pair being visually distinct, so a future edit must not
+        // "fix" these collisions by accident.
+        assert_eq!(type_role::SECTION, type_role::ACTION);
+        assert_eq!(type_role::CONTROL, type_role::META);
 
-        assert_eq!(type_role::SECTION.size(), px(12.));
-        assert_eq!(type_role::SECTION.line_height(), px(18.));
-        assert_eq!(type_role::SECTION.weight(), FontWeight::SEMIBOLD);
-
-        assert_eq!(type_role::BODY.size(), px(14.));
-        assert_eq!(type_role::BODY.line_height(), px(22.));
-
-        assert_eq!(type_role::META.size(), px(13.));
-        assert_eq!(type_role::META.line_height(), px(18.));
-
-        assert_eq!(type_role::MICRO.size(), px(12.));
-        assert_eq!(type_role::MICRO.line_height(), px(16.));
-        assert_eq!(type_role::MICRO.weight(), FontWeight::NORMAL);
-
-        assert_eq!(type_role::CODE.size(), px(14.));
-        assert_eq!(type_role::CODE.line_height(), px(22.));
-        assert!(type_role::CODE.is_mono());
-
-        assert_eq!(type_role::CODE_COMPACT.size(), px(13.));
-        assert_eq!(type_role::CODE_COMPACT.line_height(), px(20.));
-        assert!(type_role::CODE_COMPACT.is_mono());
-
-        assert_eq!(type_role::CONTROL.size(), px(13.));
-        assert_eq!(type_role::CONTROL.line_height(), px(18.));
-        assert_eq!(type_role::CONTROL.weight(), FontWeight::NORMAL);
-        assert!(!type_role::CONTROL.is_mono());
-
-        assert_eq!(type_role::GLYPH.size(), px(18.));
-        assert_eq!(type_role::GLYPH.line_height(), px(18.));
-        assert_eq!(type_role::GLYPH.weight(), FontWeight::SEMIBOLD);
-        assert!(!type_role::GLYPH.is_mono());
+        // The two collisions still read differently: a section label is
+        // heavier than the metadata under it.
+        assert_ne!(type_role::SECTION.weight(), type_role::META.weight());
     }
 
     #[test]
@@ -665,9 +687,13 @@ mod tests {
                 type_role::PANE_TITLE,
                 type_role::SECTION,
                 type_role::BODY,
+                type_role::BODY_STRONG,
+                type_role::FIELD,
                 type_role::META,
                 type_role::MICRO,
+                type_role::MICRO_STRONG,
                 type_role::CONTROL,
+                type_role::ACTION,
                 type_role::GLYPH,
             ] {
                 assert_eq!(
@@ -696,11 +722,15 @@ mod tests {
             type_role::PANE_TITLE,
             type_role::SECTION,
             type_role::BODY,
+            type_role::BODY_STRONG,
+            type_role::FIELD,
             type_role::META,
             type_role::MICRO,
+            type_role::MICRO_STRONG,
             type_role::CODE,
             type_role::CODE_COMPACT,
             type_role::CONTROL,
+            type_role::ACTION,
             type_role::GLYPH,
         ] {
             assert!(
@@ -713,12 +743,17 @@ mod tests {
 
     #[test]
     fn body_line_height_is_at_least_1_4_times_the_size() {
-        assert!(
-            f32::from(type_role::BODY.line_height()) >= f32::from(type_role::BODY.size()) * 1.4
-        );
-        assert!(
-            f32::from(type_role::CODE.line_height()) >= f32::from(type_role::CODE.size()) * 1.4
-        );
+        for role in [
+            type_role::BODY,
+            type_role::BODY_STRONG,
+            type_role::FIELD,
+            type_role::CODE,
+        ] {
+            assert!(
+                f32::from(role.line_height()) >= f32::from(role.size()) * 1.4,
+                "a body role's line height keeps wrapped text readable"
+            );
+        }
     }
 
     fn names(values: &[&str]) -> Vec<String> {
@@ -921,5 +956,153 @@ mod tests {
             modal::NARROW < modal::STANDARD && modal::STANDARD < modal::WIDE,
             "the three dialog widths must be distinct steps"
         );
+    }
+
+    /// Guards the "views name a role, never a type literal" rule. The scale
+    /// lives in this module, so a size, line height, family, weight, or
+    /// constructed face under `src/views` is a regression. The offending
+    /// `file:line: form` is named so the fix is one edit away.
+    #[test]
+    fn views_style_text_only_through_roles() {
+        fn scan(dir: &std::path::Path, offenders: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("views directory is readable") {
+                let path = entry.expect("directory entry is readable").path();
+                if path.is_dir() {
+                    scan(&path, offenders);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let source = std::fs::read_to_string(&path).expect("view source is readable");
+                    let production = production_source(&source);
+                    for (index, line) in production.lines().enumerate() {
+                        if let Some(form) = typography_literal(line) {
+                            offenders.push(format!("{}:{}: {form}", path.display(), index + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        assert!(views.is_dir(), "the views source directory exists");
+        let mut offenders = Vec::new();
+        scan(&views, &mut offenders);
+        assert!(
+            offenders.is_empty(),
+            "views must use type roles instead of type literals: {offenders:#?}"
+        );
+    }
+
+    /// Drops a file's test module, so type literals in tests are not scanned.
+    /// Test modules sit last and start at column zero. A Windows checkout
+    /// stores the sources with CRLF, so line endings are normalized first.
+    fn production_source(source: &str) -> String {
+        let normalized = source.replace("\r\n", "\n");
+        normalized
+            .split("#[cfg(test)]\nmod ")
+            .next()
+            .unwrap_or(&normalized)
+            .to_owned()
+    }
+
+    /// Names the first view-local typography literal on `line`, or `None` when
+    /// the line only reads roles. Role reads arrive with an empty argument list
+    /// (`role.line_height()`, `style.font()`), which every rule allows.
+    fn typography_literal(line: &str) -> Option<&'static str> {
+        fn argument<'a>(line: &'a str, call: &str) -> Option<&'a str> {
+            let start = line.find(call)? + call.len();
+            Some(&line[start..])
+        }
+        fn closes_immediately(rest: &str) -> bool {
+            rest.trim_start().starts_with(')')
+        }
+
+        if let Some(rest) = argument(line, ".font_family(")
+            && rest.contains('"')
+            && !closes_immediately(rest)
+        {
+            return Some(".font_family(");
+        }
+        if let Some(rest) = argument(line, ".text_size(") {
+            let value = rest.split(')').next().unwrap_or(rest);
+            if value.contains("px(") || value.contains("Pixels") {
+                return Some(".text_size(");
+            }
+        }
+        if let Some(rest) = argument(line, ".line_height(") {
+            let value = rest.split(')').next().unwrap_or(rest);
+            if value.chars().any(|character| character.is_ascii_digit()) {
+                return Some(".line_height(");
+            }
+        }
+        if line.contains(".font_weight(") {
+            return Some(".font_weight(");
+        }
+        for (index, _) in line.match_indices("font(") {
+            // A family helper such as `role_font(` or `ui_font(` is not a
+            // face constructor, so only a token boundary starts one.
+            let starts_token = line[..index]
+                .chars()
+                .next_back()
+                .is_none_or(|before| !before.is_alphanumeric() && before != '_');
+            if !starts_token {
+                continue;
+            }
+            if !closes_immediately(&line[index + "font(".len()..]) {
+                return Some("font(");
+            }
+        }
+        if line
+            .match_indices("Font {")
+            .any(|(index, _)| !line[..index].trim_end().ends_with("->"))
+        {
+            return Some("Font {");
+        }
+        None
+    }
+
+    #[test]
+    fn the_typography_guard_accepts_roles_and_rejects_literals() {
+        for allowed in [
+            "div().text_role(type_role::BODY)",
+            ".h(type_role::MICRO.line_height())",
+            ".h(resolve_type_role(type_role::CODE).line_height())",
+            "let font = role_font(type_role::CODE);",
+            "font: style.font(),",
+            "let face = window.text_style().font().clone();",
+            ".text_size(role.size())",
+            "fn code_font() -> Font {",
+        ] {
+            assert_eq!(typography_literal(allowed), None, "{allowed} is allowed");
+        }
+
+        for (rejected, form) in [
+            (".font_family(\"Segoe UI\")", ".font_family("),
+            (".text_size(px(14.))", ".text_size("),
+            (".text_size(Pixels::from(14.))", ".text_size("),
+            (".line_height(px(22.))", ".line_height("),
+            (".line_height(1.5)", ".line_height("),
+            (".font_weight(FontWeight::SEMIBOLD)", ".font_weight("),
+            (".font(gpui::font(\"mono\"))", "font("),
+            ("let face = gpui::font(mono_font());", "font("),
+            ("let face = Font { family: family.clone() };", "Font {"),
+        ] {
+            assert_eq!(
+                typography_literal(rejected),
+                Some(form),
+                "{rejected} is rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn the_guard_scans_production_code_only() {
+        let source = "fn paint() -> Font {\n    role_font(type_role::CODE)\n}\n\
+                      #[cfg(test)]\nmod tests {\n    \
+                      let face = gpui::font(\"mono\");\n}\n";
+        let production = "fn paint() -> Font {\n    role_font(type_role::CODE)\n}\n";
+        assert_eq!(production_source(source), production);
+
+        // A Windows checkout stores the sources with CRLF.
+        let crlf = source.replace('\n', "\r\n");
+        assert_eq!(production_source(&crlf), production);
     }
 }

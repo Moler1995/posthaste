@@ -20,7 +20,7 @@ use posthaste_core::variables::{VariableCatalog, VariableScope, open_placeholder
 use super::TextInput;
 use crate::i18n::{self, Key};
 use crate::metrics::{
-    TypeStyle as _, layout, mono_font, radius, resolve_type_role, space, type_role,
+    TypeStyle as _, layout, radius, resolve_type_role, role_font, space, type_role,
 };
 use crate::theme;
 use crate::views::ui;
@@ -752,7 +752,7 @@ fn value_index_for_x(text: &str, x: Pixels, window: &Window) -> usize {
 
 /// Shapes the value line in the card's face, for measuring positions in it.
 fn shape_value(text: &str, window: &Window) -> ShapedLine {
-    let font = gpui::font(mono_font());
+    let font = role_font(type_role::CODE_COMPACT);
     window.text_system().shape_line(
         SharedString::from(text.to_owned()),
         resolve_type_role(type_role::CODE_COMPACT).size(),
@@ -974,8 +974,7 @@ pub(crate) fn hover_card(
                             .flex_1()
                             .min_w(px(0.))
                             .text_ellipsis()
-                            .text_role(type_role::MICRO)
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_role(type_role::MICRO_STRONG)
                             .text_color(name_color)
                             .child(hover.name.clone()),
                     )
@@ -1027,8 +1026,7 @@ pub(crate) fn assignment_card(
         .child(
             div()
                 .debug_selector(|| "variable-assignment-name".to_owned())
-                .text_role(type_role::BODY)
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_role(type_role::BODY_STRONG)
                 .text_color(roles.ink_primary())
                 .child(assignment.name.clone()),
         )

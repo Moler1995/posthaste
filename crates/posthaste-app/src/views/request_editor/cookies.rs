@@ -993,7 +993,6 @@ fn cookie_group_header(domain: &str, count: usize) -> gpui::AnyElement {
         .child(
             div()
                 .flex_none()
-                .font_weight(FontWeight::NORMAL)
                 .text_color(theme::text::tertiary())
                 .child(count),
         )

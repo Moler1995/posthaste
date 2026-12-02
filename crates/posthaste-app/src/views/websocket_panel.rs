@@ -1218,7 +1218,7 @@ fn pane_header(phase: &WsPhase, accent: gpui::Rgba, counts: WsCounts) -> AnyElem
         .child(
             div()
                 .text_role(type_role::SECTION)
-                .text_color(theme::text::tertiary())
+                .text_color(theme::text::secondary())
                 .child(i18n::t(Key::WsSectionLabel)),
         )
         .child(

@@ -21,7 +21,7 @@ use gpui::{
 use posthaste_core::variables::VariableCatalog;
 
 use crate::i18n::{self, Key};
-use crate::metrics::{TypeStyle as _, mono_font, resolve_type_role, space, type_role};
+use crate::metrics::{TypeStyle as _, resolve_type_role, role_font, space, type_role};
 use crate::theme;
 use crate::views::context_menu::{self, ContextMenuItem, ContextMenuState};
 use crate::views::scrollbar::{ScrollbarAxis, ScrollbarSpec, scrollbar, scrollbar_thumb};
@@ -1382,7 +1382,7 @@ impl TextArea {
 /// off screen.
 fn line_number_gutter(window: &mut Window, line_count: usize) -> Pixels {
     let digits = line_count.max(1).to_string().len().min(6);
-    let font = gpui::font(mono_font());
+    let font = role_font(type_role::CODE);
     let font_id = window.text_system().resolve_font(&font);
     let advance = window
         .text_system()

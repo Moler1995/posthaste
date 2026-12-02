@@ -18,6 +18,7 @@ use posthaste_core::model::{FolderId, RequestId};
 use posthaste_core::preferences::Preferences;
 
 use crate::app::{AppState, NumberSetting, PendingClose, SaveDestination, SettingsNumbers, TabId};
+use crate::metrics::type_role;
 use crate::overlay::{Layer, OverlayHost, OverlayKind};
 use crate::theme;
 use crate::views::AppShell;
@@ -254,13 +255,13 @@ impl ShellWidgets {
 
         let weak_state = state.downgrade();
         let sidebar_search = cx.new(move |cx| {
-            TextInput::new("", crate::i18n::t(crate::i18n::Key::PlaceholderSearch), cx).on_change(
-                move |text, _window, cx| {
+            TextInput::new("", crate::i18n::t(crate::i18n::Key::PlaceholderSearch), cx)
+                .with_text_role(type_role::FIELD)
+                .on_change(move |text, _window, cx| {
                     if let Some(state) = weak_state.upgrade() {
                         state.update(cx, |state, cx| state.set_sidebar_filter(text, cx));
                     }
-                },
-            )
+                })
         });
 
         // Deleting the last variable leaves nowhere in the table to type, so

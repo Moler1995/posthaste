@@ -944,7 +944,7 @@ fn close_control(shell: Entity<AppShell>, id: TabId) -> AnyElement {
         .items_center()
         .justify_center()
         .w(px(14.))
-        .h(px(14.))
+        .h(type_role::MICRO.line_height())
         .rounded(radius::ROW)
         .cursor_pointer()
         .text_role(type_role::MICRO)
