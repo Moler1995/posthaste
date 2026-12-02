@@ -25,7 +25,7 @@ pub enum TokenKind {
 /// Lexical state carried from one display row to the next.
 ///
 /// A display row can begin inside a string that an earlier row opened, either
-/// because a physical line was split at [`super::code_lines::MAX_DISPLAY_CHARS`]
+/// because a physical line was split at [`super::code_lines::MAX_DISPLAY_COLUMNS`]
 /// or because a streamed body arrived in pieces. The escape flag says whether
 /// the character before the row is a backslash escaping the row's first
 /// character.

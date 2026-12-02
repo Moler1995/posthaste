@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext as _, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, AppContext as _, Entity, InteractiveElement, IntoElement, ParentElement, Pixels,
+    StatefulInteractiveElement, Styled, TextAlign, div, px,
 };
 use posthaste_core::binary::{BinaryMeta, SNIFF_LIMIT as BINARY_SNIFF_LIMIT, classify};
 use posthaste_core::history::{HistoryEntry, HistoryId, HistoryOutcome, StoredResponse};
@@ -476,6 +476,7 @@ fn response_header(view: &ResponseView, roles: theme::AccentRoles) -> AnyElement
                             MessageKey::WsTrafficSummary,
                             &[&frames_sent, &bytes_sent, &frames_received, &bytes_received],
                         ),
+                        layout::READOUT_FRAMES,
                     ))
                 }
                 HistoryOutcomeView::Failed { .. } => meta.child(header_text(
@@ -532,11 +533,13 @@ fn completed_meta(status: &str, duration: Duration, size: usize) -> Vec<AnyEleme
             "response-duration",
             format_duration(duration),
             format_duration_exact(duration),
+            layout::READOUT_DURATION,
         ),
         readout(
             "response-size",
             format_bytes(size),
             format_bytes_exact(size),
+            layout::READOUT_SIZE,
         ),
     ]
 }
@@ -561,18 +564,23 @@ fn streaming_meta(status: &str, received: usize) -> Vec<AnyElement> {
             "response-size",
             format_bytes(received),
             format_bytes_exact(received),
+            layout::READOUT_SIZE,
         ),
     ]
 }
 
-/// One completed readout. The formatted value stays short; hovering states the
-/// raw count it was derived from.
-fn readout(id: &'static str, value: String, raw: String) -> AnyElement {
+/// One completed readout. Its declared width keeps the value's neighbours in
+/// place as the digit count grows; the text right-aligns so the unit column
+/// stays put. The formatted value stays short; hovering states the raw count it
+/// was derived from.
+fn readout(id: &'static str, value: String, raw: String, width: Pixels) -> AnyElement {
     let tooltip = raw;
     div()
         .id(id)
         .debug_selector(move || id.to_owned())
-        .text_role(type_role::META)
+        .w(width)
+        .text_align(TextAlign::Right)
+        .text_role_numeric(type_role::META)
         .text_color(theme::text::secondary())
         .tooltip(move |_, cx| {
             cx.new(|_| super::ui::TextTooltip::new(tooltip.clone()))
@@ -745,12 +753,16 @@ mod tests {
 
     impl HeaderHost {
         fn completed(status: &str) -> Self {
+            Self::completed_with(status, Duration::from_millis(42), 5)
+        }
+
+        fn completed_with(status: &str, duration: Duration, size: usize) -> Self {
             Self {
                 view: ResponseView::Completed {
                     request: RequestSpec::new("sample").id,
                     status: status.to_owned(),
-                    duration: Duration::from_millis(42),
-                    size: 5,
+                    duration,
+                    size,
                     headers: Vec::new(),
                     body: Some(BodyPreview {
                         text: "plain".to_owned(),
@@ -873,6 +885,93 @@ mod tests {
         assert!(
             status.origin.x + status.size.width <= duration_after.origin.x,
             "the truncated status must not overlap the readouts"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_growing_duration_keeps_the_readouts_in_place(cx: &mut TestAppContext) {
+        let (host, cx) = header_window(
+            cx,
+            HeaderHost::completed_with("200", Duration::from_millis(9), 5).view,
+        );
+        redraw(cx);
+        let duration_before = cx
+            .debug_bounds("response-duration")
+            .expect("duration readout");
+        let size_before = cx.debug_bounds("response-size").expect("size readout");
+        let status_before = cx.debug_bounds("response-status").expect("status badge");
+        assert_eq!(
+            duration_before.size.width,
+            layout::READOUT_DURATION,
+            "the duration fills its declared width rather than its current text"
+        );
+
+        cx.update(|_, app| {
+            host.update(app, |host, cx| {
+                host.view = HeaderHost::completed_with("200", Duration::from_millis(120), 5).view;
+                cx.notify();
+            });
+        });
+        redraw(cx);
+
+        let duration_after = cx
+            .debug_bounds("response-duration")
+            .expect("duration readout");
+        assert_eq!(
+            duration_after, duration_before,
+            "`9 ms` and `120 ms` occupy the same declared slot"
+        );
+        assert_eq!(
+            cx.debug_bounds("response-size")
+                .expect("size readout")
+                .origin
+                .x,
+            size_before.origin.x,
+            "the size readout does not move"
+        );
+        assert_eq!(
+            cx.debug_bounds("response-status")
+                .expect("status badge")
+                .origin
+                .x,
+            status_before.origin.x,
+            "the status badge does not move"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_status_code_change_keeps_its_column(cx: &mut TestAppContext) {
+        let (host, cx) = header_window(cx, HeaderHost::completed("200").view);
+        redraw(cx);
+        let status_before = cx.debug_bounds("response-status").expect("status badge");
+        let duration_before = cx
+            .debug_bounds("response-duration")
+            .expect("duration readout");
+
+        cx.update(|_, app| {
+            host.update(app, |host, cx| {
+                host.view = HeaderHost::completed("404").view;
+                cx.notify();
+            });
+        });
+        redraw(cx);
+
+        let status_after = cx.debug_bounds("response-status").expect("status badge");
+        assert_eq!(
+            status_after.size.width, status_before.size.width,
+            "a three-digit code fills one declared slot"
+        );
+        assert_eq!(
+            status_after.origin.x, status_before.origin.x,
+            "the code keeps its column"
+        );
+        assert_eq!(
+            cx.debug_bounds("response-duration")
+                .expect("duration readout")
+                .origin
+                .x,
+            duration_before.origin.x,
+            "the readout beside the status does not shift"
         );
     }
 

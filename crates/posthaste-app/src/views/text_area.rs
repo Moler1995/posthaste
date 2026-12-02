@@ -33,6 +33,7 @@ use crate::views::text_input::variable_assist::{
 use crate::views::text_input::{EditAvailability, EditCommand, TextInput};
 use crate::views::text_layout::{LayoutSpec, TextLayout};
 use crate::views::text_selection::{Drag, Granularity};
+use crate::views::text_width::display_width;
 use crate::views::ui::text_field_shell;
 
 actions!(
@@ -1379,9 +1380,10 @@ impl TextArea {
 
 /// Width reserved for line numbers, right-aligned with a small gap before the
 /// text. The digit count is capped so a very large body cannot push the text
-/// off screen.
+/// off screen. The digits are measured with the same display-width rule as the
+/// code rows, so the gutter and the text share one grid.
 fn line_number_gutter(window: &mut Window, line_count: usize) -> Pixels {
-    let digits = line_count.max(1).to_string().len().min(6);
+    let digits = display_width(&line_count.max(1).to_string()).min(6);
     let font = role_font(type_role::CODE);
     let font_id = window.text_system().resolve_font(&font);
     let advance = window

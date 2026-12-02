@@ -18,10 +18,10 @@
 //! role supplies size, line height, and weight; callers render the catalogue's
 //! copy as it is, in sentence case.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use gpui::{Font, FontFallbacks, FontWeight, Pixels, Styled, font, px};
+use gpui::{Font, FontFallbacks, FontFeatures, FontWeight, Pixels, Styled, font, px};
 use posthaste_core::preferences::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 
 /// Fallback UI face, used until the host's installed families are known and
@@ -279,6 +279,20 @@ pub fn role_font(role: TypeRole) -> Font {
     face
 }
 
+/// The face for a numeric readout: the role's font with tabular figures.
+///
+/// The feature set is assigned to the same [`Font`] that carries the family,
+/// weight, and fallback chain, because a later `font()` call would replace the
+/// whole face and `font_weight()` would not preserve features. Tabular figures
+/// put every digit on the same advance, so a readout's neighbours keep their
+/// place while the value grows; declared widths, not this feature, are what
+/// hold the column when the face has no `tnum`.
+fn role_font_numeric(role: TypeRole) -> Font {
+    let mut face = role_font(role);
+    face.features = FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]));
+    face
+}
+
 /// A named typographic role.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TypeRole {
@@ -424,14 +438,29 @@ pub trait TypeStyle: Styled + Sized {
     /// Applies a role's size, line height, weight, and (for code) family.
     fn text_role(self, role: TypeRole) -> Self {
         let role = resolved_role(role, editor_font_size());
-        // One `font()` call sets family, weight, and fallbacks together. A
-        // later `font_family()` or `font_weight()` would leave the other
-        // fields from the earlier call in place, which is how a role ends up
-        // with a family that no longer matches its weight.
-        self.font(role_font(role))
-            .text_size(role.size())
-            .line_height(role.line_height())
+        styled_role(self, role, role_font(role))
     }
+
+    /// Applies a role's metrics with tabular figures, for numeric readouts.
+    /// Use this instead of [`Self::text_role`] wherever the value can grow
+    /// from one digit count to another, such as a duration or a size.
+    fn text_role_numeric(self, role: TypeRole) -> Self {
+        let role = resolved_role(role, editor_font_size());
+        styled_role(self, role, role_font_numeric(role))
+    }
+}
+
+/// Applies a resolved role's metrics with `face`.
+///
+/// One `font()` call sets family, weight, and fallbacks together. A later
+/// `font_family()` or `font_weight()` would leave the other fields from the
+/// earlier call in place, which is how a role ends up with a family that no
+/// longer matches its weight.
+fn styled_role<T: Styled>(element: T, role: TypeRole, face: Font) -> T {
+    element
+        .font(face)
+        .text_size(role.size())
+        .line_height(role.line_height())
 }
 
 impl<T: Styled> TypeStyle for T {}
@@ -558,6 +587,36 @@ pub mod layout {
     pub const HEADER_NAME: Pixels = px(220.);
     /// Widest the response status readout may grow before it truncates.
     pub const STATUS_MAX: Pixels = px(220.);
+
+    // Declared widths for numeric readouts. Each holds the widest form its
+    // formatter produces, measured in the face the readout renders in — the
+    // 13 px META face in a pane header, the 12 px MICRO face in a row or badge —
+    // so the value's digit count never reflows its neighbours. A face without
+    // tabular figures still fills the same slot.
+    //
+    // Inventory: the response header's duration, size, and frame tally
+    // (`response_pane`), its status code (`ui::status_badge`), the counts beside
+    // section and collection names (`ui::meta_count`, used by the sidebar), and
+    // a history row's duration (`sidebar`). The status bar repeats no response
+    // readout: its cookie count is a localized control label, and the
+    // free-width save sentence absorbs its growth. The response tree's values
+    // render in the mono code face, whose fixed advance is the grid, and its
+    // table cells already take `TABLE_CELL_WIDTH`. The tab strip shows no
+    // count.
+    /// Response-header duration (`999 ms`, `59.9 s`, `59m 59s`, `99h 59m`).
+    pub const READOUT_DURATION: Pixels = px(56.);
+    /// History-row duration, the same forms in the smaller MICRO face.
+    pub const READOUT_DURATION_COMPACT: Pixels = px(50.);
+    /// Response-header size (`1023 B`, `999.9 MiB`).
+    pub const READOUT_SIZE: Pixels = px(64.);
+    /// Websocket traffic tally (`↑9999 ↓9999`).
+    pub const READOUT_FRAMES: Pixels = px(80.);
+    /// A three-digit HTTP status code inside a status badge (`200`, `404`, or
+    /// `-` for a session with no handshake).
+    pub const READOUT_STATUS: Pixels = px(20.);
+    /// A count beside a section or collection name, up to five digits.
+    pub const READOUT_COUNT: Pixels = px(34.);
+
     /// Narrowest a request tab may be. A one- or two-character name still gets
     /// a chip wide enough to read as a tab and to click comfortably.
     pub const TAB_MIN: Pixels = px(96.);
@@ -886,6 +945,37 @@ mod tests {
     }
 
     #[test]
+    fn a_numeric_role_sets_tabular_figures_on_the_role_face() {
+        for role in [type_role::META, type_role::MICRO, type_role::CODE] {
+            let plain = role_font(role);
+            let numeric = role_font_numeric(role);
+
+            let features = numeric.features.tag_value_list();
+            assert_eq!(features.len(), 1, "{role:?} requests one feature");
+            assert_eq!(
+                features[0],
+                ("tnum".to_owned(), 1),
+                "{role:?} asks for tnum"
+            );
+
+            assert_eq!(numeric.family, plain.family, "{role:?} keeps its family");
+            assert_eq!(numeric.weight, plain.weight, "{role:?} keeps its weight");
+            assert_eq!(numeric.style, plain.style, "{role:?} keeps its style");
+            assert_eq!(
+                numeric.fallbacks, plain.fallbacks,
+                "{role:?} keeps its fallbacks"
+            );
+        }
+
+        // Resolution rescales the mono roles; the features survive that path
+        // because they live on the font, not on the role.
+        let resolved = resolved_role(type_role::CODE, 16);
+        let face = role_font_numeric(resolved);
+        let features = face.features.tag_value_list();
+        assert_eq!(features, &[("tnum".to_owned(), 1)]);
+    }
+
+    #[test]
     fn spacing_constants_match_the_grid() {
         assert_eq!(space::S2, px(2.));
         assert_eq!(space::S4, px(4.));
@@ -1063,6 +1153,7 @@ mod tests {
     fn the_typography_guard_accepts_roles_and_rejects_literals() {
         for allowed in [
             "div().text_role(type_role::BODY)",
+            "div().text_role_numeric(type_role::META)",
             ".h(type_role::MICRO.line_height())",
             ".h(resolve_type_role(type_role::CODE).line_height())",
             "let font = role_font(type_role::CODE);",

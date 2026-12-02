@@ -50,6 +50,7 @@ use super::scrollbar::{
 };
 use super::text_input::TextInput;
 use super::text_selection::{Drag, Granularity};
+use super::text_width::{display_width, truncate_to_cells};
 use super::ui::{EmptyStateScale, empty_state};
 use crate::history::format_timestamp_ms;
 use crate::i18n::{self, Key, MessageKey, counted};
@@ -66,7 +67,8 @@ const COPY_FEEDBACK: Duration = Duration::from_millis(1_200);
 /// model is bounded to keep both memory and rendered rows predictable.
 pub const NODE_BUDGET: usize = 2_000;
 
-/// Longest scalar preview kept per row, in characters.
+/// Longest scalar preview kept per row, in display cells: a Han or emoji
+/// cluster fills two, so wide text truncates after fewer characters.
 const SCALAR_PREVIEW_LIMIT: usize = 200;
 
 /// A JSON preview at or below this size opens formatted instead of raw.
@@ -189,18 +191,28 @@ struct VScrollDragState {
     start_offset: Pixels,
 }
 
-/// Columns a wrapped row may hold at `width`: the measured list width minus
-/// the line-number gutter, divided by the code font's advance, floored at one.
-fn wrap_columns(window: &mut Window, width: Pixels, line_count: usize) -> usize {
-    let gutter = gutter_width(window, line_count);
-    let font = role_font(type_role::CODE);
+/// Display cells one width holds in `role`'s face: the width divided by the
+/// face's advance, floored at one. Every pixel-to-cell conversion goes through
+/// here, so wrapping and truncation agree on one grid.
+fn cells_for_width(window: &mut Window, width: Pixels, role: TypeRole) -> usize {
+    let font = role_font(role);
     let font_id = window.text_system().resolve_font(&font);
     let advance = window
         .text_system()
-        .ch_advance(font_id, resolve_type_role(type_role::CODE).size())
+        .ch_advance(font_id, resolve_type_role(role).size())
         .unwrap_or(px(7.));
-    let available = (f32::from(width) - f32::from(gutter)).max(0.);
-    ((available / f32::from(advance)).floor() as usize).max(1)
+    ((f32::from(width).max(0.) / f32::from(advance)).floor() as usize).max(1)
+}
+
+/// Columns a wrapped row may hold at `width`: the measured list width minus
+/// the line-number gutter, converted to cells.
+fn wrap_columns(window: &mut Window, width: Pixels, line_count: usize) -> usize {
+    let gutter = gutter_width(window, line_count);
+    cells_for_width(
+        window,
+        px(f32::from(width) - f32::from(gutter)),
+        type_role::CODE,
+    )
 }
 
 /// Wrapped rows for one source view, reused when the cache still matches its
@@ -606,15 +618,7 @@ fn is_identifier(key: &str) -> bool {
 
 fn scalar_preview(value: Value) -> String {
     let rendered = serde_json::to_string(&value).unwrap_or_default();
-    if rendered.chars().count() <= SCALAR_PREVIEW_LIMIT {
-        return rendered;
-    }
-    let cutoff = rendered
-        .char_indices()
-        .nth(SCALAR_PREVIEW_LIMIT)
-        .map(|(index, _)| index)
-        .unwrap_or(rendered.len());
-    format!("{}…", &rendered[..cutoff])
+    truncate_cells(&rendered, SCALAR_PREVIEW_LIMIT)
 }
 
 /// Formats a byte count in the largest binary unit that keeps it short. The
@@ -3968,16 +3972,25 @@ impl Write for CappedBuffer {
     }
 }
 
-fn truncate_chars(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
+/// Shortens `text` to `limit` display cells, marking the cut with an ellipsis.
+/// A cluster that does not fit ends the kept prefix, so a Han character, an
+/// emoji, or a combining sequence is never split.
+fn truncate_cells(text: &str, limit: usize) -> String {
+    if display_width(text) <= limit {
         return text.to_owned();
     }
-    let cutoff = text
-        .char_indices()
-        .nth(limit)
-        .map(|(index, _)| index)
-        .unwrap_or(text.len());
-    format!("{}…", &text[..cutoff])
+    format!("{}…", truncate_to_cells(text, limit))
+}
+
+/// Shortens `text` to at most `cells` display cells, marking the cut with an
+/// ellipsis. Unlike [`truncate_cells`], the ellipsis counts against the budget,
+/// so the result fits the column the caller sized it for.
+fn ellipsize_cells(text: &str, cells: usize) -> String {
+    if display_width(text) <= cells {
+        return text.to_owned();
+    }
+    let prefix = truncate_to_cells(text, cells.saturating_sub(1));
+    format!("{prefix}…")
 }
 
 /// Builds the table model when the root is a non-empty array of objects.
@@ -4028,7 +4041,7 @@ fn cell_text(value: &Value) -> String {
         Value::Number(number) => number.to_string(),
         Value::Bool(flag) => flag.to_string(),
         Value::Null => "null".to_owned(),
-        Value::Object(_) | Value::Array(_) => truncate_chars(
+        Value::Object(_) | Value::Array(_) => truncate_cells(
             &serde_json::to_string(value).unwrap_or_default(),
             TABLE_CELL_LIMIT,
         ),
@@ -4610,8 +4623,19 @@ fn header_column_labels() -> AnyElement {
 /// The response header table: one raised card of single-line rows whose
 /// names carry the request method's hue. Each row copies its `name: value`
 /// pair, and long values truncate with a tooltip carrying the full text.
+///
+/// The name and value cells truncate themselves in display cells. gpui
+/// 0.2.2's shaper truncation rewrites its run vector in place, so a later
+/// measurement at a wider width can pair a stale run length with the full
+/// string and panic inside DirectWrite when the cut falls inside a multi-byte
+/// character. These cells render nowrap text and never ask the shaper to
+/// truncate; the column width, measured from the body viewport, caps the text.
+/// A width the viewport has not reported yet leaves the value whole and
+/// clipped, which is safe.
 fn headers_view(
+    window: &mut Window,
     headers: &[(String, String)],
+    wrap_width: Option<Pixels>,
     roles: theme::AccentRoles,
     copied: Option<CopyTarget>,
     viewer: Entity<ResponseViewer>,
@@ -4625,6 +4649,22 @@ fn headers_view(
         .track_scroll(scroll)
         .px(layout::PANE_PADDING)
         .py(space::S4);
+
+    // Everything in a row but the value column: the scroller's horizontal
+    // padding, the row's padding, the two gaps, the name column, and the copy
+    // control.
+    let fixed_width = f32::from(layout::HEADER_NAME)
+        + f32::from(layout::COPY_HEADER)
+        + 2. * f32::from(layout::PANE_PADDING)
+        + 4. * f32::from(space::S8);
+    let name_cells = cells_for_width(window, layout::HEADER_NAME, type_role::CODE_COMPACT);
+    let value_cells = wrap_width.map(|width| {
+        cells_for_width(
+            window,
+            px((f32::from(width) - fixed_width).max(0.)),
+            type_role::CODE_COMPACT,
+        )
+    });
 
     let body: AnyElement = if headers.is_empty() {
         scroller
@@ -4676,29 +4716,28 @@ fn headers_view(
                                     .debug_selector(move || name_selector.clone())
                                     .flex_none()
                                     .w(layout::HEADER_NAME)
-                                    // Clamping to one line keeps the
-                                    // shaper's truncation tied to
-                                    // the cell's width; `nowrap`
-                                    // would let it measure once at
-                                    // full content width.
-                                    .line_clamp(1)
-                                    .text_ellipsis()
+                                    // The cell truncates in display cells; the
+                                    // shaper must not touch it (see the
+                                    // function comment).
+                                    .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_role(type_role::CODE_COMPACT)
                                     .text_color(roles.ink_primary())
-                                    .child(name.clone()),
+                                    .child(ellipsize_cells(name, name_cells)),
                             )
                             .child(
                                 div()
                                     .debug_selector(move || value_selector.clone())
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .line_clamp(1)
-                                    .text_ellipsis()
+                                    .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_role(type_role::CODE_COMPACT)
                                     .text_color(theme::text::secondary())
-                                    .child(value.clone()),
+                                    .child(value_cells.map_or_else(
+                                        || value.clone(),
+                                        |cells| ellipsize_cells(value, cells),
+                                    )),
                             )
                             .child(copy_button(
                                 viewer.clone(),
@@ -4749,15 +4788,13 @@ pub(crate) const COOKIE_STATE_WIDTH: f32 = 76.;
 /// spare width, like the headers table's value.
 pub(crate) const COOKIE_VALUE_WIDTH: f32 = 200.;
 
-/// The width a header label needs at the micro role: an ASCII glyph advances
-/// about 6 px and a CJK one about 12 px, plus the column's left inset and a
-/// little slack so the ellipsis never appears on a label that fits.
+/// The width a header label needs at the micro role: a code cell advances
+/// about 6 px in that role, and the shared display-width rule gives a Han label
+/// two cells per glyph and a combining mark none. The column's left inset and a
+/// little slack keep the ellipsis off a label that fits.
 fn cookie_label_floor(text: &str) -> f32 {
-    let advance: f32 = text
-        .chars()
-        .map(|ch| if ch.is_ascii() { 6. } else { 12. })
-        .sum();
-    advance + f32::from(layout::COLUMN_INSET) + 2.
+    const MICRO_CELL: f32 = 6.;
+    display_width(text) as f32 * MICRO_CELL + f32::from(layout::COLUMN_INSET) + 2.
 }
 
 /// The floor of every cookie column, in display order. A squeezed pane shrinks
@@ -5308,7 +5345,12 @@ impl ResponseViewer {
     /// with the received bytes as Raw text. Parsed views, body search, and Copy
     /// body wait for the completed response, which replaces this presentation
     /// through [`Self::show`].
-    fn render_streaming(&mut self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_streaming(
+        &mut self,
+        window: &mut Window,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.refresh_stream_lines();
         if let Some(stream) = self.streaming.as_mut() {
             if stream.view == ViewMode::Frames {
@@ -5405,7 +5447,7 @@ impl ResponseViewer {
                     .into_any_element()
             });
 
-        let content = self.render_streaming_content(stream, viewer.clone(), focused, cx);
+        let content = self.render_streaming_content(window, stream, viewer.clone(), focused, cx);
 
         // Only the shown text is capped, so the notice describes the preview
         // rather than a failure.
@@ -5455,6 +5497,7 @@ impl ResponseViewer {
     /// neither function outgrows the structural line budget.
     fn render_streaming_content(
         &self,
+        window: &mut Window,
         stream: &Streaming,
         viewer: Entity<ResponseViewer>,
         focused: bool,
@@ -5578,7 +5621,9 @@ impl ResponseViewer {
                     .into_any_element()
             }
             ResponseSection::Headers => headers_view(
+                window,
                 &stream.headers,
+                self.wrap_width,
                 roles,
                 self.copied,
                 viewer.clone(),
@@ -5598,7 +5643,9 @@ impl Render for ResponseViewer {
         // focus, the body is static content again.
         let focused = self.body_focus.is_focused(window);
         if self.streaming.is_some() {
-            return self.render_streaming(focused, cx).into_any_element();
+            return self
+                .render_streaming(window, focused, cx)
+                .into_any_element();
         }
         // Wrapped rows depend on the width measured by the previous frame. A
         // re-split changes every display row, so the find matches are rebuilt
@@ -5628,7 +5675,7 @@ impl Render for ResponseViewer {
         let strip = self.render_strip(&view, viewer.clone());
         let toolbar = self.render_toolbar(&view, viewer.clone());
         let find_bar = self.render_find(&view, viewer.clone());
-        let content = self.render_section(&view, viewer.clone(), focused, cx);
+        let content = self.render_section(window, &view, viewer.clone(), focused, cx);
         let body_menu = self.render_body_menu(viewer);
 
         div()
@@ -6078,6 +6125,7 @@ impl ResponseViewer {
     /// The active section's content.
     fn render_section(
         &self,
+        window: &mut Window,
         view: &ResponseSnapshot<'_>,
         viewer: Entity<ResponseViewer>,
         focused: bool,
@@ -6086,7 +6134,9 @@ impl ResponseViewer {
         match view.section {
             ResponseSection::Body => self.render_body_content(view, viewer, focused, cx),
             ResponseSection::Headers => headers_view(
+                window,
                 &view.completed.headers,
+                self.wrap_width,
                 self.roles(),
                 self.copied,
                 viewer.clone(),
@@ -6502,9 +6552,9 @@ mod tests {
                 Key::ColumnFlags,
                 Key::CookieColumnState,
             ][index];
-            let chars = i18n::t(label).chars().count() as f32;
+            let cells = display_width(i18n::t(label)) as f32;
             assert!(
-                *floor >= chars * 12.,
+                *floor >= cells * 6.,
                 "the floor covers the label's own glyphs: {label:?}"
             );
         }
@@ -9194,7 +9244,7 @@ mod tests {
         assert_eq!(table.total_columns, TABLE_COLUMN_LIMIT + 5);
 
         let nested = cell_text(&serde_json::json!({ "text": "x".repeat(TABLE_CELL_LIMIT * 2) }));
-        assert!(nested.chars().count() <= TABLE_CELL_LIMIT + 1);
+        assert!(display_width(&nested) <= TABLE_CELL_LIMIT + 1);
         assert!(nested.ends_with('…'));
         assert_eq!(cell_text(&serde_json::json!("plain")), "plain");
     }
@@ -9282,7 +9332,54 @@ mod tests {
         let rows = tree.visible_rows(&tree.default_expanded());
         let item = &rows[1];
         assert!(item.preview.ends_with('…'));
-        assert!(item.preview.chars().count() <= SCALAR_PREVIEW_LIMIT + 1);
+        assert!(display_width(&item.preview) <= SCALAR_PREVIEW_LIMIT + 1);
+    }
+
+    #[test]
+    fn wide_scalars_truncate_on_the_cell_grid() {
+        // A Han scalar fills twice the cells of an ASCII one, so the preview
+        // keeps half as many characters and never splits a cluster.
+        let text = "中".repeat(SCALAR_PREVIEW_LIMIT);
+        let preview = truncate_cells(&text, SCALAR_PREVIEW_LIMIT);
+        assert!(preview.ends_with('…'));
+        assert!(display_width(&preview) <= SCALAR_PREVIEW_LIMIT + 1);
+        assert!(
+            preview.trim_end_matches('…').chars().all(|ch| ch == '中'),
+            "the kept prefix is whole Han characters"
+        );
+
+        assert_eq!(truncate_cells("e\u{301}x", 1), "e\u{301}…");
+        assert_eq!(truncate_cells("👨‍👩‍👧‍👦x", 2), "👨‍👩‍👧‍👦…");
+        assert_eq!(truncate_cells("plain", 5), "plain");
+    }
+
+    #[test]
+    fn header_cells_keep_the_ellipsis_inside_the_budget() {
+        // The ellipsis is one cell of the budget, not extra room.
+        assert_eq!(ellipsize_cells("plain", 5), "plain");
+        assert_eq!(ellipsize_cells("plain", 4), "pla…");
+        assert_eq!(ellipsize_cells("plain", 1), "…");
+        assert_eq!(ellipsize_cells("abc中文def", 4), "abc…");
+        assert_eq!(ellipsize_cells("abc中文def", 6), "abc中…");
+        assert_eq!(ellipsize_cells("e\u{301}xy", 2), "e\u{301}…");
+        assert_eq!(ellipsize_cells("😀😀", 3), "😀…");
+        for (text, cells) in [
+            ("abc中文def", 1),
+            ("abc中文def", 4),
+            ("abc中文def", 6),
+            ("中", 1),
+            ("e\u{301}xy", 2),
+        ] {
+            let result = ellipsize_cells(text, cells);
+            assert!(
+                display_width(&result) <= cells,
+                "{result:?} must fit its {cells}-cell budget"
+            );
+            assert!(
+                text.starts_with(result.trim_end_matches('…')),
+                "{result:?} keeps whole clusters from the source"
+            );
+        }
     }
 
     #[test]

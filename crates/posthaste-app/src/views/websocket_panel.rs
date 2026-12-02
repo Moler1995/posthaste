@@ -916,7 +916,7 @@ impl WebSocketPanel {
                 div()
                     .flex_none()
                     .w(px(64.))
-                    .text_role(type_role::CODE_COMPACT)
+                    .text_role_numeric(type_role::CODE_COMPACT)
                     .text_color(theme::text::tertiary())
                     .text_ellipsis()
                     .child(format_bytes(row.size)),

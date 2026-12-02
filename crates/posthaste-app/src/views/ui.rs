@@ -972,7 +972,8 @@ pub(crate) fn meta_count(count: usize) -> Div {
         )
         .child(
             div()
-                .text_role(type_role::MICRO)
+                .min_w(layout::READOUT_COUNT)
+                .text_role_numeric(type_role::MICRO)
                 .text_color(theme::text::tertiary())
                 .child(count.to_string()),
         )
@@ -1080,7 +1081,13 @@ pub(crate) fn status_badge(label: impl Into<SharedString>, success: bool) -> Div
         } else {
             theme::status::danger()
         })
-        .child(div().min_w(px(0.)).text_ellipsis().child(label.into()))
+        .child(
+            div()
+                .min_w(layout::READOUT_STATUS)
+                .text_ellipsis()
+                .text_role_numeric(type_role::MICRO)
+                .child(label.into()),
+        )
 }
 
 /// An anchored destructive confirmation. Cancel is the secondary choice and
@@ -1504,8 +1511,25 @@ mod tests {
         }
     }
 
-    struct CompactButtonHost;
+    struct ReadoutHost {
+        count: usize,
+        status: &'static str,
+    }
 
+    impl Render for ReadoutHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .w(px(400.))
+                .child(meta_count(self.count).debug_selector(|| "count-readout".to_owned()))
+                .child(
+                    status_badge(self.status, true).debug_selector(|| "status-readout".to_owned()),
+                )
+        }
+    }
+
+    struct CompactButtonHost;
     impl Render for CompactButtonHost {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
@@ -1886,6 +1910,37 @@ mod tests {
             neutral_row_backgrounds(true).0,
             theme::accent::subtle(),
             "a shell row that is selected uses the default accent, not a request hue"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_count_and_a_status_keep_their_declared_widths(cx: &mut TestAppContext) {
+        let (host, cx) = cx.add_window_view(|_, _| ReadoutHost {
+            count: 1,
+            status: "200",
+        });
+        cx.update(|window, app| window.draw(app).clear());
+        let count_before = cx.debug_bounds("count-readout").expect("count readout");
+        let status_before = cx.debug_bounds("status-readout").expect("status badge");
+
+        cx.update(|_, app| {
+            host.update(app, |host, cx| {
+                host.count = 9999;
+                host.status = "404";
+                cx.notify();
+            });
+        });
+        cx.update(|window, app| window.draw(app).clear());
+
+        let count_after = cx.debug_bounds("count-readout").expect("count readout");
+        let status_after = cx.debug_bounds("status-readout").expect("status badge");
+        assert_eq!(
+            count_after.size.width, count_before.size.width,
+            "a one-digit and a four-digit count fill one declared slot"
+        );
+        assert_eq!(
+            status_after.size.width, status_before.size.width,
+            "200 and 404 fill one declared slot"
         );
     }
 }

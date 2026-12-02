@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Div, Entity, FocusHandle, InteractiveElement,
     IntoElement, KeyBinding, ListSizingBehavior, MouseButton, ParentElement, Pixels,
-    ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, actions,
-    div, img, list, px, svg, uniform_list,
+    ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Styled, TextAlign, Window,
+    actions, div, img, list, px, svg, uniform_list,
 };
 
 use posthaste_core::history::{HistoryEntry, HistoryId};
@@ -1394,8 +1394,10 @@ fn history_row(
                             let selector = format!("history-duration-{}", entry.id);
                             move || selector.clone()
                         })
-                        .text_role(type_role::MICRO)
+                        .text_role_numeric(type_role::MICRO)
                         .text_color(theme::text::tertiary())
+                        .min_w(layout::READOUT_DURATION_COMPACT)
+                        .text_align(TextAlign::Right)
                         .tooltip(move |_, cx| {
                             cx.new(|_| super::ui::TextTooltip::new(duration_exact.clone()))
                                 .into()

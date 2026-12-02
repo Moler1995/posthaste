@@ -34,6 +34,7 @@ mod text_history;
 pub mod text_input;
 mod text_layout;
 mod text_selection;
+mod text_width;
 pub(crate) mod tree;
 pub(crate) mod ui;
 pub(crate) mod websocket_panel;

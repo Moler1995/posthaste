@@ -49,13 +49,13 @@ const SCRIPT_PREVIEW_CHROME: CodeChrome = CodeChrome {
 /// under its title row; the floor keeps it readable in a short window.
 const PREVIEW_MIN_HEIGHT: gpui::Pixels = px(180.);
 
-/// Characters a script row may show before it wraps. The dialog is 720 px
+/// Display columns a script row may show before it wraps. The dialog is 720 px
 /// wide; minus its padding, the code inset, and the line-number gutter, about
 /// eighty 14 px monospace columns fit. A row ends at the last whitespace in
 /// its budget when it can, so a value such as `application/json` stays whole;
 /// only a single argument longer than the budget is cut. Wrapping is
 /// display-only, so the copied text keeps its original line breaks.
-const PREVIEW_WRAP_CHARS: usize = 80;
+const PREVIEW_WRAP_COLUMNS: usize = 80;
 
 /// What the cookie jar contributes to the request the preview describes. It is
 /// captured with the script when the preview opens, so it stays truthful about
@@ -135,7 +135,7 @@ impl ScriptPreview {
         let end = text.len();
         // The dialog is read, not scrolled sideways, so long commands wrap
         // onto continuation rows instead of being clipped at the box edge.
-        self.lines = Rc::new(CodeLines::new_wrapped(text, PREVIEW_WRAP_CHARS));
+        self.lines = Rc::new(CodeLines::new_wrapped(text, PREVIEW_WRAP_COLUMNS));
         self.notice = notice;
         self.jar_note = jar_note;
         // A selection is a byte range into the old text, so it must not survive

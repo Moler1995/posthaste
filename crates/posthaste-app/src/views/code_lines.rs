@@ -3,7 +3,7 @@
 //! gpui paints every glyph of a text element, so a body view cannot hand a
 //! 512 KiB payload to one element: scrolling would repaint the whole text on
 //! every frame. [`CodeLines`] splits the text into rows of at most
-//! [`MAX_DISPLAY_CHARS`] characters, and [`code_view`] presents those rows
+//! [`MAX_DISPLAY_COLUMNS`] display cells, and [`code_view`] presents those rows
 //! through a `uniform_list`, which measures one row, lays out only the rows
 //! near the viewport, and paints only what it laid out.
 
@@ -16,15 +16,17 @@ use gpui::{
     MouseUpEvent, ParentElement, Pixels, Point, Rgba, ShapedLine, SharedString, Styled, StyledText,
     TextRun, UniformListScrollHandle, Window, canvas, div, px, uniform_list,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::metrics::{TypeStyle as _, resolve_type_role, role_font, space, type_role};
 use crate::theme;
 use crate::views::json_syntax::{self, ScanState, TokenKind};
+use crate::views::text_width::{cluster_cells, display_width};
 
-/// Longest display row handed to the text shaper, in characters. A minified
+/// Longest display row handed to the text shaper, in display cells. A minified
 /// body can be a single line of hundreds of kilobytes, so rows are bounded even
 /// when the source has no line breaks.
-const MAX_DISPLAY_CHARS: usize = 512;
+const MAX_DISPLAY_COLUMNS: usize = 512;
 
 /// Most JSON tokens a row may be painted with. A minified row of numbers can
 /// lex into hundreds of tiny runs; past this ceiling the row is drawn as one
@@ -39,9 +41,8 @@ struct WordBreak {
     index: usize,
     /// JSON lexical state at `index`.
     state: ScanState,
-    /// Display columns and characters from the row start to `index`.
+    /// Display cells from the row start to `index`.
     columns: usize,
-    chars: usize,
 }
 
 /// A text split into display rows. Row ranges index [`CodeLines::text`], so the
@@ -49,10 +50,11 @@ struct WordBreak {
 #[derive(Clone)]
 pub(crate) struct CodeLines {
     text: String,
-    /// Characters allowed on one display row before it is split. A view that
+    /// Characters allowed on one display row before it is split, in display
+    /// cells rather than characters, so a wide cluster counts two. A view that
     /// wraps long lines sets a smaller budget than the response body, whose
     /// rows may be as wide as the text needs.
-    max_chars: usize,
+    max_columns: usize,
     rows: Vec<Range<usize>>,
     /// Physical line number for each display row: `Some(n)` on the first row
     /// of a line, `None` on the rows that continue it.
@@ -74,16 +76,16 @@ pub(crate) struct CodeLines {
 
 impl CodeLines {
     pub(crate) fn new(text: impl Into<String>) -> Self {
-        Self::new_wrapped(text, MAX_DISPLAY_CHARS)
+        Self::new_wrapped(text, MAX_DISPLAY_COLUMNS)
     }
 
-    /// [`Self::new`] with a caller-chosen row budget, in characters. A view
+    /// [`Self::new`] with a caller-chosen row budget, in display cells. A view
     /// that soft-wraps passes the number of columns its box can show; the
     /// split is presentation only, so copying still yields the original text.
-    pub(crate) fn new_wrapped(text: impl Into<String>, max_chars: usize) -> Self {
+    pub(crate) fn new_wrapped(text: impl Into<String>, max_columns: usize) -> Self {
         let mut lines = Self {
             text: text.into(),
-            max_chars: max_chars.max(1),
+            max_columns: max_columns.max(1),
             rows: Vec::new(),
             lines: Vec::new(),
             states: Vec::new(),
@@ -162,24 +164,24 @@ impl CodeLines {
         mut first: bool,
         mut state: ScanState,
     ) {
-        // A newline byte cannot occur inside a multi-byte character, so this
-        // scan always lands on character boundaries.
+        // Grapheme clusters are the units of width and of line splitting. A
+        // newline cannot join another character except as a CRLF pair, so a
+        // cluster that contains one still ends the row at that byte.
         let mut pending = Vec::new();
         let mut row_start = start;
         let mut row_state = state;
         let mut row_columns = 0;
-        let mut row_chars = 0;
         // The last place this row could end on a word boundary. Reset with the
         // row so a break never points before `row_start`.
         let mut word_break: Option<WordBreak> = None;
-        // Whether a non-whitespace character has been consumed in this row.
+        // Whether a non-whitespace cluster has been consumed in this row.
         // Whitespace after nothing is not a break: it would leave a blank row.
         let mut row_has_word = false;
-        for (offset, ch) in self.text[start..].char_indices() {
+        for (offset, cluster) in self.text[start..].grapheme_indices(true) {
             let index = start + offset;
-            if ch == '\n' {
+            if let Some(newline) = cluster.find('\n') {
                 pending.push((
-                    row_start..index,
+                    row_start..index + newline,
                     first.then_some(line_number),
                     row_state,
                     row_columns,
@@ -190,14 +192,18 @@ impl CodeLines {
                 row_state = state;
                 line_number += 1;
                 first = true;
-                row_start = index + 1;
+                row_start = index + cluster.len();
                 row_columns = 0;
-                row_chars = 0;
                 word_break = None;
                 row_has_word = false;
                 continue;
             }
-            if row_chars == self.max_chars {
+            // A cluster that would not fit opens the next row instead, unless
+            // this row is still empty: a cluster wider than the whole budget
+            // (a tab, a Han character in a one-cell budget) must still make
+            // progress, so it is allowed to overflow a row of its own.
+            let width = cluster_cells(cluster);
+            if index > row_start && row_columns + width > self.max_columns {
                 if let Some(word) = word_break.take() {
                     // End the row at the whitespace and let the characters
                     // after it open the next row.
@@ -211,7 +217,6 @@ impl CodeLines {
                     row_start = word.index;
                     row_state = word.state;
                     row_columns -= word.columns;
-                    row_chars -= word.chars;
                     row_has_word = self.text[word.index..index]
                         .chars()
                         .any(|ch| !ch.is_whitespace());
@@ -226,20 +231,19 @@ impl CodeLines {
                     row_start = index;
                     row_state = state;
                     row_columns = 0;
-                    row_chars = 0;
                     row_has_word = false;
                 }
             }
-            row_columns += display_width(ch);
-            row_chars += 1;
-            state = state.advance(ch);
-            if ch.is_whitespace() {
+            row_columns += width;
+            for ch in cluster.chars() {
+                state = state.advance(ch);
+            }
+            if cluster.chars().all(char::is_whitespace) {
                 if row_has_word {
                     word_break = Some(WordBreak {
-                        index: index + ch.len_utf8(),
+                        index: index + cluster.len(),
                         state,
                         columns: row_columns,
-                        chars: row_chars,
                     });
                 }
             } else {
@@ -442,16 +446,6 @@ pub(crate) type CodeRightPress = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut Ap
 /// The byte range a code view paints a wash behind, with its color. `None`
 /// when the host has nothing selected there.
 pub(crate) type SelectionPaint = Option<(Range<usize>, Rgba)>;
-
-/// Rough monospace columns per character. Exercise: code is mostly ASCII; a
-/// CJK or emoji glyph occupies about twice the advance.
-fn display_width(ch: char) -> usize {
-    match ch {
-        '\t' => 4,
-        ch if ch.is_ascii() => 1,
-        _ => 2,
-    }
-}
 
 /// The wrapper identity a code view paints for its host.
 ///
@@ -739,9 +733,11 @@ fn shape_row(text: &str, window: &mut Window) -> ShapedLine {
 }
 
 /// Width of the line-number gutter, in pixels. It is sized from the total line
-/// count so every row shares one width, and capped at six digits.
+/// count so every row shares one width, and capped at six digits. The digits
+/// are measured with the same display-width rule as the rows, so the gutter
+/// and the text share one grid.
 pub(crate) fn gutter_width(window: &mut Window, line_count: usize) -> Pixels {
-    let digits = line_count.max(1).to_string().len().min(6);
+    let digits = display_width(&line_count.max(1).to_string()).min(6);
     let font = role_font(type_role::CODE);
     let font_id = window.text_system().resolve_font(&font);
     let advance = window
@@ -1273,6 +1269,80 @@ mod tests {
         assert_eq!(lines.text(), "abc\nde");
     }
 
+    /// Display cells of one display row, measured with the shared rule.
+    fn row_cells(lines: &CodeLines, index: usize) -> usize {
+        crate::views::text_width::display_width(&lines.text[lines.rows[index].clone()])
+    }
+
+    #[test]
+    fn han_characters_wrap_on_the_display_grid() {
+        // Thirty-six Han characters are seventy-two cells wide; a ten-cell
+        // budget holds five of them (five are exactly ten cells).
+        let text = "中文汉字测试组".repeat(6);
+        let lines = CodeLines::new_wrapped(&text, 10);
+        assert!(lines.rows.len() > 1, "the line wraps");
+        for index in 0..lines.rows.len() {
+            assert!(
+                row_cells(&lines, index) <= 10,
+                "row {index} ({:?}) stays inside the budget",
+                &lines.text[lines.rows[index].clone()]
+            );
+        }
+        assert_eq!(
+            lines
+                .rows
+                .iter()
+                .map(|range| range.len() / 3)
+                .collect::<Vec<_>>(),
+            [vec![5; 7], vec![1]].concat(),
+            "seven full rows and one character"
+        );
+        let rebuilt = row_texts(&lines).concat();
+        assert_eq!(rebuilt, text, "wrapping is presentation only");
+        // Every row boundary falls on a cluster boundary.
+        for range in &lines.rows {
+            assert!(text.is_char_boundary(range.start));
+            assert!(text.is_char_boundary(range.end));
+        }
+    }
+
+    #[test]
+    fn a_long_han_word_splits_by_cells_without_splitting_clusters() {
+        // A run of Han characters with no whitespace still fills the budget
+        // with whole characters: nine cells hold four (eight cells), never half
+        // of a fifth.
+        let text = "汉".repeat(40);
+        let lines = CodeLines::new_wrapped(&text, 9);
+        assert!(
+            lines.rows.iter().all(|range| range.len() % 3 == 0),
+            "every row holds whole three-byte Han characters"
+        );
+        for index in 0..lines.rows.len() {
+            assert!(row_cells(&lines, index) <= 9, "row {index} fits");
+        }
+        assert_eq!(
+            lines
+                .rows
+                .iter()
+                .map(|range| range.len() / 3)
+                .collect::<Vec<_>>(),
+            vec![4; 10],
+            "ten rows of four characters"
+        );
+        assert_eq!(row_texts(&lines).concat(), text);
+    }
+
+    #[test]
+    fn a_zwj_emoji_is_never_split_between_rows() {
+        // Each family emoji is one cluster two cells wide; a three-cell budget
+        // holds one at a time rather than cutting the sequence apart.
+        let family = "👨‍👩‍👧‍👦";
+        let text = family.repeat(5);
+        let lines = CodeLines::new_wrapped(&text, 3);
+        assert_eq!(row_texts(&lines), [family; 5]);
+        assert_eq!(row_texts(&lines).concat(), text);
+    }
+
     #[test]
     fn widest_row_accounts_for_tabs_and_multibyte_text() {
         let tabs = CodeLines::new("\taa\nbbb");
@@ -1330,7 +1400,7 @@ mod tests {
 
     #[test]
     fn finds_matches_inside_later_chunks_of_a_long_line() {
-        let mut text = "x".repeat(MAX_DISPLAY_CHARS);
+        let mut text = "x".repeat(MAX_DISPLAY_COLUMNS);
         text.push_str("needle");
         let lines = CodeLines::new(text);
         assert_eq!(lines.rows.len(), 2);
