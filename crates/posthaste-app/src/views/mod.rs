@@ -4137,6 +4137,39 @@ mod tests {
         );
     }
 
+    /// A text-selection drag that starts on the name field and ends on the
+    /// backdrop is not a click on the backdrop.
+    #[gpui::test]
+    async fn dragging_out_of_the_save_picker_does_not_close_it(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let _state = shell_state(&view, cx);
+
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.save_now(window, cx, widgets))
+            });
+        });
+        redraw(cx);
+        let name = cx
+            .debug_bounds("save-picker-name")
+            .expect("the name field renders");
+        let picker = cx
+            .debug_bounds("save-picker")
+            .expect("the picker renders for an untargeted draft");
+        let outside = point(picker.origin.x - gpui::px(24.), picker.center().y);
+
+        cx.simulate_mouse_move(name.center(), None, Modifiers::default());
+        cx.simulate_mouse_down(name.center(), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(outside, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().save_picker_open()),
+            "a selection drag past the dialog edge leaves it open"
+        );
+    }
+
     #[gpui::test]
     async fn cancelling_the_save_dialog_keeps_the_draft(cx: &mut TestAppContext) {
         let (_dir, view, cx) = shell_window(cx);
@@ -12351,6 +12384,10 @@ mod tests {
         open_row_menu(cx, "row-menu-environment-dev");
         click(cx, "delete-environment-dev");
         assert!(cx.debug_bounds("confirm-popover-confirm").is_some());
+        assert!(
+            cx.debug_bounds("confirm-popover-detail").is_some(),
+            "the confirmation states that private values are removed from this machine"
+        );
         click(cx, "confirm-popover-cancel");
         assert!(environment_file.exists());
 
@@ -19027,6 +19064,48 @@ mod tests {
         // `debug_bounds` keeps selectors painted on earlier frames, so only the
         // content's arrival and the result's state prove the transition.
         assert!(cx.update(|_, app| state.read(app).inspector_result().is_some()));
+    }
+
+    #[gpui::test]
+    async fn the_inspector_withholds_a_private_value(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        redraw(cx);
+        let state = shell_state(&view, cx);
+        cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_state(
+                    crate::workspace::VariableTarget::Defaults,
+                    [("token".to_owned(), "s3cret".to_owned())].into(),
+                    std::collections::BTreeSet::from(["token".to_owned()]),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        set_url(
+            &state,
+            cx,
+            "https://api.example.com/items/{{token}}".to_owned(),
+        );
+        redraw(cx);
+
+        open_inspector(cx);
+        cx.run_until_parked();
+        let inspection = cx
+            .update(|_, app| state.read(app).inspector_result().cloned())
+            .expect("the background build lands");
+
+        assert_eq!(
+            inspection.display_url, "https://api.example.com/items/••••",
+            "the inspector receives no private value and masks its placeholder"
+        );
+        assert!(
+            inspection.unresolved.is_empty(),
+            "a withheld value is not missing: {:?}",
+            inspection.unresolved
+        );
+        let serialized = serde_json::to_string(&inspection).expect("the model serializes");
+        assert!(!serialized.contains("s3cret"));
     }
 
     #[gpui::test]

@@ -58,7 +58,7 @@
 //! deleting it only makes the next startup read every request file.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -67,8 +67,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -77,6 +77,7 @@ use crate::model::{
     RequestProtocol, RequestSpec, RequestSummary, SCHEMA_VERSION, Workspace,
 };
 use crate::paths;
+use crate::secrets::{Secrets, SecretsStore};
 use crate::url_query::join_url_query;
 
 /// Directory name used when no workspace name can be derived from a file.
@@ -515,6 +516,246 @@ pub struct LoadedWorkspace {
     pub environments: Vec<LoadedEnvironment>,
     /// Per-file problems; the affected entries are absent from the lists above.
     pub issues: Vec<StorageIssue>,
+    /// Whether the loaded documents predate private markers or a stable
+    /// identity, so the one-time migration still has to rewrite them.
+    pub needs_migration: bool,
+    /// What the one-time migration did during this load.
+    pub migration: MigrationReport,
+}
+
+/// What this load's one-time migration did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// Whether legacy documents were found and migration was started.
+    pub attempted: bool,
+    /// Why migration did not finish, when it did not. The workspace documents
+    /// are left untouched in that case and the next save retries.
+    pub failure: Option<StorageIssue>,
+}
+
+impl MigrationReport {
+    /// Whether migration ran and finished.
+    pub fn succeeded(&self) -> bool {
+        self.attempted && self.failure.is_none()
+    }
+}
+
+const fn default_document_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+/// The serialized form of `workspace.json`.
+///
+/// Unlike [`Workspace`], this holds only values that a version-controlled
+/// workspace may contain: a private variable contributes its name to
+/// `private_vars`, never its value. The field is `Option` so a document written
+/// before private markers existed is distinguishable from a migrated document
+/// whose private list is empty.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkspaceDocument {
+    #[serde(default = "default_document_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    id: Uuid,
+    name: String,
+    /// Read once so a workspace from before the selection moved to the session
+    /// can adopt it; never written again.
+    #[serde(default, skip_serializing)]
+    active_environment: Option<String>,
+    #[serde(default)]
+    vars: BTreeMap<String, String>,
+    #[serde(default)]
+    private_vars: Option<Vec<String>>,
+}
+
+impl WorkspaceDocument {
+    fn from_workspace(workspace: &Workspace) -> Self {
+        Self {
+            schema_version: workspace.schema_version,
+            id: workspace.id,
+            name: workspace.name.clone(),
+            active_environment: None,
+            vars: shared_values(workspace),
+            private_vars: Some(private_names(workspace).into_iter().collect()),
+        }
+    }
+
+    /// Converts to the in-memory model and reports whether the document still
+    /// needs the one-time migration: a missing private list marks a legacy
+    /// document whose values are all shared until migration, and a nil identity
+    /// has to be assigned.
+    fn into_workspace(self) -> (Workspace, bool) {
+        let legacy = self.private_vars.is_none();
+        let needs_migration = legacy || self.id.is_nil();
+        let private: BTreeSet<String> = self.private_vars.unwrap_or_default().into_iter().collect();
+        let shared = self
+            .vars
+            .keys()
+            .filter(|name| !private.contains(*name))
+            .cloned()
+            .collect();
+        let workspace = Workspace {
+            schema_version: self.schema_version,
+            id: self.id,
+            name: self.name,
+            active_environment: self.active_environment,
+            vars: self.vars,
+            shared_vars: shared,
+            private_vars: private,
+        };
+        (workspace, needs_migration)
+    }
+}
+
+/// The serialized form of an environment document. See [`WorkspaceDocument`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EnvironmentDocument {
+    #[serde(default = "default_document_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    id: Uuid,
+    name: String,
+    #[serde(default)]
+    vars: BTreeMap<String, String>,
+    #[serde(default)]
+    private_vars: Option<Vec<String>>,
+}
+
+impl EnvironmentDocument {
+    fn from_environment(environment: &Environment) -> Self {
+        Self {
+            schema_version: environment.schema_version,
+            id: environment.id,
+            name: environment.name.clone(),
+            vars: shared_values(environment),
+            private_vars: Some(private_names(environment).into_iter().collect()),
+        }
+    }
+
+    fn into_environment(self) -> (Environment, bool) {
+        let legacy = self.private_vars.is_none();
+        let needs_migration = legacy || self.id.is_nil();
+        let private: BTreeSet<String> = self.private_vars.unwrap_or_default().into_iter().collect();
+        let shared = self
+            .vars
+            .keys()
+            .filter(|name| !private.contains(*name))
+            .cloned()
+            .collect();
+        let environment = Environment {
+            schema_version: self.schema_version,
+            id: self.id,
+            name: self.name,
+            vars: self.vars,
+            shared_vars: shared,
+            private_vars: private,
+        };
+        (environment, needs_migration)
+    }
+}
+
+/// The values a document may contain: only variables marked shared.
+fn shared_values(vars: &impl Variables) -> BTreeMap<String, String> {
+    vars.vars()
+        .iter()
+        .filter(|(name, _)| vars.shared_vars().contains(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// Every name that must not be serialized: explicitly private names plus any
+/// value absent from the shared whitelist. The union keeps a hand-edited or
+/// legacy document from leaking a value the marker forgot.
+fn private_names(vars: &impl Variables) -> BTreeSet<String> {
+    vars.private_vars()
+        .iter()
+        .cloned()
+        .chain(
+            vars.vars()
+                .keys()
+                .filter(|name| !vars.shared_vars().contains(*name))
+                .cloned(),
+        )
+        .collect()
+}
+
+/// The variable-bearing part shared by [`Workspace`] and [`Environment`].
+trait Variables {
+    fn vars(&self) -> &BTreeMap<String, String>;
+    fn shared_vars(&self) -> &BTreeSet<String>;
+    fn private_vars(&self) -> &BTreeSet<String>;
+}
+
+impl Variables for Workspace {
+    fn vars(&self) -> &BTreeMap<String, String> {
+        &self.vars
+    }
+
+    fn shared_vars(&self) -> &BTreeSet<String> {
+        &self.shared_vars
+    }
+
+    fn private_vars(&self) -> &BTreeSet<String> {
+        &self.private_vars
+    }
+}
+
+impl Variables for Environment {
+    fn vars(&self) -> &BTreeMap<String, String> {
+        &self.vars
+    }
+
+    fn shared_vars(&self) -> &BTreeSet<String> {
+        &self.shared_vars
+    }
+
+    fn private_vars(&self) -> &BTreeSet<String> {
+        &self.private_vars
+    }
+}
+
+/// The values that must be written to the machine-local document: every name
+/// marked private that currently has a value. A marked name without a value is
+/// unset and writes nothing.
+fn private_values(vars: &impl Variables) -> BTreeMap<String, String> {
+    vars.private_vars()
+        .iter()
+        .filter_map(|name| {
+            vars.vars()
+                .get(name)
+                .map(|value| (name.clone(), value.clone()))
+        })
+        .collect()
+}
+
+/// One variable scope whose private values are being stored.
+#[derive(Debug, Clone, Copy)]
+enum PrivateScope<'a> {
+    Defaults(&'a Workspace),
+    Environment(&'a Environment),
+}
+
+impl PrivateScope<'_> {
+    fn workspace_id(&self) -> Uuid {
+        match self {
+            Self::Defaults(workspace) => workspace.id,
+            Self::Environment(environment) => environment.id,
+        }
+    }
+
+    fn environment_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Defaults(_) => None,
+            Self::Environment(environment) => Some(environment.id),
+        }
+    }
+
+    fn private_values(&self) -> BTreeMap<String, String> {
+        match self {
+            Self::Defaults(workspace) => private_values(*workspace),
+            Self::Environment(environment) => private_values(*environment),
+        }
+    }
 }
 
 /// One collection's derived metadata, stored outside the workspace.
@@ -649,6 +890,13 @@ pub struct WorkspaceStore {
     /// `<cache>/Posthaste/index/<workspace-key>`, or `None` when caching is
     /// unavailable. The index is always derived, so `None` only costs reads.
     cache_root: Option<PathBuf>,
+    /// `<data>/Posthaste`, where the machine-local secrets document lives, or
+    /// `None` for a store created without a per-user data directory. Such a
+    /// store keeps private values in memory for the session only; they are
+    /// never written into the workspace.
+    data_home: Option<PathBuf>,
+    /// Private values for a store without [`Self::data_home`].
+    memory_secrets: Arc<Mutex<Secrets>>,
     indexes: Arc<Mutex<IndexState>>,
 }
 
@@ -731,7 +979,7 @@ impl WorkspaceStore {
             });
         if let Some(root) = override_path {
             return Ok(WorkspaceResolution {
-                store: Self::with_cache_dir(root, cache_dir),
+                store: Self::with_cache_and_home(root, cache_dir, data_home),
                 unavailable_remembered: None,
                 explicit: true,
             });
@@ -741,7 +989,7 @@ impl WorkspaceStore {
         if let Some(root) = remembered {
             if root.is_dir() && root.join(WORKSPACE_FILE).is_file() {
                 return Ok(WorkspaceResolution {
-                    store: Self::with_cache_dir(root, cache_dir),
+                    store: Self::with_cache_and_home(root, cache_dir, data_home),
                     unavailable_remembered: None,
                     explicit: false,
                 });
@@ -752,7 +1000,7 @@ impl WorkspaceStore {
         let data_home = data_home.ok_or(StorageError::NoDataDir)?;
         let root = data_home.join("workspace");
         Ok(WorkspaceResolution {
-            store: Self::with_cache_dir(root, cache_dir),
+            store: Self::with_cache_and_home(root, cache_dir, Some(data_home)),
             unavailable_remembered,
             explicit: false,
         })
@@ -769,16 +1017,39 @@ impl WorkspaceStore {
 
     /// Creates a store for an explicit root without request-metadata caching.
     ///
-    /// This is the constructor used by tests that exercise a full load, so
-    /// their behavior does not depend on the platform cache directory.
+    /// The store has no per-user data directory, so private variable values
+    /// live in memory for the session only. This constructor is used to
+    /// bootstrap a workspace; a loaded workspace normally comes from
+    /// [`Self::resolve`], which knows where the machine-local documents live.
     pub fn at(root: impl Into<PathBuf>) -> Self {
-        Self::new(root.into(), None)
+        Self::new(root.into(), None, None)
+    }
+
+    /// Creates a store for an explicit root whose machine-local private values
+    /// live below `data_home` (the already-resolved `Posthaste` product
+    /// directory). Request-metadata caching is disabled.
+    ///
+    /// Startup resolution uses this with the platform data directory; tests use
+    /// it with a temporary one so private values are written to a file instead
+    /// of session memory.
+    pub fn at_with_data_home(root: impl Into<PathBuf>, data_home: impl Into<PathBuf>) -> Self {
+        Self::new(root.into(), None, Some(data_home.into()))
     }
 
     /// Creates a store whose request indexes live below `cache_dir`, as
     /// `<cache_dir>/Posthaste/index/<workspace-key>`. A missing cache directory
     /// disables caching; loading and saving still succeed.
     pub fn with_cache_dir(root: impl Into<PathBuf>, cache_dir: Option<PathBuf>) -> Self {
+        Self::with_cache_and_home(root, cache_dir, None)
+    }
+
+    /// Creates a store whose request indexes live below `cache_dir` and whose
+    /// machine-local private values live below `data_home`.
+    fn with_cache_and_home(
+        root: impl Into<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        data_home: Option<PathBuf>,
+    ) -> Self {
         let root = root.into();
         let cache_root = cache_dir.map(|cache_dir| {
             cache_dir
@@ -786,20 +1057,22 @@ impl WorkspaceStore {
                 .join(CACHE_INDEX_DIR)
                 .join(workspace_key(&root).to_string())
         });
-        Self::new(root, cache_root)
+        Self::new(root, cache_root, data_home)
     }
 
     /// Creates a store whose request indexes are read from `index_root`
     /// directly. Production uses [`Self::with_cache_dir`]; this constructor
     /// keeps index tests independent of the platform cache location.
     pub fn at_cached(root: impl Into<PathBuf>, index_root: impl Into<PathBuf>) -> Self {
-        Self::new(root.into(), Some(index_root.into()))
+        Self::new(root.into(), Some(index_root.into()), None)
     }
 
-    fn new(root: PathBuf, cache_root: Option<PathBuf>) -> Self {
+    fn new(root: PathBuf, cache_root: Option<PathBuf>, data_home: Option<PathBuf>) -> Self {
         Self {
             root,
             cache_root,
+            data_home,
+            memory_secrets: Arc::new(Mutex::new(Secrets::default())),
             indexes: Arc::new(Mutex::new(IndexState::default())),
         }
     }
@@ -828,6 +1101,184 @@ impl WorkspaceStore {
     /// The workspace root directory.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The machine-local document holding this workspace's private values, or
+    /// `None` when the store has no per-user data directory.
+    pub fn secrets_path(&self, workspace_id: Uuid) -> Option<PathBuf> {
+        let data_home = self.data_home.clone()?;
+        SecretsStore::resolve_in(&self.root, workspace_id, Some(data_home))
+            .map(|store| store.path().to_path_buf())
+    }
+
+    /// The private values stored for `workspace_id`.
+    ///
+    /// A missing file is an empty set. A damaged file is reported through
+    /// `issues` with every value unset, and is left in place.
+    fn load_secrets(&self, workspace_id: Uuid, issues: &mut Vec<StorageIssue>) -> Secrets {
+        let Some(data_home) = self.data_home.clone() else {
+            return self
+                .memory_secrets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+        };
+        let Some(store) = SecretsStore::resolve_in(&self.root, workspace_id, Some(data_home))
+        else {
+            return Secrets::default();
+        };
+        match store.load() {
+            Ok(loaded) => {
+                issues.extend(loaded.issues);
+                loaded.secrets
+            }
+            Err(error) => {
+                push_error_issue(issues, &error);
+                Secrets::default()
+            }
+        }
+    }
+
+    /// The stored document, as loaded, so migration can merge scopes it does
+    /// not own and refuse to overwrite a damaged file.
+    fn load_secrets_document(&self, workspace_id: Uuid) -> Result<Option<Secrets>, StorageError> {
+        let Some(data_home) = self.data_home.clone() else {
+            let secrets = self
+                .memory_secrets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            return Ok(Some(secrets));
+        };
+        let Some(store) = SecretsStore::resolve_in(&self.root, workspace_id, Some(data_home))
+        else {
+            return Ok(None);
+        };
+        let loaded = store.load()?;
+        if let Some(issue) = loaded.issues.first() {
+            return Err(StorageError::InvalidEntry {
+                path: issue.path.clone(),
+                reason: format!(
+                    "the machine-local secrets document is unreadable and was not overwritten ({})",
+                    issue.message
+                ),
+            });
+        }
+        Ok(Some(loaded.secrets))
+    }
+
+    /// Inserts the locally stored private values into the in-memory maps.
+    ///
+    /// A private name with no stored value stays absent from `vars` and
+    /// remains in `private_vars`, so the manager can show it as unset.
+    fn merge_private_values(
+        &self,
+        workspace: &mut Workspace,
+        environments: &mut [LoadedEnvironment],
+        issues: &mut Vec<StorageIssue>,
+    ) {
+        let secrets = self.load_secrets(workspace.id, issues);
+        for name in &workspace.private_vars {
+            if let Some(value) = secrets.defaults.get(name) {
+                workspace.vars.insert(name.clone(), value.clone());
+            }
+        }
+        for loaded in environments {
+            let Some(values) = secrets.environments.get(&loaded.environment.id) else {
+                continue;
+            };
+            for name in &loaded.environment.private_vars {
+                if let Some(value) = values.get(name) {
+                    loaded.environment.vars.insert(name.clone(), value.clone());
+                }
+            }
+        }
+    }
+
+    /// Writes the private values one scope owns, before its workspace document
+    /// is rewritten.
+    ///
+    /// Entries the scope no longer lists are kept for now: a renamed key, a
+    /// deleted variable, and a value toggled to shared all look the same here,
+    /// and the workspace document that stops referencing the old name has not
+    /// been written yet. [`Self::prune_private_values`] removes them after that
+    /// write succeeds, so a failed save leaves the machine-local document able
+    /// to serve both the old and the new document.
+    fn persist_private_values(&self, scope: PrivateScope<'_>) -> Result<(), StorageError> {
+        self.update_private_values(scope, false)
+    }
+
+    /// Removes the entries a scope no longer lists, after its workspace
+    /// document was rewritten without them.
+    fn prune_private_values(&self, scope: PrivateScope<'_>) -> Result<(), StorageError> {
+        self.update_private_values(scope, true)
+    }
+
+    fn update_private_values(
+        &self,
+        scope: PrivateScope<'_>,
+        prune: bool,
+    ) -> Result<(), StorageError> {
+        let workspace_id = scope.workspace_id();
+        let desired = scope.private_values();
+        let mut secrets = match self.load_secrets_document(workspace_id)? {
+            Some(secrets) => secrets,
+            None => return Ok(()),
+        };
+        let changed = match scope.environment_id() {
+            Some(environment_id) => {
+                let before = secrets
+                    .environments
+                    .get(&environment_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut values = if prune {
+                    BTreeMap::new()
+                } else {
+                    before.clone()
+                };
+                values.extend(desired);
+                if values.is_empty() {
+                    secrets.environments.remove(&environment_id);
+                } else {
+                    secrets.environments.insert(environment_id, values);
+                }
+                before
+                    != secrets
+                        .environments
+                        .get(&environment_id)
+                        .cloned()
+                        .unwrap_or_default()
+            }
+            None => {
+                let before = secrets.defaults.clone();
+                if prune {
+                    secrets.defaults = desired;
+                } else {
+                    secrets.defaults.extend(desired);
+                }
+                before != secrets.defaults
+            }
+        };
+        if !changed {
+            return Ok(());
+        }
+        if let Some(data_home) = self.data_home.clone() {
+            let store = SecretsStore::resolve_in(&self.root, workspace_id, Some(data_home))
+                .ok_or_else(|| StorageError::InvalidEntry {
+                    path: self.root.clone(),
+                    reason:
+                        "the machine-local secrets document cannot be created for this workspace"
+                            .into(),
+                })?;
+            store.save(&secrets)?;
+        } else {
+            *self
+                .memory_secrets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = secrets;
+        }
+        Ok(())
     }
 
     /// `<root>/workspace.json`.
@@ -987,12 +1438,13 @@ impl WorkspaceStore {
 
         let canonical_path = self.workspace_file();
         let mut issues = Vec::new();
-        let workspace = if canonical_path.is_file() {
-            match read_versioned::<Workspace>(&canonical_path) {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    self.substitute_damaged_workspace(&canonical_path, &error, &mut issues)
-                }
+        let (workspace, needs_migration) = if canonical_path.is_file() {
+            match read_versioned::<WorkspaceDocument>(&canonical_path) {
+                Ok(document) => document.into_workspace(),
+                Err(error) => (
+                    self.substitute_damaged_workspace(&canonical_path, &error, &mut issues),
+                    false,
+                ),
             }
         } else {
             if !self.root_is_empty()? {
@@ -1004,12 +1456,15 @@ impl WorkspaceStore {
                 });
             }
             let workspace = Workspace::new(DEFAULT_WORKSPACE_NAME);
-            write_document_atomic(&canonical_path, &workspace)?;
+            write_document_atomic(
+                &canonical_path,
+                &WorkspaceDocument::from_workspace(&workspace),
+            )?;
             issues.extend(self.write_dotfiles());
-            workspace
+            (workspace, false)
         };
 
-        self.load_contents(workspace, issues)
+        self.load_contents(workspace, needs_migration, issues)
     }
 
     /// Loads a workspace the user named explicitly, without creating anything.
@@ -1050,11 +1505,15 @@ impl WorkspaceStore {
         }
 
         let mut issues = Vec::new();
-        let workspace = match read_versioned::<Workspace>(&canonical_path) {
-            Ok(workspace) => workspace,
-            Err(error) => self.substitute_damaged_workspace(&canonical_path, &error, &mut issues),
-        };
-        self.load_contents(workspace, issues)
+        let (workspace, needs_migration) =
+            match read_versioned::<WorkspaceDocument>(&canonical_path) {
+                Ok(document) => document.into_workspace(),
+                Err(error) => (
+                    self.substitute_damaged_workspace(&canonical_path, &error, &mut issues),
+                    false,
+                ),
+            };
+        self.load_contents(workspace, needs_migration, issues)
     }
 
     /// Preserves a damaged `workspace.json` and substitutes a default workspace.
@@ -1082,7 +1541,10 @@ impl WorkspaceStore {
                         error.detail()
                     ),
                 ));
-                if let Err(write_error) = write_document_atomic(canonical_path, &workspace) {
+                if let Err(write_error) = write_document_atomic(
+                    canonical_path,
+                    &WorkspaceDocument::from_workspace(&workspace),
+                ) {
                     push_error_issue(issues, &write_error);
                 }
             }
@@ -1101,9 +1563,109 @@ impl WorkspaceStore {
 
     /// Reads the documents that hang off a workspace root, creating the two
     /// collection directories when they are missing.
+    /// Moves legacy plaintext values out of the workspace documents.
+    ///
+    /// The order is the contract: identities are assigned and the in-memory
+    /// markers become private first, then the machine-local document is
+    /// written and verified, and only then are the workspace documents
+    /// rewritten with names and markers only. A failure before the rewrite
+    /// leaves every workspace document byte-identical. Because the markers are
+    /// already private, the next save writes the machine-local document first
+    /// and retries the rewrite.
+    fn migrate(
+        &self,
+        workspace: &mut Workspace,
+        environments: &mut [LoadedEnvironment],
+        workspace_legacy: bool,
+        legacy_environment_slugs: &[String],
+    ) -> Result<(), StorageError> {
+        if workspace.id.is_nil() {
+            workspace.id = Uuid::now_v7();
+        }
+        for loaded in environments.iter_mut() {
+            if legacy_environment_slugs
+                .iter()
+                .any(|slug| slug == &loaded.slug)
+                && loaded.environment.id.is_nil()
+            {
+                loaded.environment.id = Uuid::now_v7();
+            }
+        }
+
+        // Step 1: build the local document from every current value.
+        if workspace_legacy {
+            workspace.private_vars = workspace.vars.keys().cloned().collect();
+            workspace.shared_vars.clear();
+        }
+        for loaded in environments.iter_mut() {
+            if legacy_environment_slugs.contains(&loaded.slug) {
+                loaded.environment.private_vars = loaded.environment.vars.keys().cloned().collect();
+                loaded.environment.shared_vars.clear();
+            }
+        }
+
+        let Some(data_home) = self.data_home.clone() else {
+            return Ok(());
+        };
+        let store = SecretsStore::resolve_in(&self.root, workspace.id, Some(data_home))
+            .ok_or_else(|| StorageError::InvalidEntry {
+                path: self.root.clone(),
+                reason: "the machine-local secrets document cannot be created for this workspace"
+                    .into(),
+            })?;
+        let mut secrets: Secrets = self
+            .load_secrets_document(workspace.id)?
+            .unwrap_or_default();
+        if workspace_legacy {
+            secrets.defaults = workspace.vars.clone();
+        }
+        for loaded in environments.iter() {
+            if legacy_environment_slugs.contains(&loaded.slug) {
+                secrets
+                    .environments
+                    .insert(loaded.environment.id, loaded.environment.vars.clone());
+            }
+        }
+
+        // Step 2: write and verify before touching any workspace document.
+        store.save(&secrets)?;
+        let written = store.load()?;
+        if !written.issues.is_empty() || written.secrets != secrets {
+            let detail = written
+                .issues
+                .first()
+                .map(|issue| issue.message.as_str())
+                .unwrap_or("the written values do not match");
+            return Err(StorageError::InvalidEntry {
+                path: store.path().to_path_buf(),
+                reason: format!(
+                    "the machine-local secrets document could not be verified: {detail}"
+                ),
+            });
+        }
+
+        // Step 3: rewrite the documents that still hold plaintext values.
+        if workspace_legacy {
+            write_document_atomic(
+                &self.workspace_file(),
+                &WorkspaceDocument::from_workspace(workspace),
+            )?;
+        }
+        for loaded in environments.iter() {
+            if legacy_environment_slugs.contains(&loaded.slug) {
+                write_document_atomic(
+                    &self.environment_file(&loaded.slug)?,
+                    &EnvironmentDocument::from_environment(&loaded.environment),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn load_contents(
         &self,
-        workspace: Workspace,
+        mut workspace: Workspace,
+        workspace_needs_migration: bool,
         mut issues: Vec<StorageIssue>,
     ) -> Result<LoadedWorkspace, StorageError> {
         // Residue from an interrupted atomic write is never data: remove it
@@ -1126,7 +1688,7 @@ impl WorkspaceStore {
                 .then_with(|| a.collection.id.cmp(&b.collection.id))
         });
 
-        let mut environments = self.load_environments(&mut issues)?;
+        let (mut environments, legacy_environment_slugs) = self.load_environments(&mut issues)?;
         environments.sort_by(|a, b| {
             a.environment
                 .name
@@ -1135,11 +1697,44 @@ impl WorkspaceStore {
                 .then_with(|| a.slug.cmp(&b.slug))
         });
 
+        let mut needs_migration = workspace_needs_migration || !legacy_environment_slugs.is_empty();
+        let mut migration = MigrationReport::default();
+        if needs_migration && self.data_home.is_some() {
+            migration.attempted = true;
+            match self.migrate(
+                &mut workspace,
+                &mut environments,
+                workspace_needs_migration,
+                &legacy_environment_slugs,
+            ) {
+                Ok(()) => {
+                    // A scope that was already migrated reads its values from
+                    // the local document; a legacy scope still carries them in
+                    // memory, and merging rewrites the same values.
+                    self.merge_private_values(&mut workspace, &mut environments, &mut issues);
+                    needs_migration = false;
+                }
+                Err(error) => {
+                    let issue = StorageIssue::from_error(&error).unwrap_or_else(|| StorageIssue {
+                        path: self.root.clone(),
+                        message: error.detail(),
+                    });
+                    needs_migration = true;
+                    issues.push(issue.clone());
+                    migration.failure = Some(issue);
+                }
+            }
+        } else if !needs_migration {
+            self.merge_private_values(&mut workspace, &mut environments, &mut issues);
+        }
+
         Ok(LoadedWorkspace {
             workspace,
             collections,
             environments,
             issues,
+            needs_migration,
+            migration,
         })
     }
 
@@ -1192,7 +1787,10 @@ impl WorkspaceStore {
             });
         }
         let workspace = Workspace::new(name);
-        write_document_atomic(&self.workspace_file(), &workspace)?;
+        write_document_atomic(
+            &self.workspace_file(),
+            &WorkspaceDocument::from_workspace(&workspace),
+        )?;
         ensure_dir(&self.collections_dir())?;
         ensure_dir(&self.environments_dir())?;
         Ok((workspace, self.write_dotfiles()))
@@ -1689,7 +2287,7 @@ impl WorkspaceStore {
     fn load_environments(
         &self,
         issues: &mut Vec<StorageIssue>,
-    ) -> Result<Vec<LoadedEnvironment>, StorageError> {
+    ) -> Result<(Vec<LoadedEnvironment>, Vec<String>), StorageError> {
         let environments_dir = self.environments_dir();
         cleanup_temporary_files(&environments_dir);
         let entries = match fs::read_dir(&environments_dir) {
@@ -1698,14 +2296,21 @@ impl WorkspaceStore {
         };
 
         let mut loaded = Vec::new();
+        let mut legacy = Vec::new();
         for (stem, path) in documents_by_stem(entries, &environments_dir, "environment", issues) {
             if !is_valid_slug(&stem) {
                 issues.push(issue_for(&path, "invalid environment file name"));
                 continue;
             }
 
-            let environment = match read_versioned::<Environment>(&path) {
-                Ok(environment) => environment,
+            let environment = match read_versioned::<EnvironmentDocument>(&path) {
+                Ok(document) => {
+                    let (environment, needs_migration) = document.into_environment();
+                    if needs_migration {
+                        legacy.push(stem.clone());
+                    }
+                    environment
+                }
                 Err(error) => {
                     push_error_issue(issues, &error);
                     continue;
@@ -1717,7 +2322,7 @@ impl WorkspaceStore {
             });
         }
 
-        Ok(loaded)
+        Ok((loaded, legacy))
     }
 
     /// Creates a collection with a unique slug derived from `name`.
@@ -1829,20 +2434,60 @@ impl WorkspaceStore {
 
     /// Saves an environment to `environments/<slug>.json`. A rename that
     /// changes the slug moves the file first with [`Self::move_environment`].
+    ///
+    /// Private values are written to the machine-local document first; if that
+    /// write fails, the environment document is left byte-identical.
     pub fn save_environment(
         &self,
         slug: &str,
         environment: &Environment,
     ) -> Result<SaveReport, StorageError> {
+        self.persist_private_values(PrivateScope::Environment(environment))?;
         let path = self.environment_file(slug)?;
-        write_document_atomic(&path, environment)?;
+        write_document_atomic(&path, &EnvironmentDocument::from_environment(environment))?;
+        self.prune_private_values(PrivateScope::Environment(environment))?;
         Ok(SaveReport::written(path))
     }
 
+    /// Writes only the machine-local values owned by the workspace defaults,
+    /// leaving every workspace document untouched.
+    ///
+    /// Background autosave uses this before scheduling the document write, so
+    /// a failed local write can stop the document write from happening.
+    pub fn save_private_defaults(&self, workspace: &Workspace) -> Result<(), StorageError> {
+        self.persist_private_values(PrivateScope::Defaults(workspace))
+    }
+
+    /// Writes only the machine-local values owned by one environment, leaving
+    /// every workspace document untouched.
+    pub fn save_private_environment(&self, environment: &Environment) -> Result<(), StorageError> {
+        self.persist_private_values(PrivateScope::Environment(environment))
+    }
+
+    /// Removes workspace-default entries the workspace no longer lists, after
+    /// the background writer reports `workspace.json` as written.
+    ///
+    /// The background path writes the document itself, so this is the second
+    /// half of the ordering [`Self::save_workspace`] performs in one call.
+    pub fn prune_private_defaults(&self, workspace: &Workspace) -> Result<(), StorageError> {
+        self.prune_private_values(PrivateScope::Defaults(workspace))
+    }
+
+    /// Removes environment entries the environment no longer lists, after the
+    /// background writer reports its document as written.
+    pub fn prune_private_environment(&self, environment: &Environment) -> Result<(), StorageError> {
+        self.prune_private_values(PrivateScope::Environment(environment))
+    }
+
     /// Saves `workspace.json`.
+    ///
+    /// Private values are written to the machine-local document first; if that
+    /// write fails, `workspace.json` is left byte-identical.
     pub fn save_workspace(&self, workspace: &Workspace) -> Result<SaveReport, StorageError> {
+        self.persist_private_values(PrivateScope::Defaults(workspace))?;
         let path = self.workspace_file();
-        write_document_atomic(&path, workspace)?;
+        write_document_atomic(&path, &WorkspaceDocument::from_workspace(workspace))?;
+        self.prune_private_values(PrivateScope::Defaults(workspace))?;
         Ok(SaveReport::written(path))
     }
 
@@ -1980,8 +2625,59 @@ impl WorkspaceStore {
     }
 
     /// Deletes one environment file, whichever container extension it uses.
+    ///
+    /// The environment's machine-local values are removed as well. The
+    /// environment identity is read from its document before the file is
+    /// deleted; a document that cannot be read leaves the local entry in place
+    /// rather than guessing, and the deletion still succeeds.
     pub fn delete_environment(&self, slug: &str) -> Result<(), StorageError> {
-        remove_document(&self.environment_file(slug)?)
+        let path = self.environment_file(slug)?;
+        let environment_id = read_versioned::<EnvironmentDocument>(&path)
+            .ok()
+            .map(|document| document.id)
+            .filter(|id| !id.is_nil());
+        remove_document(&path)?;
+        if let Some(environment_id) = environment_id {
+            let workspace_id = read_versioned::<WorkspaceDocument>(&self.workspace_file())
+                .ok()
+                .map(|document| document.id)
+                .filter(|id| !id.is_nil());
+            if let Some(workspace_id) = workspace_id {
+                self.forget_environment_values(workspace_id, environment_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes one environment's entry from the machine-local document.
+    fn forget_environment_values(
+        &self,
+        workspace_id: Uuid,
+        environment_id: Uuid,
+    ) -> Result<(), StorageError> {
+        let mut secrets = match self.load_secrets_document(workspace_id)? {
+            Some(secrets) => secrets,
+            None => return Ok(()),
+        };
+        if secrets.environments.remove(&environment_id).is_none() {
+            return Ok(());
+        }
+        if let Some(data_home) = self.data_home.clone() {
+            let store = SecretsStore::resolve_in(&self.root, workspace_id, Some(data_home))
+                .ok_or_else(|| StorageError::InvalidEntry {
+                    path: self.root.clone(),
+                    reason:
+                        "the machine-local secrets document cannot be created for this workspace"
+                            .into(),
+                })?;
+            store.save(&secrets)?;
+        } else {
+            *self
+                .memory_secrets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = secrets;
+        }
+        Ok(())
     }
 
     /// The slug a collection would receive if renamed to `name`, excluding
@@ -2309,6 +3005,18 @@ impl Versioned for Workspace {
     }
 }
 
+impl Versioned for WorkspaceDocument {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
+impl Versioned for EnvironmentDocument {
+    fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+}
+
 impl Versioned for Collection {
     fn schema_version(&self) -> u32 {
         self.schema_version
@@ -2436,6 +3144,19 @@ impl JsonStore {
         Ok(contents.into_bytes())
     }
 
+    /// Serializes `workspace.json` as the workspace writer does, keeping
+    /// private values out of the document. Callers that persist a workspace
+    /// outside [`WorkspaceStore`] use this rather than [`Self::encode`].
+    pub fn encode_workspace(&self, workspace: &Workspace) -> Result<Vec<u8>, StorageError> {
+        self.encode(&WorkspaceDocument::from_workspace(workspace))
+    }
+
+    /// Serializes an environment document as the workspace writer does,
+    /// keeping private values out of the document.
+    pub fn encode_environment(&self, environment: &Environment) -> Result<Vec<u8>, StorageError> {
+        self.encode(&EnvironmentDocument::from_environment(environment))
+    }
+
     /// Encoded bytes straight to the atomic writer.
     pub fn write_encoded(&self, bytes: &[u8]) -> Result<(), StorageError> {
         persist_bytes_atomic(&self.path, bytes)
@@ -2536,7 +3257,7 @@ fn quarantine_document(path: &Path) -> Result<PathBuf, StorageError> {
 /// `Path::starts_with` compares components only, so a path that leaves the root
 /// through `..` and names something there would otherwise pass. Every component
 /// after the root prefix is required to be a normal name.
-fn is_beneath(root: &Path, path: &Path) -> bool {
+pub(crate) fn is_beneath(root: &Path, path: &Path) -> bool {
     if !path.starts_with(root) {
         return false;
     }
@@ -2898,6 +3619,41 @@ mod tests {
         (dir, store)
     }
 
+    /// A store whose machine-local documents live in `Posthaste` beside the
+    /// workspace inside the same temporary directory.
+    fn store_with_data_home() -> (TempDir, WorkspaceStore, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("workspace");
+        let data_home = dir.path().join("Posthaste");
+        fs::create_dir_all(&root).expect("workspace root");
+        fs::create_dir_all(&data_home).expect("data home");
+        let store = WorkspaceStore::with_cache_and_home(&root, None, Some(data_home.clone()));
+        (dir, store, data_home)
+    }
+
+    fn files_under(root: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory).expect("read dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+
+    fn stored_defaults(store: &WorkspaceStore, workspace_id: Uuid) -> BTreeMap<String, String> {
+        let path = store.secrets_path(workspace_id).expect("secrets path");
+        let text = fs::read_to_string(path).expect("read secrets");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("parse secrets");
+        serde_json::from_value(value["defaults"].clone()).expect("defaults")
+    }
+
     fn read_collection(store: &WorkspaceStore, slug: &str) -> Collection {
         let path = store.collection_file(slug).unwrap();
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
@@ -2908,9 +3664,9 @@ mod tests {
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    fn read_environment(store: &WorkspaceStore, slug: &str) -> Environment {
+    fn read_environment(store: &WorkspaceStore, slug: &str) -> EnvironmentDocument {
         let path = store.environment_file(slug).unwrap();
-        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        read_versioned::<EnvironmentDocument>(&path).unwrap()
     }
 
     struct SeededTree {
@@ -2957,6 +3713,641 @@ mod tests {
             .iter_mut()
             .find(|entry| entry.collection.id == slug)
             .expect("collection loaded")
+    }
+
+    #[test]
+    fn shared_values_round_trip_while_private_values_stay_out_of_the_workspace_document() {
+        let (_dir, store) = store();
+        store.bootstrap().expect("bootstrap");
+        let mut workspace = Workspace::new("demo");
+        workspace.vars.insert("HOST".into(), "example.com".into());
+        workspace.shared_vars.insert("HOST".into());
+        workspace.vars.insert("TOKEN".into(), "s3cret".into());
+        workspace.private_vars.insert("TOKEN".into());
+        workspace.private_vars.insert("MISSING".into());
+        store.save_workspace(&workspace).expect("save workspace");
+
+        let json = fs::read_to_string(store.workspace_file()).expect("read workspace");
+        assert!(json.contains("example.com"), "{json}");
+        assert!(!json.contains("s3cret"), "{json}");
+        assert!(
+            json.contains("\"private_vars\":[\"MISSING\",\"TOKEN\"]"),
+            "{json}"
+        );
+
+        let loaded = store.load().expect("reload");
+        assert_eq!(
+            loaded.workspace.vars.get("HOST").map(String::as_str),
+            Some("example.com")
+        );
+        assert_eq!(
+            loaded.workspace.vars.get("TOKEN").map(String::as_str),
+            Some("s3cret"),
+            "the private value is merged back from the machine-local store"
+        );
+        assert!(!loaded.workspace.vars.contains_key("MISSING"));
+        assert!(loaded.workspace.shared_vars.contains("HOST"));
+        assert_eq!(
+            loaded.workspace.private_vars,
+            BTreeSet::from(["MISSING".to_owned(), "TOKEN".to_owned()])
+        );
+        assert!(!loaded.needs_migration);
+    }
+
+    #[test]
+    fn a_private_environment_name_round_trips_without_its_value() {
+        let (_dir, store) = store();
+        store.bootstrap().expect("bootstrap");
+        let mut environment = Environment::new("dev");
+        environment.vars.insert("TOKEN".into(), "s3cret".into());
+        environment.private_vars.insert("TOKEN".into());
+        environment.private_vars.insert("MISSING".into());
+        store
+            .save_environment("dev", &environment)
+            .expect("save environment");
+
+        let json = fs::read_to_string(store.environment_file("dev").unwrap()).expect("read");
+        assert!(!json.contains("s3cret"), "{json}");
+        assert!(
+            json.contains("\"private_vars\":[\"MISSING\",\"TOKEN\"]"),
+            "{json}"
+        );
+
+        let loaded = store.load().expect("reload");
+        let environment = loaded
+            .environments
+            .iter()
+            .find(|entry| entry.slug == "dev")
+            .expect("environment loaded");
+        assert_eq!(
+            environment
+                .environment
+                .vars
+                .get("TOKEN")
+                .map(String::as_str),
+            Some("s3cret"),
+            "the private value is merged back from the machine-local store"
+        );
+        assert_eq!(
+            environment.environment.private_vars,
+            BTreeSet::from(["MISSING".to_owned(), "TOKEN".to_owned()])
+        );
+        assert!(!loaded.needs_migration);
+    }
+
+    #[test]
+    fn a_legacy_workspace_document_loads_every_value_as_shared_and_needs_migration() {
+        let (_dir, store) = store();
+        store.bootstrap().expect("bootstrap");
+        fs::write(
+            store.workspace_file(),
+            r#"{"schema_version":1,"name":"old","active_environment":"staging","vars":{"TOKEN":"legacy-secret"}}"#,
+        )
+        .expect("write legacy workspace");
+
+        let loaded = store.load().expect("legacy workspace loads");
+
+        assert_eq!(loaded.workspace.id, Uuid::nil());
+        assert_eq!(
+            loaded.workspace.active_environment.as_deref(),
+            Some("staging")
+        );
+        assert_eq!(
+            loaded.workspace.vars.get("TOKEN").map(String::as_str),
+            Some("legacy-secret")
+        );
+        assert_eq!(
+            loaded.workspace.shared_vars,
+            BTreeSet::from(["TOKEN".to_owned()])
+        );
+        assert!(loaded.workspace.private_vars.is_empty());
+        assert!(loaded.needs_migration, "the document still needs an id");
+    }
+
+    #[test]
+    fn a_legacy_environment_document_loads_without_an_id_and_needs_migration() {
+        let (_dir, store) = store();
+        store.bootstrap().expect("bootstrap");
+        fs::write(
+            store.environment_file("dev").expect("environment path"),
+            r#"{"schema_version":1,"name":"dev","vars":{"TOKEN":"legacy-secret"}}"#,
+        )
+        .expect("write legacy environment");
+
+        let loaded = store.load().expect("legacy environment loads");
+
+        let entry = loaded
+            .environments
+            .iter()
+            .find(|entry| entry.slug == "dev")
+            .expect("environment loaded");
+        assert_eq!(entry.environment.id, Uuid::nil());
+        assert_eq!(
+            entry.environment.vars.get("TOKEN").map(String::as_str),
+            Some("legacy-secret")
+        );
+        assert_eq!(
+            entry.environment.shared_vars,
+            BTreeSet::from(["TOKEN".to_owned()])
+        );
+        assert!(entry.environment.private_vars.is_empty());
+        assert!(loaded.needs_migration, "the environment still needs an id");
+    }
+
+    #[test]
+    fn loading_merges_private_values_and_keeps_an_absent_value_unset() {
+        let (_dir, store, _data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        let mut workspace = Workspace::new("demo");
+        workspace.vars.insert("TOKEN".into(), "s3cret".into());
+        workspace.private_vars.insert("TOKEN".into());
+        workspace.private_vars.insert("MISSING".into());
+        store.save_workspace(&workspace).expect("save");
+
+        let loaded = store.load().expect("load");
+
+        assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
+        assert_eq!(
+            loaded.workspace.vars.get("TOKEN").map(String::as_str),
+            Some("s3cret")
+        );
+        assert!(!loaded.workspace.vars.contains_key("MISSING"));
+        assert!(loaded.workspace.private_vars.contains("MISSING"));
+        assert!(!loaded.needs_migration);
+    }
+
+    #[test]
+    fn a_failed_secrets_write_leaves_the_workspace_document_byte_identical() {
+        let (_dir, store, data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        let before = fs::read(store.workspace_file()).expect("read workspace");
+        let mut workspace = Workspace::new("demo");
+        workspace.vars.insert("TOKEN".into(), "s3cret".into());
+        workspace.private_vars.insert("TOKEN".into());
+        // A file where the secrets directory belongs makes every local write
+        // fail before the destination can be created.
+        fs::write(data_home.join(crate::secrets::SECRETS_DIR), "blocked").expect("block");
+
+        store
+            .save_workspace(&workspace)
+            .expect_err("the local write fails");
+
+        assert_eq!(
+            fs::read(store.workspace_file()).expect("read workspace"),
+            before,
+            "the workspace document was not rewritten"
+        );
+    }
+
+    #[test]
+    fn legacy_documents_migrate_every_value_out_of_the_workspace() {
+        let (_dir, store, _data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        fs::write(
+            store.workspace_file(),
+            r#"{"schema_version":1,"name":"old","vars":{"HOST":"example.com","TOKEN":"legacy-secret"}}"#,
+        )
+        .expect("write legacy workspace");
+        fs::write(
+            store.environment_file("dev").expect("environment path"),
+            r#"{"schema_version":1,"name":"dev","vars":{"TOKEN":"dev-legacy-secret"}}"#,
+        )
+        .expect("write legacy environment");
+
+        let loaded = store.load().expect("migration completes");
+
+        assert!(!loaded.needs_migration);
+        assert!(loaded.migration.succeeded());
+        assert!(!loaded.workspace.id.is_nil());
+        assert_eq!(
+            loaded.workspace.vars.get("TOKEN").map(String::as_str),
+            Some("legacy-secret")
+        );
+        assert_eq!(
+            loaded.workspace.private_vars,
+            BTreeSet::from(["HOST".to_owned(), "TOKEN".to_owned()])
+        );
+        assert!(loaded.workspace.shared_vars.is_empty());
+        let environment = loaded
+            .environments
+            .iter()
+            .find(|entry| entry.slug == "dev")
+            .expect("environment loaded");
+        assert!(!environment.environment.id.is_nil());
+        assert_eq!(
+            environment
+                .environment
+                .vars
+                .get("TOKEN")
+                .map(String::as_str),
+            Some("dev-legacy-secret")
+        );
+
+        let workspace_json = fs::read_to_string(store.workspace_file()).expect("read");
+        assert!(
+            !workspace_json.contains("legacy-secret"),
+            "{workspace_json}"
+        );
+        assert!(!workspace_json.contains("example.com"), "{workspace_json}");
+        assert!(workspace_json.contains("private_vars"), "{workspace_json}");
+        let environment_json =
+            fs::read_to_string(store.environment_file("dev").expect("path")).expect("read");
+        assert!(
+            !environment_json.contains("dev-legacy-secret"),
+            "{environment_json}"
+        );
+
+        let secrets = store
+            .secrets_path(loaded.workspace.id)
+            .expect("secrets path");
+        let secrets_json = fs::read_to_string(&secrets).expect("read secrets");
+        assert!(secrets_json.contains("legacy-secret"), "{secrets_json}");
+        assert!(secrets_json.contains("dev-legacy-secret"), "{secrets_json}");
+
+        // No file under the workspace root holds a pre-migration value,
+        // including any residue an interrupted write could have left.
+        for path in files_under(store.root()) {
+            let contents = fs::read(&path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&contents);
+            assert!(
+                !text.contains("legacy-secret") && !text.contains("dev-legacy-secret"),
+                "{} still holds a private value",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_migration_leaves_legacy_documents_and_the_next_save_retries() {
+        let (_dir, store, data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        fs::write(
+            store.workspace_file(),
+            r#"{"schema_version":1,"name":"old","vars":{"TOKEN":"legacy-secret"}}"#,
+        )
+        .expect("write legacy workspace");
+        fs::write(
+            store.environment_file("dev").expect("environment path"),
+            r#"{"schema_version":1,"name":"dev","vars":{"TOKEN":"dev-legacy-secret"}}"#,
+        )
+        .expect("write legacy environment");
+        let before_workspace = fs::read(store.workspace_file()).expect("read");
+        let before_environment =
+            fs::read(store.environment_file("dev").expect("path")).expect("read");
+        fs::write(data_home.join(crate::secrets::SECRETS_DIR), "blocked").expect("block");
+
+        let loaded = store.load().expect("load itself still succeeds");
+
+        assert!(loaded.needs_migration);
+        assert!(loaded.migration.attempted);
+        assert!(loaded.migration.failure.is_some());
+        assert_eq!(
+            fs::read(store.workspace_file()).expect("read"),
+            before_workspace
+        );
+        assert_eq!(
+            fs::read(store.environment_file("dev").expect("path")).expect("read"),
+            before_environment
+        );
+        assert_eq!(
+            loaded.workspace.vars.get("TOKEN").map(String::as_str),
+            Some("legacy-secret"),
+            "the value stays usable for the session"
+        );
+        assert!(loaded.workspace.private_vars.contains("TOKEN"));
+
+        // Once the destination is writable, the next save writes the local
+        // document first and then the rewritten workspace document.
+        fs::remove_file(data_home.join(crate::secrets::SECRETS_DIR)).expect("unblock");
+        store
+            .save_workspace(&loaded.workspace)
+            .expect("retry succeeds");
+        let workspace_json = fs::read_to_string(store.workspace_file()).expect("read");
+        assert!(
+            !workspace_json.contains("legacy-secret"),
+            "{workspace_json}"
+        );
+        assert!(workspace_json.contains("TOKEN"), "{workspace_json}");
+        let environment = loaded
+            .environments
+            .iter()
+            .find(|entry| entry.slug == "dev")
+            .expect("environment");
+        store
+            .save_environment("dev", &environment.environment)
+            .expect("environment retry");
+        let environment_json =
+            fs::read_to_string(store.environment_file("dev").expect("path")).expect("read");
+        assert!(
+            !environment_json.contains("dev-legacy-secret"),
+            "{environment_json}"
+        );
+    }
+
+    #[cfg(windows)]
+    fn make_read_only(path: &Path) {
+        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions).expect("read only");
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn make_writable(path: &Path) {
+        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions).expect("writable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_workspace_rewrite_leaves_every_legacy_document_intact() {
+        let (_dir, store, _data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        fs::write(
+            store.workspace_file(),
+            r#"{"schema_version":1,"name":"old","vars":{"TOKEN":"legacy-secret"}}"#,
+        )
+        .expect("write legacy workspace");
+        fs::write(
+            store.environment_file("dev").expect("environment path"),
+            r#"{"schema_version":1,"name":"dev","vars":{"TOKEN":"dev-legacy-secret"}}"#,
+        )
+        .expect("write legacy environment");
+        let before_workspace = fs::read(store.workspace_file()).expect("read");
+        let before_environment =
+            fs::read(store.environment_file("dev").expect("path")).expect("read");
+        // Replacing a read-only destination fails on Windows, which injects the
+        // failure at the workspace document write, after the local document was
+        // written and verified.
+        make_read_only(&store.workspace_file());
+
+        let loaded = store.load().expect("load itself still succeeds");
+
+        assert!(loaded.needs_migration);
+        assert!(loaded.migration.attempted);
+        assert!(loaded.migration.failure.is_some());
+        assert_eq!(
+            fs::read(store.workspace_file()).expect("read"),
+            before_workspace,
+            "the workspace document is untouched"
+        );
+        assert_eq!(
+            fs::read(store.environment_file("dev").expect("path")).expect("read"),
+            before_environment,
+            "an environment document is not rewritten before the workspace one"
+        );
+        assert!(loaded.workspace.private_vars.contains("TOKEN"));
+        assert_eq!(
+            loaded.workspace.vars.get("TOKEN").map(String::as_str),
+            Some("legacy-secret")
+        );
+
+        make_writable(&store.workspace_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_environment_rewrite_is_retried_on_the_next_load() {
+        let (_dir, store, data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        fs::write(
+            store.workspace_file(),
+            r#"{"schema_version":1,"name":"old","vars":{"TOKEN":"legacy-secret"}}"#,
+        )
+        .expect("write legacy workspace");
+        let environment_file = store.environment_file("dev").expect("environment path");
+        fs::write(
+            &environment_file,
+            r#"{"schema_version":1,"name":"dev","vars":{"TOKEN":"dev-legacy-secret"}}"#,
+        )
+        .expect("write legacy environment");
+        make_read_only(&environment_file);
+
+        let loaded = store.load().expect("load itself still succeeds");
+
+        assert!(loaded.needs_migration);
+        assert!(loaded.migration.failure.is_some());
+        let workspace_json = fs::read_to_string(store.workspace_file()).expect("read");
+        assert!(
+            !workspace_json.contains("legacy-secret"),
+            "the workspace document was already rewritten: {workspace_json}"
+        );
+        assert!(
+            fs::read_to_string(&environment_file)
+                .expect("read")
+                .contains("dev-legacy-secret"),
+            "the environment document keeps its value until its own rewrite"
+        );
+        let secrets = fs::read_to_string(store.secrets_path(loaded.workspace.id).expect("path"))
+            .expect("read secrets");
+        assert!(secrets.contains("legacy-secret"), "{secrets}");
+        assert!(secrets.contains("dev-legacy-secret"), "{secrets}");
+
+        // The next load sees only the environment as legacy and finishes the
+        // migration without touching the already-rewritten workspace document.
+        make_writable(&environment_file);
+        let reopened =
+            WorkspaceStore::with_cache_and_home(store.root(), None, Some(data_home.clone()));
+        let retried = reopened.load().expect("the migration completes");
+        assert!(retried.migration.succeeded(), "{:?}", retried.migration);
+        assert!(!retried.needs_migration);
+        let environment = retried
+            .environments
+            .iter()
+            .find(|entry| entry.slug == "dev")
+            .expect("environment");
+        assert_eq!(
+            environment
+                .environment
+                .vars
+                .get("TOKEN")
+                .map(String::as_str),
+            Some("dev-legacy-secret")
+        );
+        let environment_json = fs::read_to_string(&environment_file).expect("read");
+        assert!(
+            !environment_json.contains("dev-legacy-secret"),
+            "{environment_json}"
+        );
+    }
+
+    #[test]
+    fn migration_is_idempotent_on_the_next_load() {
+        let (_dir, store, data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        fs::write(
+            store.workspace_file(),
+            r#"{"schema_version":1,"name":"old","vars":{"TOKEN":"legacy-secret"}}"#,
+        )
+        .expect("write legacy workspace");
+
+        let first = store.load().expect("migration completes");
+        assert!(first.migration.succeeded());
+
+        let reopened =
+            WorkspaceStore::with_cache_and_home(store.root(), None, Some(data_home.clone()));
+        let second = reopened.load().expect("second load");
+
+        assert!(!second.migration.attempted);
+        assert!(!second.needs_migration);
+        assert_eq!(
+            second.workspace.vars.get("TOKEN").map(String::as_str),
+            Some("legacy-secret")
+        );
+        let workspace_json = fs::read_to_string(reopened.workspace_file()).expect("read");
+        assert!(
+            !workspace_json.contains("legacy-secret"),
+            "{workspace_json}"
+        );
+    }
+
+    #[test]
+    fn an_unparseable_document_is_quarantined_and_not_migrated() {
+        let (_dir, store, _data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        fs::write(
+            store.workspace_file(),
+            r#"{"name":"broken","vars":{"TOKEN":"legacy-secret"}"#,
+        )
+        .expect("write damaged");
+
+        let loaded = store.load().expect("load substitutes a default");
+
+        assert!(!loaded.migration.attempted, "nothing was migrated");
+        assert!(!loaded.needs_migration);
+        let quarantined = files_under(store.root())
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(QUARANTINE_MARKER))
+            })
+            .count();
+        assert_eq!(quarantined, 1, "the damaged bytes are preserved");
+        let secrets = store
+            .secrets_path(loaded.workspace.id)
+            .expect("secrets path");
+        assert!(!secrets.exists(), "no local document was written");
+    }
+
+    #[test]
+    fn renaming_an_environment_keeps_its_private_values() {
+        let (_dir, store, _data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        let mut environment = Environment::new("dev");
+        environment.vars.insert("TOKEN".into(), "dev-secret".into());
+        environment.private_vars.insert("TOKEN".into());
+        store
+            .save_environment("dev", &environment)
+            .expect("save environment");
+
+        store
+            .move_environment("dev", "dev-two")
+            .expect("rename moves the file");
+
+        let loaded = store.load().expect("reload");
+        let renamed = loaded
+            .environments
+            .iter()
+            .find(|entry| entry.slug == "dev-two")
+            .expect("renamed environment");
+        assert_eq!(renamed.environment.id, environment.id);
+        assert_eq!(
+            renamed.environment.vars.get("TOKEN").map(String::as_str),
+            Some("dev-secret")
+        );
+    }
+
+    #[test]
+    fn renaming_a_private_variable_key_keeps_its_value_under_the_new_name() {
+        let (_dir, store, _data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        let mut workspace = Workspace::new("demo");
+        workspace.vars.insert("TOKEN".into(), "s3cret".into());
+        workspace.private_vars.insert("TOKEN".into());
+        store.save_workspace(&workspace).expect("save");
+
+        let value = workspace.vars.remove("TOKEN").expect("value");
+        workspace.private_vars.remove("TOKEN");
+        workspace.vars.insert("API_TOKEN".into(), value);
+        workspace.private_vars.insert("API_TOKEN".into());
+        store.save_workspace(&workspace).expect("save rename");
+
+        let loaded = store.load().expect("reload");
+        assert_eq!(
+            loaded.workspace.vars.get("API_TOKEN").map(String::as_str),
+            Some("s3cret")
+        );
+        assert!(!loaded.workspace.vars.contains_key("TOKEN"));
+        assert!(!loaded.workspace.private_vars.contains("TOKEN"));
+
+        // A send after the rename resolves the new name and reports the old
+        // one as missing.
+        use crate::variables::{Variables, resolve_request};
+        let vars = Variables::defaults_then(&loaded.workspace.vars, None);
+        let mut spec = RequestSpec::new("send");
+        spec.url = "https://api/{{API_TOKEN}}".into();
+        let resolved = resolve_request(&spec, &vars).expect("the new name resolves");
+        assert_eq!(resolved.url, "https://api/s3cret");
+        spec.url = "https://api/{{TOKEN}}".into();
+        assert_eq!(
+            resolve_request(&spec, &vars).expect_err("the old name is gone"),
+            vec!["TOKEN"]
+        );
+
+        let secrets = fs::read_to_string(store.secrets_path(workspace.id).expect("path"))
+            .expect("read secrets");
+        assert!(secrets.contains("API_TOKEN"), "{secrets}");
+        assert!(!secrets.contains("\"TOKEN\""), "{secrets}");
+        assert_eq!(
+            stored_defaults(&store, workspace.id),
+            BTreeMap::from([("API_TOKEN".to_owned(), "s3cret".to_owned())])
+        );
+    }
+
+    #[test]
+    fn a_rename_keeps_the_old_entry_until_the_workspace_document_is_written() {
+        let (_dir, store, _data_home) = store_with_data_home();
+        store.bootstrap().expect("bootstrap");
+        let mut workspace = Workspace::new("demo");
+        workspace.vars.insert("TOKEN".into(), "s3cret".into());
+        workspace.private_vars.insert("TOKEN".into());
+        store.save_workspace(&workspace).expect("save");
+
+        // The background path writes the local values before it schedules the
+        // document, so both names are present until the document follows.
+        let value = workspace.vars.remove("TOKEN").expect("value");
+        workspace.private_vars.remove("TOKEN");
+        workspace.vars.insert("API_TOKEN".into(), value);
+        workspace.private_vars.insert("API_TOKEN".into());
+        store
+            .save_private_defaults(&workspace)
+            .expect("local write");
+        let stored = stored_defaults(&store, workspace.id);
+        assert_eq!(stored.get("TOKEN").map(String::as_str), Some("s3cret"));
+        assert_eq!(stored.get("API_TOKEN").map(String::as_str), Some("s3cret"));
+
+        // A document write that fails leaves the old name's value in place, so
+        // the document still on disk keeps resolving.
+        let workspace_file = store.workspace_file();
+        fs::remove_file(&workspace_file).expect("remove document");
+        fs::create_dir(&workspace_file).expect("block the document path");
+        store
+            .save_workspace(&workspace)
+            .expect_err("the document write fails");
+        let stored = stored_defaults(&store, workspace.id);
+        assert_eq!(stored.get("TOKEN").map(String::as_str), Some("s3cret"));
+        assert_eq!(stored.get("API_TOKEN").map(String::as_str), Some("s3cret"));
+
+        // Once the document is written, the entry the document no longer
+        // lists is deleted.
+        fs::remove_dir(&workspace_file).expect("unblock");
+        store.save_workspace(&workspace).expect("retry succeeds");
+        assert_eq!(
+            stored_defaults(&store, workspace.id),
+            BTreeMap::from([("API_TOKEN".to_owned(), "s3cret".to_owned())])
+        );
     }
 
     #[test]
@@ -3767,13 +5158,17 @@ mod tests {
         environment
             .vars
             .insert("base_url".into(), "https://staging.example.com".into());
+        environment.shared_vars.insert("base_url".into());
         store.save_environment(&slug, &environment).unwrap();
 
         let loaded = store.load().unwrap();
         assert_eq!(loaded.environments.len(), 1);
         assert_eq!(loaded.environments[0].slug, "staging");
-        assert_eq!(loaded.environments[0].environment, environment);
-        assert_eq!(read_environment(&store, &slug), environment);
+        assert_eq!(loaded.environments[0].environment.id, environment.id);
+        assert_eq!(loaded.environments[0].environment.vars, environment.vars);
+        let document = read_environment(&store, &slug);
+        assert_eq!(document.id, environment.id);
+        assert_eq!(document.vars, environment.vars);
     }
 
     #[test]
@@ -3977,6 +5372,54 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.environments.len(), 1);
         assert_eq!(loaded.environments[0].slug, keep);
+    }
+
+    #[test]
+    fn deleting_an_environment_removes_only_its_machine_local_values() {
+        let (_dir, store, _) = store_with_data_home();
+        let loaded = store.load().expect("bootstrap");
+        let workspace_id = loaded.workspace.id;
+
+        let mut workspace = loaded.workspace;
+        workspace
+            .vars
+            .insert("TOKEN".to_owned(), "default-secret".to_owned());
+        workspace.private_vars.insert("TOKEN".to_owned());
+        store.save_workspace(&workspace).expect("save defaults");
+
+        let mut dev = Environment::new("dev");
+        dev.vars
+            .insert("DEV_TOKEN".to_owned(), "dev-secret".to_owned());
+        dev.private_vars.insert("DEV_TOKEN".to_owned());
+        let dev_id = dev.id;
+        store.save_environment("dev", &dev).expect("save dev");
+
+        let mut prod = Environment::new("prod");
+        prod.vars
+            .insert("PROD_TOKEN".to_owned(), "prod-secret".to_owned());
+        prod.private_vars.insert("PROD_TOKEN".to_owned());
+        let prod_id = prod.id;
+        store.save_environment("prod", &prod).expect("save prod");
+
+        store.delete_environment("dev").expect("delete dev");
+
+        assert!(!store.environment_file("dev").expect("path").exists());
+        let text = fs::read_to_string(store.secrets_path(workspace_id).expect("secrets path"))
+            .expect("read secrets");
+        let secrets: serde_json::Value = serde_json::from_str(&text).expect("parse secrets");
+        assert_eq!(
+            secrets["defaults"]["TOKEN"], "default-secret",
+            "the workspace defaults keep their value"
+        );
+        assert!(
+            secrets["environments"].get(dev_id.to_string()).is_none(),
+            "the deleted environment's entry is gone"
+        );
+        assert_eq!(
+            secrets["environments"][prod_id.to_string()]["PROD_TOKEN"],
+            "prod-secret",
+            "another environment is untouched"
+        );
     }
 
     #[test]
@@ -5104,7 +6547,7 @@ mod tests {
         assert!(report.is_success());
         assert_eq!(fs::read(&quarantined).unwrap(), before);
         assert_eq!(
-            read_versioned::<Workspace>(&store.workspace_file())
+            read_versioned::<WorkspaceDocument>(&store.workspace_file())
                 .unwrap()
                 .name,
             DEFAULT_WORKSPACE_NAME

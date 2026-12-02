@@ -5,7 +5,7 @@
 //! performs a full re-save so the current in-memory state eventually reaches
 //! disk, while files that failed to load are never rewritten.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use posthaste_core::interchange::{
@@ -163,6 +163,10 @@ pub struct WorkspaceState {
     pub save_status: SaveStatus,
     /// A write failed; the next mutation saves every loaded entry.
     pub needs_resync: bool,
+    /// This load moved legacy plaintext values into the machine-local document.
+    /// The app reports it once, at startup; a later load of the migrated
+    /// documents is false.
+    migrated_private_values: bool,
     /// `false` when `workspace.json` itself failed to load and must not be
     /// rewritten by a re-save.
     pub workspace_file_ok: bool,
@@ -225,6 +229,7 @@ impl WorkspaceState {
             creatable_root: None,
             save_status: SaveStatus::Idle,
             needs_resync: false,
+            migrated_private_values: loaded.migration.succeeded(),
             workspace_file_ok,
             rename_error: None,
             rename_target: None,
@@ -239,6 +244,13 @@ impl WorkspaceState {
     /// Routes subsequent autosaves through `persistence`.
     pub fn set_persistence(&mut self, persistence: Option<Persistence>) {
         self.persistence = persistence;
+    }
+
+    /// Whether the load that produced this state moved legacy plaintext
+    /// values into the machine-local document. Startup reports it once; the
+    /// migrated documents load without it afterwards.
+    pub fn migrated_private_values(&self) -> bool {
+        self.migrated_private_values
     }
 
     /// An empty, read-only workspace state used when storage is unavailable.
@@ -257,6 +269,7 @@ impl WorkspaceState {
             creatable_root,
             save_status: SaveStatus::Idle,
             needs_resync: false,
+            migrated_private_values: false,
             workspace_file_ok: false,
             rename_error: None,
             rename_target: None,
@@ -415,6 +428,40 @@ impl WorkspaceState {
         Variables::defaults_then(&self.workspace.vars, environment)
     }
 
+    /// The values a read-only surface — the script preview or the inspector —
+    /// may show.
+    ///
+    /// A name whose effective value is private is withheld, so resolution
+    /// leaves its `{{name}}` placeholder and the value never reaches the text.
+    /// The returned set names the withheld values, letting the caller mask
+    /// their placeholders and keep them out of a missing-variable notice; a
+    /// private name with no value is not withheld and is still reported as
+    /// missing.
+    pub fn masked_variables_for(
+        &self,
+        active_environment: Option<&str>,
+    ) -> (Variables, BTreeSet<String>) {
+        // The environment's value wins for a name it defines, so its marker
+        // decides whether that name is private in the effective set.
+        let mut values = self.workspace.vars.clone();
+        let mut private = self.workspace.private_vars.clone();
+        if let Some(loaded) = active_environment.and_then(|slug| self.environment(slug)) {
+            values.extend(loaded.environment.vars.clone());
+            for name in loaded.environment.vars.keys() {
+                if loaded.environment.private_vars.contains(name) {
+                    private.insert(name.clone());
+                } else {
+                    private.remove(name);
+                }
+            }
+        }
+        let withheld: BTreeSet<String> = private
+            .into_iter()
+            .filter(|name| values.remove(name.as_str()).is_some())
+            .collect();
+        (Variables::defaults_then(&values, None), withheld)
+    }
+
     /// The names available to completion, built from the same two maps as
     /// [`Self::variables_for`].
     pub fn variable_catalog(&self, active_environment: Option<&str>) -> VariableCatalog {
@@ -424,20 +471,73 @@ impl WorkspaceState {
         VariableCatalog::from_scopes(&self.workspace.vars, environment)
     }
 
-    /// Replaces one stored variable map in memory without writing it.
-    pub fn set_variables(&mut self, target: &VariableTarget, vars: BTreeMap<String, String>) {
+    /// Replaces one scope's values and private markers in memory without
+    /// writing them.
+    ///
+    /// `private` names the rows marked private, including a name with no
+    /// value. Every other value becomes shared, so the next save writes it
+    /// into the workspace document.
+    pub fn set_variable_state(
+        &mut self,
+        target: &VariableTarget,
+        vars: BTreeMap<String, String>,
+        private: BTreeSet<String>,
+    ) {
         match target {
-            VariableTarget::Defaults => self.workspace.vars = vars,
+            VariableTarget::Defaults => apply_variable_state(
+                &mut self.workspace.vars,
+                &mut self.workspace.shared_vars,
+                &mut self.workspace.private_vars,
+                vars,
+                private,
+            ),
             VariableTarget::Environment { slug } => {
                 if let Some(loaded) = self
                     .environments
                     .iter_mut()
                     .find(|loaded| loaded.slug == *slug)
                 {
-                    loaded.environment.vars = vars;
+                    apply_variable_state(
+                        &mut loaded.environment.vars,
+                        &mut loaded.environment.shared_vars,
+                        &mut loaded.environment.private_vars,
+                        vars,
+                        private,
+                    );
                 }
             }
         }
+    }
+
+    /// Writes one scope synchronously, with the machine-local document first
+    /// and the workspace document after it.
+    ///
+    /// The shared/private marker only changes once both documents agree with
+    /// it, so the caller restores the previous marker when this returns
+    /// `false`. The save outcome is recorded for the status bar either way.
+    pub fn save_variable_state_now(&mut self, target: &VariableTarget) -> bool {
+        let Some(store) = self.store.clone() else {
+            self.fail_unavailable();
+            return false;
+        };
+        let result = match target {
+            VariableTarget::Defaults if self.workspace_file_ok && !self.needs_resync => {
+                store.save_workspace(&self.workspace)
+            }
+            VariableTarget::Defaults => self.resave(&store),
+            VariableTarget::Environment { slug } => match self.environment(slug) {
+                Some(loaded) if !self.needs_resync => {
+                    store.save_environment(slug, &loaded.environment)
+                }
+                _ => self.resave(&store),
+            },
+        };
+        let succeeded = match &result {
+            Ok(report) => report.is_success(),
+            Err(_) => false,
+        };
+        self.record_save(result);
+        succeeded
     }
 
     /// Writes the currently stored values for `target`.
@@ -446,6 +546,20 @@ impl WorkspaceState {
             self.fail_unavailable();
             return;
         };
+        // A private value must reach the machine-local document before any
+        // workspace document that records its name. A failed local write stops
+        // here, so the workspace document is not rewritten without it.
+        let private = match target {
+            VariableTarget::Defaults => store.save_private_defaults(&self.workspace),
+            VariableTarget::Environment { slug } => self
+                .environment(slug)
+                .map(|loaded| store.save_private_environment(&loaded.environment))
+                .unwrap_or(Ok(())),
+        };
+        if let Err(error) = private {
+            self.record_save(Err(error));
+            return;
+        }
         let result = if let Some(persistence) = self.persistence.clone() {
             match target {
                 VariableTarget::Defaults => {
@@ -1736,6 +1850,11 @@ impl WorkspaceState {
     /// Deletes an environment after the caller confirmed. Deleting the active
     /// environment clears the in-memory selection; the app records that in the
     /// session document.
+    ///
+    /// The environment document is removed before its machine-local values
+    /// are pruned. If that local delete fails, the document state stays
+    /// authoritative: the environment is gone either way, the failure is
+    /// reported, and the value is never written back into the workspace.
     pub fn delete_environment(&mut self, slug: &str) -> bool {
         let Some(store) = self.store.clone() else {
             self.fail_unavailable();
@@ -1743,17 +1862,29 @@ impl WorkspaceState {
         };
         match store.delete_environment(slug) {
             Ok(()) => {
-                self.environments.retain(|loaded| loaded.slug != slug);
-                if self.workspace.active_environment.as_deref() == Some(slug) {
-                    self.workspace.active_environment = None;
-                }
+                self.drop_environment(slug);
                 self.record_save(Ok(SaveReport::default()));
                 true
             }
             Err(error) => {
+                let document_gone = store
+                    .environment_file(slug)
+                    .is_ok_and(|path| !path.exists());
+                if document_gone {
+                    self.drop_environment(slug);
+                }
                 self.record_save(Err(error));
-                false
+                document_gone
             }
+        }
+    }
+
+    /// Removes `slug` from the loaded list and clears it as the workspace's
+    /// recorded environment.
+    fn drop_environment(&mut self, slug: &str) {
+        self.environments.retain(|loaded| loaded.slug != slug);
+        if self.workspace.active_environment.as_deref() == Some(slug) {
+            self.workspace.active_environment = None;
         }
     }
 
@@ -2418,6 +2549,25 @@ fn validated_name<'a>(name: &'a str, error: &mut Option<String>) -> Option<&'a s
         *error = None;
         Some(name)
     }
+}
+
+/// Replaces one scope's values and markers, keeping the shared whitelist exact.
+fn apply_variable_state(
+    vars: &mut BTreeMap<String, String>,
+    shared_vars: &mut BTreeSet<String>,
+    private_vars: &mut BTreeSet<String>,
+    next_vars: BTreeMap<String, String>,
+    next_private: BTreeSet<String>,
+) {
+    // A name marked private but absent from `next_vars` is unset and keeps its
+    // marker; every other value not marked private is shared.
+    *shared_vars = next_vars
+        .keys()
+        .filter(|name| !next_private.contains(*name))
+        .cloned()
+        .collect();
+    *vars = next_vars;
+    *private_vars = next_private;
 }
 
 /// Whether two display names are the same after trimming surrounding

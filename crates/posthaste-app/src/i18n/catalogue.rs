@@ -169,7 +169,13 @@ text_table! {
     EnvironmentNameHeader => "Name" / "名称",
     EnvironmentValueHeader => "Value" / "值",
     EnvironmentNoVariables => "No variables yet" / "尚无变量",
+    EnvironmentDeletePrivateValues => "Private variable values are also removed from this machine." / "私有变量值也会从本机删除。",
     EnvironmentOverridesGlobal => "Overrides the global value" / "覆盖全局值",
+    VariablePrivacyPrivate => "Private: stays on this machine. Click to share." / "私有：仅保存在本机。点击设为共享。",
+    VariablePrivacyShared => "Shared: saved in the workspace file. Click to make private." / "共享：保存在工作区文件中。点击设为私有。",
+    VariableShowValue => "Show" / "显示",
+    VariableHideValue => "Hide" / "隐藏",
+    VariableUnset => "Unset" / "未设置",
     // The variable row menu, shared by the active environment and the
     // workspace defaults.
     VariableMenuDuplicate => "Duplicate Variable" / "复制变量",
@@ -503,6 +509,7 @@ message_table! {
     WorkspaceReadFailed => "The workspace {} could not be read: {}" / "无法读取工作区 {}：{}",
     WorkspaceCreateFailed => "The workspace at {} could not be created: {}" / "无法在 {} 创建工作区：{}",
     WorkspaceLaunchFailed => "Posthaste could not start on {}: {}" / "Posthaste 无法在 {} 启动：{}",
+    PrivateValuesMoved => "Variable values were moved out of the workspace into this machine's private data; only shared values remain in the workspace." / "变量值已从工作区移入本机的私有数据；只有共享值仍保存在工作区中。",
 
     // Import and export notices.
     ImportFailed => "Import failed: {}" / "导入失败：{}",
@@ -527,6 +534,7 @@ message_table! {
     ScriptMissingVariables => "Missing variables: {}." / "缺少变量：{}。",
     ScriptBodyTruncated => "The body is longer than {} KiB; the preview shows its start." / "正文超过 {} KiB，预览仅显示开头部分。",
     MissingVariables => "Missing variables: {}" / "缺少变量：{}",
+    VariableNameInUse => "Variable \"{}\" already exists; its value was kept." / "变量“{}”已存在，已保留其值。",
 
     // The resolved-request inspector.
     InspectBodySize => "{} bytes" / "{} 字节",

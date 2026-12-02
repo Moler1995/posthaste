@@ -637,9 +637,9 @@ fn append_transport_defaults(
 /// Composes a request for the script preview, tolerating a draft that cannot
 /// be sent yet.
 ///
-/// When the URL cannot parse — or still holds an unresolved placeholder — the
-/// query rows are appended textually with the same encoding Send uses, and
-/// braces stay readable instead of turning into `%7B%7B`. Headers are kept as
+/// When the URL cannot parse — or the target still holds an unresolved
+/// placeholder — the query rows are appended textually with the same encoding
+/// Send uses, and braces stay readable instead of turning into `%7B%7B`. Headers are kept as
 /// written, so an invalid one does not hide the rest of the preview. The
 /// returned notice names the first reason the preview is not a valid request.
 pub fn compose_canonical_lenient(spec: &RequestSpec) -> (CanonicalRequest, Option<String>) {
@@ -672,19 +672,25 @@ fn compose_lenient_inner(
     schemes: &[&str],
 ) -> (CanonicalRequest, Vec<ComposedHeader>, Option<String>) {
     let mut url = UrlComposition::preview_with(spec, schemes);
-    let textual = matches!(url, UrlComposition::Textual(_));
+    let url_valid = matches!(url, UrlComposition::Parsed(_));
+    // Query rows use the textual appender even when the URL parsed: its
+    // encoding matches Send for real values, and an unresolved placeholder
+    // stays readable instead of becoming `%7B%7B`.
+    if let UrlComposition::Parsed(parsed) = url {
+        url = UrlComposition::Textual(parsed.to_string());
+    }
     append_query_rows(&mut url, spec);
     let (headers, composed) = compose_headers(spec, &mut url);
 
     let mut notice = None;
-    if textual {
-        notice = Some(if spec.url.trim().is_empty() {
-            "The URL is empty; this preview is not a valid request yet.".to_owned()
-        } else if spec.url.contains("{{") {
-            "Unresolved placeholders remain; this preview is not a valid request yet.".to_owned()
-        } else {
-            "The URL is not valid; the preview shows it as written.".to_owned()
-        });
+    if spec.url.trim().is_empty() {
+        notice = Some("The URL is empty; this preview is not a valid request yet.".to_owned());
+    } else if preview_target_has_placeholder(spec) {
+        notice = Some(
+            "Unresolved placeholders remain; this preview is not a valid request yet.".to_owned(),
+        );
+    } else if !url_valid {
+        notice = Some("The URL is not valid; the preview shows it as written.".to_owned());
     }
     for (name, value) in &headers {
         if let Err(problem) = validate_header(name, value) {
@@ -721,8 +727,10 @@ impl UrlComposition {
     }
 
     fn preview_with(spec: &RequestSpec, schemes: &[&str]) -> Self {
-        // A brace means an unresolved placeholder; parsing would percent-encode
-        // it and the preview would no longer show what the user wrote.
+        // A brace in the URL means an unresolved placeholder; parsing would
+        // percent-encode it and the preview would no longer show what the user
+        // wrote. Query rows are appended textually afterwards for the same
+        // reason, even onto a parsed URL.
         if spec.url.contains("{{") {
             Self::Textual(spec.url.trim().to_owned())
         } else {
@@ -783,6 +791,28 @@ fn enabled_query_pairs(spec: &RequestSpec) -> Vec<(&str, &str)> {
         .filter(|row| row.enabled && !row.key.is_empty())
         .map(|row| (row.key.as_str(), row.value.as_str()))
         .collect()
+}
+
+/// Whether the preview's URL surface — the literal URL, an enabled query row,
+/// or a query credential — still carries an unresolved `{{name}}` placeholder.
+fn preview_target_has_placeholder(spec: &RequestSpec) -> bool {
+    if spec.url.contains("{{") {
+        return true;
+    }
+    if enabled_query_pairs(spec)
+        .iter()
+        .any(|(key, value)| key.contains("{{") || value.contains("{{"))
+    {
+        return true;
+    }
+    matches!(
+        &spec.auth,
+        RequestAuth::ApiKey {
+            value,
+            location: ApiKeyLocation::Query,
+            ..
+        } if value.contains("{{")
+    )
 }
 
 /// Appends one pair to a URL string without parsing it, preserving a fragment
@@ -2897,6 +2927,31 @@ mod tests {
             canonical.url,
             "https://{{host}}/items?term={{term}}&tag=two+words&api_key={{secret}}#frag",
             "braces stay readable and the fragment stays last"
+        );
+        assert!(
+            notice
+                .expect("a notice")
+                .contains("Unresolved placeholders"),
+            "the preview says it is not a valid request yet"
+        );
+    }
+
+    #[test]
+    fn lenient_composition_keeps_a_query_placeholder_readable_with_a_clean_url() {
+        let mut spec = RequestSpec::new("templated query");
+        spec.url = "https://example.com/items".into();
+        spec.query = vec![KeyValue::new("term", "{{term}}")];
+        spec.auth = RequestAuth::ApiKey {
+            key: "api_key".into(),
+            value: "{{secret}}".into(),
+            location: ApiKeyLocation::Query,
+        };
+
+        let (canonical, notice) = compose_canonical_lenient(&spec);
+
+        assert_eq!(
+            canonical.url, "https://example.com/items?term={{term}}&api_key={{secret}}",
+            "query placeholders stay readable even when the URL itself parses"
         );
         assert!(
             notice

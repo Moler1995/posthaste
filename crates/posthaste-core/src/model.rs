@@ -3,7 +3,7 @@
 //! These types are UI-agnostic and serialize to JSON. Every persisted type
 //! carries a `schema_version` so future file formats can be migrated.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -549,50 +549,81 @@ impl Collection {
 }
 
 /// Named set of variables used for `{{variable}}` substitution.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// This type is never serialized directly: storage writes it through a
+/// document that keeps private values out of the workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Environment {
-    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    /// Stable identity of this environment, assigned when it is created or at
+    /// migration for an existing document. It keys the machine-local private
+    /// values and survives a rename; a nil value marks a legacy document that
+    /// still needs its identity assigned.
+    pub id: Uuid,
     pub name: String,
-    #[serde(default)]
     pub vars: BTreeMap<String, String>,
+    /// Names whose values may be written into the shared environment document.
+    /// A variable absent from this set is private, so an empty set makes every
+    /// variable private.
+    pub shared_vars: BTreeSet<String>,
+    /// Names marked private, including a name whose machine-local value is
+    /// absent. This keeps an unset private variable visible to the manager.
+    pub private_vars: BTreeSet<String>,
 }
 
 impl Environment {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            id: Uuid::now_v7(),
             name: name.into(),
             vars: BTreeMap::new(),
+            shared_vars: BTreeSet::new(),
+            private_vars: BTreeSet::new(),
         }
     }
 }
 
 /// Root workspace metadata (`workspace.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// This type is never serialized directly: storage writes it through a
+/// document that keeps private values out of the workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
-    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    /// Stable identity of this workspace, assigned at bootstrap or at migration
+    /// for an existing document. It keys the machine-local private values, so
+    /// moving or renaming the workspace directory keeps them; a nil value marks
+    /// a legacy document that still needs its identity assigned.
+    pub id: Uuid,
     pub name: String,
     /// The environment an earlier version recorded here. It still
     /// deserializes so a workspace written before the move can adopt it once,
     /// and it is never serialized again: the selection lives in the session
     /// document, which is machine-local.
-    #[serde(default, skip_serializing)]
     pub active_environment: Option<String>,
     /// Variables available to every request, overridden by the active
     /// environment.
-    #[serde(default)]
     pub vars: BTreeMap<String, String>,
+    /// Names whose values may be written into the shared workspace document.
+    /// A variable absent from this set is private, so an empty set makes every
+    /// variable private.
+    pub shared_vars: BTreeSet<String>,
+    /// Names marked private, including a name whose machine-local value is
+    /// absent. This keeps an unset private variable visible to the manager.
+    pub private_vars: BTreeSet<String>,
 }
 
 impl Workspace {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            id: Uuid::now_v7(),
             name: name.into(),
             active_environment: None,
             vars: BTreeMap::new(),
+            shared_vars: BTreeSet::new(),
+            private_vars: BTreeSet::new(),
         }
     }
 }
@@ -778,22 +809,12 @@ mod tests {
     }
 
     #[test]
-    fn collection_and_environment_round_trip() {
+    fn collection_round_trips() {
         let collection = Collection::new("demo", "Demo Collection");
         let json = serde_json::to_string(&collection).unwrap();
         assert_eq!(
             serde_json::from_str::<Collection>(&json).unwrap(),
             collection
-        );
-
-        let mut environment = Environment::new("dev");
-        environment
-            .vars
-            .insert("base_url".into(), "https://example.com".into());
-        let json = serde_json::to_string(&environment).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Environment>(&json).unwrap(),
-            environment
         );
     }
 
@@ -1021,45 +1042,6 @@ mod tests {
         assert_eq!(spec.schema_version, SCHEMA_VERSION);
         assert_eq!(spec.method, HttpMethod::Get);
         assert_eq!(spec.body, RequestBody::None);
-    }
-
-    #[test]
-    fn workspace_round_trips_with_defaults_and_omits_the_legacy_environment() {
-        let mut workspace = Workspace::new("demo");
-        workspace.active_environment = Some("staging".to_owned());
-        workspace
-            .vars
-            .insert("host".to_owned(), "dev.example.com".to_owned());
-
-        let json = serde_json::to_string(&workspace).expect("serialize workspace");
-
-        assert!(
-            !json.contains("active_environment"),
-            "the selection lives in the session, not in workspace.json: {json}"
-        );
-        let parsed: Workspace = serde_json::from_str(&json).expect("deserialize workspace");
-        assert_eq!(parsed.vars, workspace.vars);
-        assert_eq!(parsed.active_environment, None);
-    }
-
-    #[test]
-    fn a_legacy_active_environment_still_deserializes() {
-        let json = r#"{"schema_version": 1, "name": "old", "active_environment": "staging"}"#;
-
-        let workspace: Workspace = serde_json::from_str(json).expect("legacy workspace parses");
-
-        assert_eq!(workspace.active_environment.as_deref(), Some("staging"));
-    }
-
-    #[test]
-    fn a_workspace_without_vars_loads_empty_defaults() {
-        let json = r#"{
-  "schema_version": 1,
-  "name": "minimal"
-}"#;
-        let workspace: Workspace = serde_json::from_str(json).expect("minimal workspace parses");
-        assert!(workspace.vars.is_empty());
-        assert_eq!(workspace.active_environment, None);
     }
 
     #[test]

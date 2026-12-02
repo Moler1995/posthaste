@@ -9,6 +9,7 @@
 //! and the script preview consume. The inspected variant adds each header's
 //! origin and the transport defaults the editor already lists.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ use crate::http::{
 use crate::model::{
     ApiKeyLocation, MultipartPart, RequestAuth, RequestBody, RequestProtocol, RequestSpec,
 };
-use crate::variables::{Variables, resolve_request_lossy};
+use crate::variables::{Variables, placeholders, resolve_request_lossy};
 
 /// The placeholder a hidden credential leaves in the model.
 pub const MASKED_VALUE: &str = "••••";
@@ -37,6 +38,13 @@ pub const MASKED_VALUE: &str = "••••";
 pub struct InspectionInput {
     pub spec: RequestSpec,
     pub vars: Variables,
+    /// The names `vars` omits because their effective value is private.
+    ///
+    /// Their placeholders are masked with [`MASKED_VALUE`] in every shown
+    /// field and are not reported as unresolved: a private value is withheld,
+    /// not missing. An unset private name is absent here too, so it stays
+    /// reported by name.
+    pub private_vars: BTreeSet<String>,
     pub jar: Arc<CookieJar>,
     pub assets_root: Option<PathBuf>,
 }
@@ -136,10 +144,14 @@ impl Inspection {
         let InspectionInput {
             spec,
             vars,
+            private_vars,
             jar,
             assets_root,
         } = input;
-        let (resolved, unresolved) = resolve_request_lossy(&spec, &vars);
+        let (resolved, mut unresolved) = resolve_request_lossy(&spec, &vars);
+        // A withheld value is not a missing one: the placeholder it leaves
+        // behind is masked below, and Send would resolve it on this machine.
+        unresolved.retain(|name| !private_vars.contains(name));
         let schemes = match resolved.protocol {
             RequestProtocol::Http => HTTP_SCHEMES,
             RequestProtocol::WebSocket => WS_SCHEMES,
@@ -192,11 +204,14 @@ impl Inspection {
             .iter()
             .map(|header| InspectedHeader {
                 name: header.name.clone(),
-                value: masked_value(header),
+                value: mask_private_placeholders(&masked_value(header), &private_vars),
                 origin: header.origin,
             })
             .collect();
-        let display_url = mask_query_credential(&canonical.url, &resolved.auth);
+        let display_url = mask_private_placeholders(
+            &mask_query_credential(&canonical.url, &resolved.auth),
+            &private_vars,
+        );
         let jar_role = if has_manual_cookie_header(&probe) {
             JarRole::Suppressed
         } else {
@@ -244,6 +259,32 @@ fn masked_value(header: &ComposedHeader) -> String {
     }
 }
 
+/// Replaces every placeholder naming a withheld private value with
+/// [`MASKED_VALUE`].
+///
+/// Withholding the value before composition leaves the placeholder exactly as
+/// it was written — whitespace inside the braces included — so no encoding can
+/// hide it from this pass. Resolution never re-scans a substituted value, so a
+/// literal that happens to spell a private placeholder is masked too, which is
+/// safe and rare.
+fn mask_private_placeholders(text: &str, private_vars: &BTreeSet<String>) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    for span in placeholders(text) {
+        if !private_vars.contains(&span.name) {
+            continue;
+        }
+        output.push_str(&text[copied..span.range.start]);
+        output.push_str(MASKED_VALUE);
+        copied = span.range.end;
+    }
+    if copied == 0 {
+        return text.to_owned();
+    }
+    output.push_str(&text[copied..]);
+    output
+}
+
 /// Replaces the value of the active API key's query parameter, keeping the
 /// parameter name and every other pair. A URL with no such value is returned
 /// unchanged, down to its original encoding.
@@ -266,32 +307,32 @@ fn mask_query_credential(url: &str, auth: &RequestAuth) -> String {
     let Some((base, query)) = before_fragment.split_once('?') else {
         return url.to_owned();
     };
-    // Decoding first means the name matches whatever encoding the composer
-    // chose; the rebuilt URL only replaces the pairs and is never shown with a
-    // raw value either way.
-    let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
-        .into_owned()
-        .collect();
-    let is_credential = |name: &str, value: &str| name == key && !value.is_empty();
-    if !pairs.iter().any(|(name, value)| is_credential(name, value)) {
-        return url.to_owned();
-    }
+    // Decoding only decides which pair is the credential; every other pair is
+    // copied exactly as written, so a placeholder the composer kept readable
+    // is not re-encoded out of reach.
     let mut rebuilt = String::with_capacity(query.len());
-    for (index, (name, value)) in pairs.into_iter().enumerate() {
+    let mut masked = false;
+    for (index, segment) in query.split('&').enumerate() {
         if index > 0 {
             rebuilt.push('&');
         }
-        if is_credential(&name, &value) {
+        let (name, value) = form_urlencoded::parse(segment.as_bytes())
+            .next()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .unwrap_or_default();
+        if name == *key && !value.is_empty() {
             // The mask is read by the user, so it is written as bullets rather
             // than as percent-encoded UTF-8.
             rebuilt.extend(form_urlencoded::byte_serialize(name.as_bytes()));
             rebuilt.push('=');
             rebuilt.push_str(MASKED_VALUE);
+            masked = true;
         } else {
-            let mut pair = form_urlencoded::Serializer::new(String::new());
-            pair.append_pair(&name, &value);
-            rebuilt.push_str(&pair.finish());
+            rebuilt.push_str(segment);
         }
+    }
+    if !masked {
+        return url.to_owned();
     }
     let mut result = format!("{base}?{rebuilt}");
     if let Some(fragment) = fragment {
@@ -393,6 +434,7 @@ mod tests {
         InspectionInput {
             spec,
             vars: vars(),
+            private_vars: BTreeSet::new(),
             jar: Arc::new(CookieJar::session_only("test")),
             assets_root: None,
         }
@@ -559,6 +601,84 @@ mod tests {
     }
 
     #[test]
+    fn withheld_private_values_are_masked_in_the_url_query_headers_and_body() {
+        let vars = Variables::defaults_then(
+            &BTreeMap::from([("host".to_owned(), "api.example.com".to_owned())]),
+            None,
+        );
+        let mut spec = RequestSpec::new("inspect");
+        spec.method = HttpMethod::Post;
+        spec.url = "https://{{host}}/items/{{token}}".to_owned();
+        spec.query = vec![KeyValue::new("term", "{{token}}")];
+        spec.headers = vec![
+            KeyValue::new("X-Host", "{{host}}"),
+            KeyValue::new("X-Token", "Bearer {{token}}"),
+        ];
+        spec.auth = RequestAuth::ApiKey {
+            key: "api_key".to_owned(),
+            value: "{{token}}".to_owned(),
+            location: ApiKeyLocation::Query,
+        };
+        spec.body = RequestBody::Json(r#"{"token":"{{token}}","host":"{{host}}"}"#.to_owned());
+
+        let inspection = Inspection::build(InspectionInput {
+            spec,
+            vars,
+            private_vars: BTreeSet::from(["token".to_owned()]),
+            jar: Arc::new(CookieJar::session_only("test")),
+            assets_root: None,
+        });
+
+        assert_eq!(
+            inspection.display_url, "https://api.example.com/items/••••?term=••••&api_key=••••",
+            "the shared host resolves and every private occurrence is masked"
+        );
+        let header = |name: &str| {
+            inspection
+                .headers
+                .iter()
+                .find(|header| header.name.eq_ignore_ascii_case(name))
+                .unwrap_or_else(|| panic!("{name} is listed"))
+        };
+        assert_eq!(header("X-Host").value, "api.example.com");
+        assert_eq!(header("X-Token").value, "Bearer ••••");
+        assert!(
+            inspection.unresolved.is_empty(),
+            "a withheld value is not missing: {:?}",
+            inspection.unresolved
+        );
+        assert!(inspection.can_send);
+        // Body content is never part of the model; only its summary is, so the
+        // placeholder cannot reach the view either.
+        assert_eq!(inspection.body.kind, BodyKind::Json);
+        let serialized = serde_json::to_string(&inspection).expect("the model serializes");
+        assert!(!serialized.contains("s3cret"));
+        assert!(!serialized.contains("{{token}}"));
+    }
+
+    #[test]
+    fn an_unset_private_value_is_still_reported_missing() {
+        let mut spec = json_request();
+        spec.url = "https://{{token}}/items".to_owned();
+
+        let inspection = Inspection::build(InspectionInput {
+            spec,
+            vars: vars(),
+            private_vars: BTreeSet::from(["token".to_owned()]),
+            jar: Arc::new(CookieJar::session_only("test")),
+            assets_root: None,
+        });
+
+        assert_eq!(inspection.unresolved, vec!["token".to_owned()]);
+        assert!(!inspection.can_send);
+        assert!(
+            inspection.display_url.contains("{{token}}"),
+            "a name with no value keeps its placeholder: {}",
+            inspection.display_url
+        );
+    }
+
+    #[test]
     fn local_failures_are_collected() {
         let mut spec = RequestSpec::new("inspect");
         let inspection = Inspection::build(input(spec.clone()));
@@ -689,6 +809,7 @@ mod tests {
         let inspection = Inspection::build(InspectionInput {
             spec: json_request(),
             vars: vars(),
+            private_vars: BTreeSet::new(),
             jar: jar.clone(),
             assets_root: None,
         });
@@ -707,6 +828,7 @@ mod tests {
         let inspection = Inspection::build(InspectionInput {
             spec,
             vars: vars(),
+            private_vars: BTreeSet::new(),
             jar,
             assets_root: None,
         });
@@ -1076,6 +1198,7 @@ mod tests {
             let inspection = Inspection::build(InspectionInput {
                 spec: fixture.spec.clone(),
                 vars: vars(),
+                private_vars: BTreeSet::new(),
                 jar: jar.clone(),
                 assets_root: None,
             });

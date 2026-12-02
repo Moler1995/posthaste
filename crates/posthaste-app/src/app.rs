@@ -820,6 +820,35 @@ fn is_default_draft(draft: &RequestSpec) -> bool {
         && draft.folder_id == default.folder_id
 }
 
+/// The existing key a variable row's key edit was renamed onto, if any.
+///
+/// Both rows arrive in one collected map and the later row wins, so a collision
+/// looks like a removed key plus a changed value under a key that already
+/// existed. A plain deletion removes a key without changing another, and a plain
+/// value edit changes one key without removing any, so this pattern is one key
+/// edit that landed on an existing name.
+fn renamed_onto_existing_key(
+    previous: &BTreeMap<String, String>,
+    next: &BTreeMap<String, String>,
+) -> Option<String> {
+    let removed = previous
+        .keys()
+        .filter(|key| !next.contains_key(*key))
+        .count();
+    if removed != 1 {
+        return None;
+    }
+    let mut changed = next
+        .iter()
+        .filter(|(key, value)| previous.get(*key).is_some_and(|old| old != *value))
+        .map(|(key, _)| key.clone());
+    let target = changed.next()?;
+    if changed.next().is_some() {
+        return None;
+    }
+    Some(target)
+}
+
 /// Presents a workspace-creation failure in the interface language.
 ///
 /// The name errors and the "not empty" refusal are sentences the application
@@ -1019,10 +1048,15 @@ async fn forward_http_finished(events: &Sender<TransportEvent>, event: Transport
     let _ = events.send(event).await;
 }
 
-/// The resolved request currently being executed, retained so history can be
-/// recorded without changing the executor's event payload.
+/// The request currently being executed, retained so history can be recorded
+/// without changing the executor's event payload.
 struct InFlight {
+    /// The resolved request the transport runs.
     spec: RequestSpec,
+    /// The unresolved draft the send started from. History records this one so
+    /// a private value is never written into the workspace, and a replay
+    /// resolves against the variables current at replay time.
+    draft: RequestSpec,
     started: Instant,
     started_ms: u64,
     /// The saved request the send started from, if any. Recorded on the
@@ -2195,6 +2229,15 @@ impl AppState {
             Ok(store) => WorkspaceState::load(store),
             Err(error) => WorkspaceState::unavailable(error.to_string()),
         };
+        // A migration moves every legacy plaintext value out of the workspace
+        // once; only that load reports it, so a restart of the migrated
+        // documents stays quiet. A skipped-workspace notice already explains
+        // why the remembered workspace did not open, so it wins.
+        let notice = notice.or_else(|| {
+            workspace
+                .migrated_private_values()
+                .then(|| i18n::msg(MessageKey::PrivateValuesMoved, &[]))
+        });
         // History is machine-local, keyed by the workspace root. Production
         // resolves it here; a test that did not inject a store gets an
         // in-memory list, which keeps the suite out of the user profile.
@@ -2732,9 +2775,13 @@ impl AppState {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
             return;
         };
+        let (vars, private_vars) = self
+            .workspace
+            .masked_variables_for(self.active_environment());
         let input = InspectionInput {
             spec: tab.shell.draft().clone(),
-            vars: self.workspace.variables_for(self.active_environment()),
+            vars,
+            private_vars,
             jar: self.cookies.clone(),
             assets_root: self.workspace_root().map(Path::to_path_buf),
         };
@@ -3708,10 +3755,41 @@ impl AppState {
                 }
             }
             Document::Workspace | Document::Collection { .. } | Document::Environment { .. } => {
-                if let Err(message) = &report.result {
-                    self.workspace.save_status =
-                        crate::workspace::SaveStatus::Failed(message.clone());
-                    self.workspace.needs_resync = true;
+                match &report.result {
+                    Ok(()) => {
+                        // The document now records the current private names, so
+                        // entries the save kept only until this write are no
+                        // longer referenced and can be dropped.
+                        if let Some(store) = self.workspace.store.as_ref() {
+                            let pruned = match &report.document {
+                                Document::Workspace => {
+                                    store.prune_private_defaults(&self.workspace.workspace)
+                                }
+                                Document::Environment { slug } => self
+                                    .workspace
+                                    .environments
+                                    .iter()
+                                    .find(|loaded| loaded.slug == *slug)
+                                    .map(|loaded| {
+                                        store.prune_private_environment(&loaded.environment)
+                                    })
+                                    .unwrap_or(Ok(())),
+                                _ => Ok(()),
+                            };
+                            if let Err(error) = pruned {
+                                tracing::warn!(
+                                    error = %error,
+                                    path = %report.path.display(),
+                                    "could not prune the machine-local private values"
+                                );
+                            }
+                        }
+                    }
+                    Err(message) => {
+                        self.workspace.save_status =
+                            crate::workspace::SaveStatus::Failed(message.clone());
+                        self.workspace.needs_resync = true;
+                    }
                 }
             }
         }
@@ -6115,8 +6193,16 @@ impl AppState {
         // after the preview opened, so it is the current request.
         let spec = tab.shell.draft().clone();
 
-        let vars = self.workspace.variables_for(self.active_environment());
+        let (vars, withheld) = self
+            .workspace
+            .masked_variables_for(self.active_environment());
         let (resolved, missing) = resolve_request_lossy(&spec, &vars);
+        // A private value is withheld, not missing: the preview shows its
+        // placeholder without claiming the request cannot resolve it.
+        let missing: Vec<String> = missing
+            .into_iter()
+            .filter(|name| !withheld.contains(name))
+            .collect();
         let (mut canonical, problem) = compose_canonical_lenient(&resolved);
         let truncated = cap_script_body(&mut canonical.body);
         let text = render_script(&canonical, format);
@@ -6137,20 +6223,112 @@ impl AppState {
     /// Mirrors a variable edit into the in-memory workspace and schedules the
     /// debounced file write. Resolution at Send time sees the new value
     /// immediately, even before the write completes.
+    ///
+    /// This path changes values only. The shared/private marker is supplied by
+    /// the manager through [`Self::apply_variable_state`] and
+    /// [`Self::apply_variable_privacy`]; a name added here (a quick assignment
+    /// from a marked placeholder) is shared, like every new variable.
     pub fn apply_variable_change(
         &mut self,
         target: VariableTarget,
         vars: BTreeMap<String, String>,
         cx: &mut Context<Self>,
     ) {
-        self.workspace.set_variables(&target, vars);
-        self.pending_variables.insert(target);
-        self.variable_generation = self.variable_generation.wrapping_add(1);
-        self.variable_error = None;
+        let private = match &target {
+            VariableTarget::Defaults => self.workspace.workspace.private_vars.clone(),
+            VariableTarget::Environment { slug } => self
+                .workspace
+                .environment(slug)
+                .map(|loaded| loaded.environment.private_vars.clone())
+                .unwrap_or_default(),
+        };
+        self.apply_variable_update(target, vars, private, false, cx);
+    }
+
+    /// Applies a manager edit, including the rows' shared/private markers.
+    pub(crate) fn apply_variable_state(
+        &mut self,
+        target: VariableTarget,
+        vars: BTreeMap<String, String>,
+        private: BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_variable_update(target, vars, private, false, cx);
+    }
+
+    /// Applies a shared/private marker click.
+    ///
+    /// The marker is written only when the machine-local document and the
+    /// workspace document agree with it; a failed write restores the previous
+    /// marker so the row never claims a value is protected while the workspace
+    /// file still holds it.
+    pub(crate) fn apply_variable_privacy(
+        &mut self,
+        target: VariableTarget,
+        vars: BTreeMap<String, String>,
+        private: BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_variable_update(target, vars, private, true, cx);
+    }
+
+    fn apply_variable_update(
+        &mut self,
+        target: VariableTarget,
+        mut vars: BTreeMap<String, String>,
+        private: BTreeSet<String>,
+        privacy_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (previous, previous_private) = match &target {
+            VariableTarget::Defaults => (
+                self.workspace.workspace.vars.clone(),
+                self.workspace.workspace.private_vars.clone(),
+            ),
+            VariableTarget::Environment { slug } => self
+                .workspace
+                .environment(slug)
+                .map(|loaded| {
+                    (
+                        loaded.environment.vars.clone(),
+                        loaded.environment.private_vars.clone(),
+                    )
+                })
+                .unwrap_or_default(),
+        };
+        // Renaming a row's key onto a key another row already uses is a
+        // collision, not a rename: the target row keeps its value and neither
+        // value is replaced. The collected map cannot tell both rows apart, so
+        // the edit is recognised by the removed row plus the target's changed
+        // value and undone here.
+        if let Some(key) = renamed_onto_existing_key(&previous, &vars) {
+            if let Some(value) = previous.get(&key) {
+                vars.insert(key.clone(), value.clone());
+            }
+            self.variable_error = Some(i18n::msg(MessageKey::VariableNameInUse, &[&key]));
+        } else {
+            self.variable_error = None;
+        }
+        let vars = vars;
+        self.workspace
+            .set_variable_state(&target, vars.clone(), private);
         // A variable edit can change whether a history entry's saved request
         // still resolves, and so whether its row shows a linked name.
         self.touch_navigation();
-        self.schedule_variable_save(cx, self.variable_generation);
+        if privacy_changed {
+            // Both documents are written synchronously: the marker may only
+            // stand once the local document has the value and the workspace
+            // document has been rewritten without (or with) it.
+            if !self.workspace.save_variable_state_now(&target) {
+                self.workspace
+                    .set_variable_state(&target, previous, previous_private);
+                self.bump_panels();
+            }
+        } else {
+            self.pending_variables.insert(target);
+            self.variable_generation = self.variable_generation.wrapping_add(1);
+            self.schedule_variable_save(cx, self.variable_generation);
+        }
         self.refresh_variable_catalog(cx);
         cx.notify();
     }
@@ -7885,10 +8063,10 @@ impl AppState {
         }
         self.flush_edits(cx);
 
-        let spec = self.shell().draft().clone();
+        let draft = self.shell().draft().clone();
         let active = self.active_environment.clone();
         let vars = self.workspace.variables_for(active.as_deref());
-        let spec = match resolve_request(&spec, &vars) {
+        let spec = match resolve_request(&draft, &vars) {
             Ok(resolved) => resolved,
             Err(missing) => {
                 let names = missing.join(", ");
@@ -7915,7 +8093,7 @@ impl AppState {
         let (commands, commands_rx) = mpsc::channel(WS_COMMAND_QUEUE);
         let (cancel, cancel_rx) = oneshot::channel();
         let generation = self.active_tab_mut().ws.begin_connect(
-            spec.clone(),
+            draft,
             source_request_id,
             Instant::now(),
             unix_millis_now(),
@@ -8057,16 +8235,16 @@ impl AppState {
         // A new run replaces whatever completed response the pane presented.
         self.active_tab_mut().presented_run = None;
 
-        let spec = self.shell().draft().clone();
+        let draft = self.shell().draft().clone();
         let active = self.active_environment.clone();
         let vars = self.workspace.variables_for(active.as_deref());
-        let spec = match resolve_request(&spec, &vars) {
+        let spec = match resolve_request(&draft, &vars) {
             Ok(resolved) => resolved,
             Err(missing) => {
                 let names = missing.join(", ");
                 let message = i18n::msg(MessageKey::MissingVariables, &[&names]);
                 self.variable_error = Some(message.clone());
-                self.shell_mut().reject_request(spec.id, message);
+                self.shell_mut().reject_request(draft.id, message);
                 self.schedule_session_write(cx);
                 cx.notify();
                 return;
@@ -8108,6 +8286,7 @@ impl AppState {
         let source_request_id = self.active_tab().send_source();
         self.active_tab_mut().in_flight = Some(InFlight {
             spec: spec.clone(),
+            draft,
             started: Instant::now(),
             started_ms: unix_millis_now(),
             source_request_id,
@@ -8178,7 +8357,7 @@ impl AppState {
                     HistoryEntry::cancelled(
                         flight.started_ms,
                         elapsed_millis(flight.started),
-                        &flight.spec,
+                        &flight.draft,
                     )
                     .with_source(flight.source_request_id),
                 );
@@ -8356,7 +8535,7 @@ impl AppState {
     /// The history entry one finished attempt leaves, or `None` when the tab
     /// never started an attempt.
     fn ws_history_entry(tab: &RequestTab, end: &WsEnd) -> Option<HistoryEntry> {
-        let spec = tab.ws.attempt_spec()?.clone();
+        let spec = tab.ws.attempt_draft()?.clone();
         let timestamp_ms = tab.ws.started_ms();
         let source = tab.ws.source_request_id();
         let entry = match end {
@@ -8531,7 +8710,7 @@ impl AppState {
             Ok(response) => {
                 if let Some(flight) = flight {
                     let recorded = self.record_history(
-                        HistoryEntry::completed(flight.started_ms, &flight.spec, &response)
+                        HistoryEntry::completed(flight.started_ms, &flight.draft, &response)
                             .with_source(flight.source_request_id),
                     );
                     self.tabs[index].presented_run = Some(PresentedRun::Recorded(recorded));
@@ -8559,7 +8738,7 @@ impl AppState {
                         HistoryEntry::cancelled(
                             flight.started_ms,
                             elapsed_millis(flight.started),
-                            &flight.spec,
+                            &flight.draft,
                         )
                         .with_source(flight.source_request_id),
                     );
@@ -8576,7 +8755,7 @@ impl AppState {
                         HistoryEntry::failed(
                             flight.started_ms,
                             elapsed_millis(flight.started),
-                            &flight.spec,
+                            &flight.draft,
                             message.clone(),
                         )
                         .with_source(flight.source_request_id),
@@ -8611,16 +8790,16 @@ impl AppState {
             return;
         };
         let entry = match outcome {
-            Ok(response) => HistoryEntry::completed(flight.started_ms, &flight.spec, &response),
+            Ok(response) => HistoryEntry::completed(flight.started_ms, &flight.draft, &response),
             Err(PosthasteError::Cancelled) => HistoryEntry::cancelled(
                 flight.started_ms,
                 elapsed_millis(flight.started),
-                &flight.spec,
+                &flight.draft,
             ),
             Err(error) => HistoryEntry::failed(
                 flight.started_ms,
                 elapsed_millis(flight.started),
-                &flight.spec,
+                &flight.draft,
                 error.to_string(),
             ),
         };
@@ -9005,8 +9184,10 @@ impl AppState {
         if self.tabs[index].in_flight.is_none()
             && self.tabs[index].shell.in_flight_request() == Some(request)
         {
+            let spec = self.tabs[index].shell.draft().clone();
             self.tabs[index].in_flight = Some(InFlight {
-                spec: self.tabs[index].shell.draft().clone(),
+                spec: spec.clone(),
+                draft: spec,
                 started: Instant::now(),
                 started_ms: unix_millis_now(),
                 source_request_id: self.tabs[index].send_source(),
@@ -9772,7 +9953,8 @@ mod tests {
             state.update(app, |state, cx| {
                 let spec = state.shell().draft().clone();
                 state.active_tab_mut().in_flight = Some(InFlight {
-                    spec,
+                    spec: spec.clone(),
+                    draft: spec,
                     started: Instant::now(),
                     started_ms: unix_millis_now(),
                     source_request_id: None,
@@ -12012,7 +12194,8 @@ mod tests {
         let draft = state.shell_mut().draft().clone();
         let source_request_id = state.active_tab().send_source();
         state.active_tab_mut().in_flight = Some(InFlight {
-            spec: draft,
+            spec: draft.clone(),
+            draft,
             started: Instant::now(),
             started_ms: 1_000,
             source_request_id,
@@ -12958,7 +13141,8 @@ mod tests {
                 // arrives; the cancellation entry is built from that record.
                 let spec = state.shell().draft().clone();
                 state.active_tab_mut().in_flight = Some(InFlight {
-                    spec,
+                    spec: spec.clone(),
+                    draft: spec,
                     started: Instant::now(),
                     started_ms: unix_millis_now(),
                     source_request_id: None,
@@ -13979,6 +14163,55 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn renaming_a_variable_onto_an_existing_key_keeps_both_values(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_change(
+                    VariableTarget::Defaults,
+                    [
+                        ("TOKEN".to_owned(), "secret".to_owned()),
+                        ("KEY".to_owned(), "mine".to_owned()),
+                    ]
+                    .into(),
+                    cx,
+                );
+            });
+        });
+
+        // The user renames the TOKEN row's key to KEY. The collected map holds
+        // one KEY entry and the later row's value won; the target keeps its
+        // value and the collision is reported instead.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_change(
+                    VariableTarget::Defaults,
+                    [("KEY".to_owned(), "secret".to_owned())].into(),
+                    cx,
+                );
+            });
+        });
+
+        cx.update(|app| {
+            let state = state.read(app);
+            let vars = state.workspace().variables_for(None);
+            assert_eq!(vars.get("KEY"), Some("mine"), "the target's value is kept");
+            assert_eq!(vars.get("TOKEN"), None);
+            assert!(
+                state
+                    .variable_error()
+                    .is_some_and(|message| message.contains("KEY")),
+                "{:?}",
+                state.variable_error()
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn switching_environments_flushes_pending_variable_edits(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
 
@@ -14382,6 +14615,144 @@ mod tests {
             );
         });
         assert_eq!(server.request_count(), 2);
+    }
+
+    #[gpui::test]
+    async fn history_records_the_draft_and_replays_current_private_values(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::test_support::LocalServer;
+        use gpui::AppContext as _;
+
+        let server = LocalServer::spawn(Duration::ZERO);
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path().join("workspace");
+        let data_home = dir.path().join("data").join("Posthaste");
+        let store = store_with_data_home(&root, &data_home);
+        let history_dir = dir.path().join("history");
+        std::fs::create_dir_all(&history_dir).expect("history root");
+        let state = cx.update(|cx| {
+            cx.new(|cx| {
+                AppState::new_with_store_and_history(cx, store, HistoryStore::at(&history_dir))
+            })
+        });
+        let mut widgets = cx.test_widgets(&state);
+
+        // The token is private and lives only in memory for this run.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_state(
+                    VariableTarget::Defaults,
+                    BTreeMap::from([("token".to_owned(), "first-secret".to_owned())]),
+                    BTreeSet::from(["token".to_owned()]),
+                    cx,
+                );
+            });
+        });
+
+        let url = format!("{}?token={{{{token}}}}", server.url());
+        cx.update(|app| {
+            state.update(app, |state, _| state.set_draft_url(url.clone()));
+            state.update(app, |state, cx| state.toggle_send(cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            if cx.update(|app| state.read(app).history().entries.len() == 1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            server.last_request().contains("token=first-secret"),
+            "the send resolves the private value"
+        );
+
+        let entry_id = cx.update(|app| {
+            let history = state.read(app).history();
+            assert_eq!(history.entries.len(), 1);
+            history.entries[0].id
+        });
+        let entry_path = cx.update(|app| {
+            state
+                .read(app)
+                .history()
+                .store
+                .as_ref()
+                .expect("history store")
+                .entry_file(entry_id)
+        });
+        let document = std::fs::read_to_string(&entry_path).expect("history file");
+        assert!(
+            document.contains("{{token}}"),
+            "the entry records the draft, not the resolved request: {document}"
+        );
+        assert!(
+            !document.contains("first-secret"),
+            "no private value reaches the history file: {document}"
+        );
+
+        // Replay resolves the value current at replay time, not the one the
+        // recorded run used.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_state(
+                    VariableTarget::Defaults,
+                    BTreeMap::from([("token".to_owned(), "second-secret".to_owned())]),
+                    BTreeSet::from(["token".to_owned()]),
+                    cx,
+                );
+            });
+        });
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.set_draft_url("http://127.0.0.1:1/dead");
+                state.select_history(entry_id, cx, &mut widgets);
+            });
+        });
+        cx.update(|app| {
+            state.update(app, |state, cx| state.toggle_send(cx));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cx.run_until_parked();
+            if cx.update(|app| state.read(app).history().entries.len() == 2) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            server.last_request().contains("token=second-secret"),
+            "the replay resolves the current private value: {}",
+            server.last_request()
+        );
+
+        fn read_documents(
+            dir: &std::path::Path,
+            documents: &mut Vec<(std::path::PathBuf, String)>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    read_documents(&path, documents);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    documents.push((path, text));
+                }
+            }
+        }
+        let mut documents = Vec::new();
+        read_documents(&history_dir, &mut documents);
+        assert!(!documents.is_empty(), "the runs recorded history files");
+        for (path, text) in documents {
+            assert!(
+                !text.contains("first-secret") && !text.contains("second-secret"),
+                "{} holds a private value",
+                path.display()
+            );
+        }
     }
 
     #[gpui::test]
@@ -17446,6 +17817,431 @@ mod tests {
             missing(cx),
             vec![Vec::<String>::new(), Vec::<String>::new()]
         );
+    }
+
+    /// Reads a JSON document for assertions about what was written.
+    fn json_document(path: &std::path::Path) -> serde_json::Value {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+    }
+
+    /// A workspace at `root` whose machine-local values live under `data_home`.
+    fn store_with_data_home(root: &std::path::Path, data_home: &std::path::Path) -> WorkspaceStore {
+        std::fs::create_dir_all(root).expect("workspace root");
+        std::fs::create_dir_all(data_home).expect("data home");
+        let store = WorkspaceStore::at_with_data_home(root, data_home);
+        store.load().expect("bootstrap");
+        store
+    }
+
+    #[gpui::test]
+    async fn toggling_a_variable_moves_its_value_between_the_documents(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path().join("workspace");
+        let data_home = dir.path().join("data").join("Posthaste");
+        let store = store_with_data_home(&root, &data_home);
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let values = BTreeMap::from([("TOKEN".to_owned(), "s3cret".to_owned())]);
+        let workspace_id = cx.update(|app| state.read(app).workspace().workspace.id);
+        let secrets_path = store.secrets_path(workspace_id).expect("secrets path");
+
+        // A shared value is written into the workspace document only.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_state(
+                    VariableTarget::Defaults,
+                    values.clone(),
+                    BTreeSet::new(),
+                    cx,
+                );
+                assert!(
+                    state
+                        .workspace
+                        .save_variable_state_now(&VariableTarget::Defaults)
+                );
+            });
+        });
+        let document = json_document(&store.workspace_file());
+        assert_eq!(document["vars"]["TOKEN"], "s3cret");
+        assert_eq!(document["private_vars"], serde_json::json!([]));
+        assert!(
+            !secrets_path.exists(),
+            "a shared value writes no local entry"
+        );
+
+        // Marking it private stores the value locally and removes it from the
+        // workspace document.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_privacy(
+                    VariableTarget::Defaults,
+                    values.clone(),
+                    BTreeSet::from(["TOKEN".to_owned()]),
+                    cx,
+                );
+            });
+        });
+        let document = json_document(&store.workspace_file());
+        assert!(
+            document["vars"].get("TOKEN").is_none(),
+            "the value leaves the workspace document"
+        );
+        assert_eq!(document["private_vars"], serde_json::json!(["TOKEN"]));
+        let secrets = json_document(&secrets_path);
+        assert_eq!(secrets["defaults"]["TOKEN"], "s3cret");
+
+        // Marking it shared writes the value back and drops the local copy.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_privacy(
+                    VariableTarget::Defaults,
+                    values.clone(),
+                    BTreeSet::new(),
+                    cx,
+                );
+            });
+        });
+        let document = json_document(&store.workspace_file());
+        assert_eq!(document["vars"]["TOKEN"], "s3cret");
+        assert_eq!(document["private_vars"], serde_json::json!([]));
+        let secrets = json_document(&secrets_path);
+        assert!(
+            secrets["defaults"].get("TOKEN").is_none(),
+            "the local entry is removed after the document no longer lists it"
+        );
+        cx.update(|app| {
+            let state = state.read(app);
+            assert!(
+                state.workspace.workspace.private_vars.is_empty(),
+                "the marker follows the successful writes"
+            );
+            assert_eq!(
+                state.workspace.workspace.shared_vars,
+                BTreeSet::from(["TOKEN".to_owned()])
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_migrated_workspace_reports_it_once_at_startup(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path().join("workspace");
+        let data_home = dir.path().join("data").join("Posthaste");
+        let store = store_with_data_home(&root, &data_home);
+        // Replace the bootstrapped document with one written before private
+        // markers existed, so the next load has legacy values to move.
+        std::fs::write(
+            store.workspace_file(),
+            r#"{"schema_version":1,"name":"old","vars":{"TOKEN":"legacy-secret"}}"#,
+        )
+        .expect("write legacy workspace");
+
+        let state = cx.update(|cx| cx.new(|cx| AppState::boot_on_start(cx, store.clone())));
+        let notice = cx.update(|app| state.read(app).workspace_notice().map(str::to_owned));
+        assert_eq!(notice, Some(i18n::msg(MessageKey::PrivateValuesMoved, &[])));
+        let document = json_document(&store.workspace_file());
+        assert!(
+            document["vars"].get("TOKEN").is_none(),
+            "the value left the workspace document"
+        );
+        let workspace_id = cx.update(|app| state.read(app).workspace().workspace.id);
+        let secrets_path = store.secrets_path(workspace_id).expect("secrets path");
+        assert_eq!(
+            json_document(&secrets_path)["defaults"]["TOKEN"],
+            "legacy-secret",
+            "the value moved into the machine-local document"
+        );
+
+        // The migrated documents are not legacy any more; a restart reports
+        // nothing.
+        let reopened = cx.update(|cx| cx.new(|cx| AppState::boot_on_start(cx, store)));
+        assert!(
+            cx.update(|app| reopened.read(app).workspace_notice().is_none()),
+            "the migration is reported once"
+        );
+    }
+
+    #[gpui::test]
+    async fn an_environment_marker_uses_the_environment_document(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path().join("workspace");
+        let data_home = dir.path().join("data").join("Posthaste");
+        let store = store_with_data_home(&root, &data_home);
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.create_environment(cx, "Dev").expect("dev");
+            });
+        });
+        let values = BTreeMap::from([("TOKEN".to_owned(), "dev-secret".to_owned())]);
+        let target = VariableTarget::Environment {
+            slug: "dev".to_owned(),
+        };
+        let environment_id = cx.update(|app| {
+            state
+                .read(app)
+                .workspace()
+                .environment("dev")
+                .expect("dev")
+                .environment
+                .id
+        });
+
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_state(target.clone(), values.clone(), BTreeSet::new(), cx);
+                assert!(state.workspace.save_variable_state_now(&target));
+                state.apply_variable_privacy(
+                    target.clone(),
+                    values.clone(),
+                    BTreeSet::from(["TOKEN".to_owned()]),
+                    cx,
+                );
+            });
+        });
+
+        let environment_file = store.environment_file("dev").expect("environment file");
+        let document = json_document(&environment_file);
+        assert!(document["vars"].get("TOKEN").is_none());
+        assert_eq!(document["private_vars"], serde_json::json!(["TOKEN"]));
+        let workspace_id = cx.update(|app| state.read(app).workspace().workspace.id);
+        let secrets = json_document(&store.secrets_path(workspace_id).expect("secrets path"));
+        assert_eq!(
+            secrets["environments"][environment_id.to_string()]["TOKEN"],
+            "dev-secret"
+        );
+    }
+
+    #[gpui::test]
+    async fn deleting_an_environment_reports_a_failed_local_delete_without_restoring_the_value(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path().join("workspace");
+        let data_home = dir.path().join("data").join("Posthaste");
+        let store = store_with_data_home(&root, &data_home);
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.create_environment(cx, "Dev").expect("dev");
+            });
+        });
+        let target = VariableTarget::Environment {
+            slug: "dev".to_owned(),
+        };
+        let values = BTreeMap::from([("TOKEN".to_owned(), "dev-secret".to_owned())]);
+        let workspace_id = cx.update(|app| state.read(app).workspace().workspace.id);
+        let environment_id = cx.update(|app| {
+            state
+                .read(app)
+                .workspace()
+                .environment("dev")
+                .expect("dev")
+                .environment
+                .id
+        });
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_state(target.clone(), values.clone(), BTreeSet::new(), cx);
+                assert!(state.workspace.save_variable_state_now(&target));
+                state.apply_variable_privacy(
+                    target.clone(),
+                    values.clone(),
+                    BTreeSet::from(["TOKEN".to_owned()]),
+                    cx,
+                );
+            });
+        });
+        let secrets_path = store.secrets_path(workspace_id).expect("secrets path");
+        assert!(
+            json_document(&secrets_path)["environments"]
+                .get(environment_id.to_string())
+                .is_some(),
+            "the private value starts in the machine-local document"
+        );
+
+        // A damaged local document makes the prune fail after the environment
+        // file is already gone.
+        std::fs::write(&secrets_path, "{ damaged").expect("damage secrets");
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                assert!(
+                    state.workspace.delete_environment("dev"),
+                    "the document deletion stands"
+                );
+                assert!(
+                    state.workspace.environment("dev").is_none(),
+                    "no ghost row survives a failed local delete"
+                );
+            });
+        });
+
+        cx.update(|app| {
+            assert!(
+                matches!(
+                    state.read(app).workspace().save_status,
+                    SaveStatus::Failed(_)
+                ),
+                "the failed local delete is reported"
+            );
+        });
+        assert!(!store.environment_file("dev").expect("path").exists());
+        assert_eq!(
+            std::fs::read_to_string(&secrets_path).expect("read damaged secrets"),
+            "{ damaged",
+            "the machine-local document is left as it was"
+        );
+        let document = json_document(&store.workspace_file());
+        assert_eq!(
+            document["vars"],
+            serde_json::json!({}),
+            "the value is not restored into the workspace"
+        );
+        assert_eq!(document["private_vars"], serde_json::json!([]));
+    }
+
+    #[gpui::test]
+    async fn a_failed_local_write_leaves_the_shared_marker_unchanged(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path().join("workspace");
+        let data_home = dir.path().join("data").join("Posthaste");
+        let store = store_with_data_home(&root, &data_home);
+        // A file where the secrets directory belongs makes every local write
+        // fail while the workspace document stays writable.
+        std::fs::write(data_home.join("secrets"), "blocked").expect("block the secrets directory");
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+        let values = BTreeMap::from([("TOKEN".to_owned(), "s3cret".to_owned())]);
+
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_state(
+                    VariableTarget::Defaults,
+                    values.clone(),
+                    BTreeSet::new(),
+                    cx,
+                );
+                assert!(
+                    state
+                        .workspace
+                        .save_variable_state_now(&VariableTarget::Defaults)
+                );
+            });
+        });
+        let revisions = cx.update(|app| state.read(app).panels_revision());
+
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_privacy(
+                    VariableTarget::Defaults,
+                    values.clone(),
+                    BTreeSet::from(["TOKEN".to_owned()]),
+                    cx,
+                );
+            });
+        });
+
+        cx.update(|app| {
+            let state = state.read(app);
+            assert!(
+                !state.workspace.workspace.private_vars.contains("TOKEN"),
+                "the marker stays shared when the local write failed"
+            );
+            assert_eq!(
+                state.workspace.workspace.shared_vars,
+                BTreeSet::from(["TOKEN".to_owned()])
+            );
+            assert!(
+                matches!(state.workspace.save_status, SaveStatus::Failed(_)),
+                "the failure is reported"
+            );
+            assert!(
+                state.panels_revision() > revisions,
+                "the rows reload from the restored state"
+            );
+        });
+        let document = json_document(&store.workspace_file());
+        assert_eq!(
+            document["vars"]["TOKEN"], "s3cret",
+            "the document still holds the value"
+        );
+        assert_eq!(document["private_vars"], serde_json::json!([]));
+    }
+
+    /// Every failed-save log call formats the message this status carries, so a
+    /// message that never names a value keeps that value out of the log.
+    #[gpui::test]
+    async fn a_failed_save_does_not_report_a_private_value(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path().join("workspace");
+        let data_home = dir.path().join("data").join("Posthaste");
+        let store = store_with_data_home(&root, &data_home);
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store.clone())));
+
+        // A private value is in memory and in the machine-local document.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_state(
+                    VariableTarget::Defaults,
+                    BTreeMap::from([("TOKEN".to_owned(), "first-s3cret".to_owned())]),
+                    BTreeSet::from(["TOKEN".to_owned()]),
+                    cx,
+                );
+                assert!(
+                    state
+                        .workspace
+                        .save_variable_state_now(&VariableTarget::Defaults)
+                );
+            });
+        });
+        let workspace_id = cx.update(|app| state.read(app).workspace().workspace.id);
+        let secrets_path = store.secrets_path(workspace_id).expect("secrets path");
+        assert!(
+            secrets_path.is_file(),
+            "the first value reached the document"
+        );
+
+        // A directory where the document belongs makes the next local write
+        // fail while the value it carries is still in memory.
+        std::fs::remove_file(&secrets_path).expect("remove the secrets file");
+        std::fs::create_dir(&secrets_path).expect("block the secrets path");
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_state(
+                    VariableTarget::Defaults,
+                    BTreeMap::from([("TOKEN".to_owned(), "second-s3cret".to_owned())]),
+                    BTreeSet::from(["TOKEN".to_owned()]),
+                    cx,
+                );
+            });
+        });
+        cx.executor().advance_clock(AUTOSAVE_DELAY);
+        cx.run_until_parked();
+
+        cx.update(|app| {
+            let state = state.read(app);
+            let SaveStatus::Failed(message) = &state.workspace.save_status else {
+                panic!(
+                    "the failed save is visible: {:?}",
+                    state.workspace.save_status
+                );
+            };
+            assert!(
+                message.contains(&secrets_path.display().to_string()),
+                "the report names the document: {message}"
+            );
+            assert!(
+                !message.contains("first-s3cret") && !message.contains("second-s3cret"),
+                "the report keeps both values out: {message}"
+            );
+        });
     }
 
     #[gpui::test]
@@ -20716,6 +21512,110 @@ mod tests {
         });
         let after = cx.update(|app| editor.read(app).script_text().to_owned());
         assert_eq!(after, text, "the snapshot does not follow later edits");
+    }
+
+    #[gpui::test]
+    async fn the_script_preview_withholds_private_values(cx: &mut gpui::TestAppContext) {
+        use posthaste_core::model::RequestBody;
+
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path().join("workspace");
+        let data_home = dir.path().join("data").join("Posthaste");
+        let store = store_with_data_home(&root, &data_home);
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let editor = open_editor(&state, cx);
+
+        let values = BTreeMap::from([
+            ("host".to_owned(), "api.example.com".to_owned()),
+            ("shared_path".to_owned(), "a b".to_owned()),
+            ("term".to_owned(), "two words".to_owned()),
+            ("token".to_owned(), "s3cret".to_owned()),
+        ]);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_state(
+                    VariableTarget::Defaults,
+                    values,
+                    BTreeSet::from(["token".to_owned()]),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        edit_draft(&state, cx, |spec| {
+            spec.url = "https://{{host}}/items/{{shared_path}}".into();
+            spec.query = vec![
+                KeyValue::new("term", "{{term}}"),
+                KeyValue::new("token", "{{token}}"),
+            ];
+            spec.headers = vec![
+                KeyValue::new("Authorization", "Bearer {{token}}"),
+                KeyValue::new("X-Host", "{{host}}"),
+            ];
+            spec.body = RequestBody::Json(r#"{"token":"{{token}}","host":"{{host}}"}"#.into());
+        });
+        open_script_preview(&editor, cx);
+
+        let text = cx.update(|app| editor.read(app).script_text().to_owned());
+        assert!(
+            text.contains("https://api.example.com/items/a%20b"),
+            "a shared path segment keeps Send's encoding: {text}"
+        );
+        assert!(
+            text.contains("term=two+words"),
+            "a shared query value resolves and encodes: {text}"
+        );
+        assert!(
+            text.contains("token={{token}}"),
+            "a private query value keeps its placeholder: {text}"
+        );
+        assert!(
+            text.contains("Authorization: Bearer {{token}}"),
+            "a private header value keeps its placeholder: {text}"
+        );
+        assert!(
+            text.contains("X-Host: api.example.com"),
+            "the shared header resolves: {text}"
+        );
+        assert!(
+            text.contains(r#"{"token":"{{token}}","host":"api.example.com"}"#),
+            "the body keeps the private placeholder and resolves the shared one: {text}"
+        );
+        assert!(
+            !text.contains("s3cret"),
+            "no private value reaches the preview: {text}"
+        );
+        let notice = cx.update(|app| editor.read(app).script_notice().map(str::to_owned));
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Unresolved placeholders")),
+            "the withheld value is a placeholder, not a missing variable: {notice:?}"
+        );
+        assert!(
+            !notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Missing")),
+            "a withheld value is not reported as missing: {notice:?}"
+        );
+
+        // A private placeholder in the URL keeps the shared host resolved.
+        cx.update(|app| editor.update(app, |editor, cx| editor.close_script_preview(cx)));
+        cx.run_until_parked();
+        edit_draft(&state, cx, |spec| {
+            spec.url = "https://{{host}}/items/{{token}}".into();
+        });
+        open_script_preview(&editor, cx);
+        let text = cx.update(|app| editor.read(app).script_text().to_owned());
+        assert!(
+            text.contains("https://api.example.com/items/{{token}}"),
+            "the private path placeholder stays readable: {text}"
+        );
+        assert!(
+            !text.contains("s3cret"),
+            "no private value reaches the preview: {text}"
+        );
     }
 
     #[gpui::test]

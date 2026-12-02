@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, AppContext as _, BoxShadow, ClickEvent, Context, Div, FocusHandle,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Render, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, TextAlign, Window, div, point, px, relative, svg,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, TextAlign, Window, div, point, px, relative, svg,
 };
 use posthaste_core::model::{HttpMethod, RequestProtocol};
 
@@ -1347,7 +1347,11 @@ impl Modal {
             .bg(theme::surface::overlay())
             .border_1()
             .border_color(theme::border::default())
-            .on_click(|_, _, cx| cx.stop_propagation());
+            .on_click(|_, _, cx| cx.stop_propagation())
+            // A press that starts inside the dialog never reaches the
+            // backdrop's dismiss press, even when the drag ends outside the
+            // dialog. Select-dragging a field across the edge is not a click.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         panel = match (self.height, self.max_height) {
             (Some(height), _) => panel.h(height).max_h(relative(self.max_height_fraction)),
@@ -1440,7 +1444,12 @@ impl Modal {
                 // The backdrop is a wall, not just a dimmer: presses inside the
                 // dialog's padding must not reach the surface behind it.
                 .occlude()
-                .on_click(move |_, window, cx| (backdrop_state)(window, cx))
+                // Dismiss on the press, not the release: a click event fires
+                // whenever the release lands on the backdrop, which would
+                // close the dialog after a text-selection drag left it.
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    (backdrop_state)(window, cx)
+                })
                 .child(panel),
         )
         .with_priority(self.priority)

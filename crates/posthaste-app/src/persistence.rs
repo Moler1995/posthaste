@@ -637,9 +637,9 @@ fn write_payload(path: &Path, payload: &DocumentPayload) -> Result<(), String> {
         DocumentPayload::Preferences(value) => store.encode(value),
         DocumentPayload::Recents(value) => store.encode(value),
         DocumentPayload::Session(value) => store.encode(value),
-        DocumentPayload::Workspace(value) => store.encode(value),
+        DocumentPayload::Workspace(value) => store.encode_workspace(value),
         DocumentPayload::Collection(value) => store.encode(value.as_ref()),
-        DocumentPayload::Environment(value) => store.encode(value.as_ref()),
+        DocumentPayload::Environment(value) => store.encode_environment(value.as_ref()),
         DocumentPayload::Request(value) => store.encode(value.as_ref()),
         DocumentPayload::HistoryEntry(value) => store.encode(value.as_ref()),
         DocumentPayload::Cookies(write) => {
@@ -681,12 +681,9 @@ mod tests {
 
         let outcome = persistence.flush().await;
         assert!(outcome.is_success(), "{outcome:?}");
-        let loaded: Workspace = JsonStore::at(&path)
-            .load()
-            .expect("load workspace")
-            .into_loaded()
-            .expect("written");
-        assert_eq!(loaded.name, "workspace-2", "the third state won");
+        let written = std::fs::read_to_string(&path).expect("read workspace");
+        let loaded: serde_json::Value = serde_json::from_str(&written).expect("parse workspace");
+        assert_eq!(loaded["name"], "workspace-2", "the third state won");
         assert_eq!(persistence.write_count(), 1, "the first two were coalesced");
     }
 

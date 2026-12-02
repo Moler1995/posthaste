@@ -17,7 +17,7 @@ pub mod postman;
 
 pub use curl::{CurlImport, MAX_CURL_TEXT_BYTES, parse_curl_requests, parse_curl_text};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -52,7 +52,79 @@ pub struct PosthasteBundle {
     #[serde(default)]
     pub collections: Vec<BundleCollection>,
     #[serde(default)]
-    pub environments: Vec<Environment>,
+    pub environments: Vec<BundleEnvironment>,
+}
+
+/// An environment inside a bundle.
+///
+/// A bundle may leave the machine, so it stores only values marked shared and
+/// never the environment's machine-local identity. A private variable
+/// contributes its name to `private_vars`; a missing list marks a bundle
+/// written before private markers existed, whose values are all shared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleEnvironment {
+    #[serde(default = "default_bundle_schema_version")]
+    pub schema_version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub private_vars: Option<Vec<String>>,
+}
+
+const fn default_bundle_schema_version() -> u32 {
+    BUNDLE_SCHEMA_VERSION
+}
+
+impl BundleEnvironment {
+    fn from_environment(environment: &Environment) -> Self {
+        let private: BTreeSet<String> = environment
+            .private_vars
+            .iter()
+            .cloned()
+            .chain(
+                environment
+                    .vars
+                    .keys()
+                    .filter(|name| !environment.shared_vars.contains(*name))
+                    .cloned(),
+            )
+            .collect();
+        let vars = environment
+            .vars
+            .iter()
+            .filter(|(name, _)| environment.shared_vars.contains(*name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        Self {
+            schema_version: BUNDLE_SCHEMA_VERSION,
+            name: environment.name.clone(),
+            vars,
+            private_vars: Some(private.into_iter().collect()),
+        }
+    }
+
+    fn into_environment(self) -> Environment {
+        let mut environment = Environment::new(self.name);
+        environment.schema_version = self.schema_version;
+        environment.vars = self.vars;
+        match self.private_vars {
+            None => {
+                // A bundle from before private markers keeps every value shared.
+                environment.shared_vars = environment.vars.keys().cloned().collect();
+            }
+            Some(names) => {
+                environment.private_vars = names.into_iter().collect();
+                environment.shared_vars = environment
+                    .vars
+                    .keys()
+                    .filter(|name| !environment.private_vars.contains(*name))
+                    .cloned()
+                    .collect();
+            }
+        }
+        environment
+    }
 }
 
 /// One collection inside a bundle: its display name, folder tree, and request
@@ -448,9 +520,9 @@ fn parse_environments(
 
     let mut environments = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        match serde_json::from_value::<Environment>(item.clone()) {
+        match serde_json::from_value::<BundleEnvironment>(item.clone()) {
             Ok(environment) if !environment.name.trim().is_empty() => {
-                environments.push(environment);
+                environments.push(environment.into_environment());
             }
             Ok(_) => warnings.push(ImportWarning {
                 item: format!("environment {}", index + 1),
@@ -471,7 +543,10 @@ pub fn render_bundle(collections: &[BundleCollection], environments: &[Environme
         schema_version: BUNDLE_SCHEMA_VERSION,
         kind: BundleKind::PosthasteBundle,
         collections: collections.to_vec(),
-        environments: environments.to_vec(),
+        environments: environments
+            .iter()
+            .map(BundleEnvironment::from_environment)
+            .collect(),
     };
     // Every field is a string, number, list, or map, so JSON serialization
     // cannot fail here. The trailing newline matches the documents the
@@ -758,16 +833,12 @@ mod tests {
             folders: vec![folder.clone()],
             requests: vec![request.clone()],
         };
-        let environment = Environment {
-            schema_version: SCHEMA_VERSION,
-            name: "staging".to_owned(),
-            vars: [(
-                "base_url".to_owned(),
-                "https://staging.example.com".to_owned(),
-            )]
-            .into_iter()
-            .collect(),
-        };
+        let mut environment = Environment::new("staging");
+        environment.vars.insert(
+            "base_url".to_owned(),
+            "https://staging.example.com".to_owned(),
+        );
+        environment.shared_vars.insert("base_url".to_owned());
         let rendered = render_bundle(&[collection], std::slice::from_ref(&environment));
         assert!(
             rendered.contains(r#""kind": "posthaste-bundle""#),
@@ -789,7 +860,28 @@ mod tests {
         assert_eq!(imported_request.auth, request.auth);
         assert_eq!(imported_request.timeout_ms, Some(2_500));
         assert_eq!(imported_request.folder_id, Some(imported.folders[0].id));
-        assert_eq!(parsed.environments, vec![environment]);
+        assert_eq!(parsed.environments.len(), 1);
+        let imported_environment = &parsed.environments[0];
+        assert_eq!(imported_environment.name, environment.name);
+        assert_eq!(imported_environment.vars, environment.vars);
+        assert_eq!(imported_environment.shared_vars, environment.shared_vars);
+        assert!(imported_environment.private_vars.is_empty());
+    }
+
+    #[test]
+    fn a_bundle_omits_private_values_and_keeps_their_names() {
+        let mut environment = Environment::new("dev");
+        environment.vars.insert("HOST".into(), "example.com".into());
+        environment.shared_vars.insert("HOST".into());
+        environment.vars.insert("TOKEN".into(), "s3cret".into());
+        environment.private_vars.insert("TOKEN".into());
+
+        let rendered = render_bundle(&[], std::slice::from_ref(&environment));
+
+        assert!(rendered.contains("example.com"), "{rendered}");
+        assert!(!rendered.contains("s3cret"), "{rendered}");
+        assert!(rendered.contains("\"private_vars\""), "{rendered}");
+        assert!(rendered.contains("\"TOKEN\""), "{rendered}");
     }
 
     #[test]

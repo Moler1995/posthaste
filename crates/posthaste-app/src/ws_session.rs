@@ -217,7 +217,9 @@ pub enum WsPhase {
 /// written from what actually happened.
 #[derive(Debug)]
 struct WsAttempt {
-    spec: RequestSpec,
+    /// The unresolved draft the attempt started from; history records this one
+    /// so replay resolves against the values current at replay time.
+    draft: RequestSpec,
     source_request_id: Option<RequestId>,
     started: Instant,
     started_ms: u64,
@@ -304,8 +306,9 @@ impl WsSessionState {
         self.commands.as_ref()
     }
 
-    pub fn attempt_spec(&self) -> Option<&RequestSpec> {
-        Some(&self.attempt.as_ref()?.spec)
+    /// The unresolved draft the attempt started from, for its history entry.
+    pub fn attempt_draft(&self) -> Option<&RequestSpec> {
+        Some(&self.attempt.as_ref()?.draft)
     }
 
     pub fn source_request_id(&self) -> Option<RequestId> {
@@ -341,7 +344,7 @@ impl WsSessionState {
     /// cleared: a new connection presents only what it receives.
     pub fn begin_connect(
         &mut self,
-        spec: RequestSpec,
+        draft: RequestSpec,
         source_request_id: Option<RequestId>,
         started: Instant,
         started_ms: u64,
@@ -353,7 +356,7 @@ impl WsSessionState {
         self.transcript.clear();
         self.counts = WsCounts::default();
         self.attempt = Some(WsAttempt {
-            spec,
+            draft,
             source_request_id,
             started,
             started_ms,

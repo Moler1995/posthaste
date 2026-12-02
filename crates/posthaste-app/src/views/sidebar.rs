@@ -3857,7 +3857,7 @@ fn environment_row(
             delete_confirmation(
                 shell.clone(),
                 i18n::msg(MessageKey::DeleteNamed, &[&name]),
-                None,
+                Some(i18n::t(Key::EnvironmentDeletePrivateValues)),
             )
         })
         .map(|child| anchored_row_overlay("delete-confirm-popover", child));

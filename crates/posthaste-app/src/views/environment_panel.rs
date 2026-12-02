@@ -27,6 +27,12 @@ pub struct VariableRow {
     pub value: Entity<TextInput>,
     key_text: String,
     value_text: String,
+    /// Whether the value stays on this machine. A shared value is written into
+    /// the workspace document.
+    private: bool,
+    /// A private row whose machine-local value is absent. Its empty value cell
+    /// is not an empty string; the variable is unset.
+    unset: bool,
 }
 
 /// What the open variable menu acts on: one row, or the table's blank space.
@@ -71,7 +77,20 @@ impl VariableMenuAction {
     }
 }
 
-type ChangeHandler = Box<dyn Fn(BTreeMap<String, String>, &mut Window, &mut App) + 'static>;
+/// Why the panel emitted a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeCause {
+    /// A key or value edit, a row added, duplicated, or removed.
+    Edit,
+    /// The shared/private marker was clicked. The caller must write the
+    /// machine-local and workspace documents before the marker may stand.
+    Privacy,
+}
+
+type ChangeHandler = Box<
+    dyn Fn(BTreeMap<String, String>, BTreeSet<String>, ChangeCause, &mut Window, &mut App)
+        + 'static,
+>;
 
 /// Key/value rows for whichever variable target the sidebar selected.
 pub struct EnvironmentPanel {
@@ -94,6 +113,10 @@ pub struct EnvironmentPanel {
     /// Where focus goes when a deletion empties the table; `ShellWidgets`
     /// supplies the sidebar search field's handle.
     fallback_focus: Option<FocusHandle>,
+    /// The one private row whose value is currently shown. Masking is
+    /// presentation: the value stays in the row's input entity. Loading a
+    /// scope, revealing a different row, or pressing Hide clears it.
+    revealed: Option<u64>,
 }
 
 impl EnvironmentPanel {
@@ -108,6 +131,7 @@ impl EnvironmentPanel {
             menu: None,
             menu_focus: cx.focus_handle(),
             fallback_focus: None,
+            revealed: None,
         }
     }
 
@@ -150,17 +174,35 @@ impl EnvironmentPanel {
     /// Installs the callback invoked after every edit. Loading does not call it.
     pub fn set_on_change(
         &mut self,
-        handler: impl Fn(BTreeMap<String, String>, &mut Window, &mut App) + 'static,
+        handler: impl Fn(BTreeMap<String, String>, BTreeSet<String>, ChangeCause, &mut Window, &mut App)
+        + 'static,
     ) {
         self.on_change = Some(Box::new(handler));
     }
 
-    /// Replaces the rows with `vars`, ordered by key.
-    pub fn load(&mut self, vars: &BTreeMap<String, String>, cx: &mut Context<Self>) {
+    /// Replaces the rows with `vars` plus every private name, ordered by key.
+    ///
+    /// A private name whose value is absent locally still gets a row, shown as
+    /// unset, so the manager can name it and the user can set it. Any revealed
+    /// row is masked again: a reload means the user moved to another scope.
+    pub fn load(
+        &mut self,
+        vars: &BTreeMap<String, String>,
+        private: &BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.revealed = None;
         self.loading.set(true);
-        let rows: Vec<_> = vars
-            .iter()
-            .map(|(key, value)| self.make_row(key.clone(), value.clone(), cx))
+        let mut names: BTreeSet<&str> = vars.keys().map(String::as_str).collect();
+        names.extend(private.iter().map(String::as_str));
+        let rows: Vec<_> = names
+            .into_iter()
+            .map(|name| {
+                let is_private = private.contains(name);
+                let value = vars.get(name).cloned().unwrap_or_default();
+                let unset = is_private && !vars.contains_key(name);
+                self.make_row(name.to_owned(), value, is_private, unset, cx)
+            })
             .collect();
         self.rows = rows;
         self.loading.set(false);
@@ -170,6 +212,12 @@ impl EnvironmentPanel {
     #[cfg(test)]
     pub fn rows(&self) -> &[VariableRow] {
         &self.rows
+    }
+
+    /// The row whose private value is currently shown, if any.
+    #[cfg(test)]
+    pub fn revealed(&self) -> Option<u64> {
+        self.revealed
     }
 
     #[cfg(test)]
@@ -201,23 +249,34 @@ impl EnvironmentPanel {
         self.menu_focus.is_focused(window)
     }
 
-    /// Focus handles in reading order: each row's name, then its value. The
-    /// popover joins the global panel's handles and the environment panel's so
-    /// Tab crosses the section boundary in display order.
+    /// Focus handles in reading order: each row's name, then its value when
+    /// the value is editable. A masked private value draws no field at all, so
+    /// it is not a Tab stop. The popover joins the global panel's handles and
+    /// the environment panel's so Tab crosses the section boundary in display
+    /// order.
     pub fn focus_handles(&self, cx: &App) -> Vec<FocusHandle> {
         self.rows
             .iter()
             .flat_map(|row| {
-                [
-                    row.key.read(cx).focus_handle().clone(),
-                    row.value.read(cx).focus_handle().clone(),
-                ]
+                let key = row.key.read(cx).focus_handle().clone();
+                if self.is_masked(row) {
+                    vec![key]
+                } else {
+                    vec![key, row.value.read(cx).focus_handle().clone()]
+                }
             })
             .collect()
     }
 
+    /// Whether `row` shows bullets instead of its value. The value's input is
+    /// only mounted while the row is revealed.
+    fn is_masked(&self, row: &VariableRow) -> bool {
+        row.private && self.revealed != Some(row.id)
+    }
+
     /// The current rows as a map. Empty keys are ignored and a later row with
-    /// the same key replaces an earlier one.
+    /// the same key replaces an earlier one. An unset private row contributes
+    /// no value: it stays a name to resolve as missing, not an empty value.
     pub fn variables(&self) -> BTreeMap<String, String> {
         let mut vars = BTreeMap::new();
         for row in &self.rows {
@@ -225,13 +284,30 @@ impl EnvironmentPanel {
             if key.is_empty() {
                 continue;
             }
+            if row.unset && row.value_text.is_empty() {
+                continue;
+            }
             vars.insert(key.to_owned(), row.value_text.clone());
         }
         vars
     }
 
+    /// The names marked private, including an unset name that has no value.
+    pub fn private_names(&self) -> BTreeSet<String> {
+        self.rows
+            .iter()
+            .filter(|row| row.private)
+            .map(|row| row.key_text.trim())
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> u64 {
-        let row = self.make_row(String::new(), String::new(), cx);
+        // A new variable is shared by default, like the values that were
+        // already in the workspace document; marking it private moves its
+        // value to the machine-local document.
+        let row = self.make_row(String::new(), String::new(), false, false, cx);
         let id = row.id;
         self.insert_variable_at(self.rows.len(), row, window, cx);
         id
@@ -239,8 +315,74 @@ impl EnvironmentPanel {
 
     pub fn remove_row(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.rows.retain(|row| row.id != id);
-        self.emit_change(window, cx);
+        if self.revealed == Some(id) {
+            self.revealed = None;
+        }
+        self.emit_change(ChangeCause::Edit, window, cx);
         cx.notify();
+    }
+
+    /// Flips one row between shared and private. The caller saves before the
+    /// flipped marker is allowed to stand; a failed save loads the rows back.
+    fn toggle_private(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.iter_mut().find(|row| row.id == id) else {
+            return;
+        };
+        row.private = !row.private;
+        // A shared row holds a value even when the text is empty; only a
+        // private row without a stored value is unset.
+        if !row.private {
+            row.unset = false;
+        }
+        if self.revealed == Some(id) {
+            self.revealed = None;
+        }
+        self.emit_change(ChangeCause::Privacy, window, cx);
+        cx.notify();
+    }
+
+    /// Reveals one private row's value and puts the caret in it, ready for the
+    /// next keystroke. Revealing another row masks the previous one.
+    fn reveal_value(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.iter().find(|row| row.id == id) else {
+            return;
+        };
+        if !row.private {
+            return;
+        }
+        let focus = row.value.read(cx).focus_handle().clone();
+        self.revealed = Some(id);
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    /// Masks the revealed value again and returns the keyboard to its key
+    /// cell, since the value field stops existing.
+    fn hide_value(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.revealed != Some(id) {
+            return;
+        }
+        self.revealed = None;
+        if let Some(focus) = self
+            .rows
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.key.read(cx).focus_handle().clone())
+        {
+            window.focus(&focus);
+        }
+        cx.notify();
+    }
+
+    /// Marks `id` as the row the user just picked. Revealing a value is
+    /// incidental: picking any other row (its fields or its chrome) masks it.
+    fn select_row(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(revealed) = self.revealed
+            && revealed != id
+        {
+            self.revealed = None;
+            cx.notify();
+        }
     }
 
     /// Inserts `row` at `index`, emits the collected map, and puts the caret in
@@ -255,7 +397,7 @@ impl EnvironmentPanel {
     ) {
         let key_focus = row.key.read(cx).focus_handle().clone();
         self.rows.insert(index.min(self.rows.len()), row);
-        self.emit_change(window, cx);
+        self.emit_change(ChangeCause::Edit, window, cx);
         window.focus(&key_focus);
         cx.notify();
     }
@@ -272,7 +414,10 @@ impl EnvironmentPanel {
             .or_else(|| index.checked_sub(1).and_then(|above| self.rows.get(above)))
             .map(|row| row.key.read(cx).focus_handle().clone());
         self.rows.remove(index);
-        self.emit_change(window, cx);
+        if self.revealed == Some(id) {
+            self.revealed = None;
+        }
+        self.emit_change(ChangeCause::Edit, window, cx);
         if let Some(focus) = focus.or_else(|| self.fallback_focus.clone()) {
             window.focus(&focus);
         }
@@ -352,18 +497,23 @@ impl EnvironmentPanel {
                 let Some(index) = self.rows.iter().position(|row| row.id == id) else {
                     return;
                 };
-                let (key, value) = {
+                let (key, value, private, unset) = {
                     let row = &self.rows[index];
-                    (row.key_text.clone(), row.value_text.clone())
+                    (
+                        row.key_text.clone(),
+                        row.value_text.clone(),
+                        row.private,
+                        row.unset,
+                    )
                 };
-                let row = self.make_row(key, value, cx);
+                let row = self.make_row(key, value, private, unset, cx);
                 self.insert_variable_at(index + 1, row, window, cx);
             }
             (VariableMenuAction::InsertBelow, VariableMenuTarget::Row(id)) => {
                 let Some(index) = self.rows.iter().position(|row| row.id == id) else {
                     return;
                 };
-                let row = self.make_row(String::new(), String::new(), cx);
+                let row = self.make_row(String::new(), String::new(), true, false, cx);
                 self.insert_variable_at(index + 1, row, window, cx);
             }
             (VariableMenuAction::Delete, VariableMenuTarget::Row(id)) => {
@@ -406,7 +556,14 @@ impl EnvironmentPanel {
         ))
     }
 
-    fn make_row(&mut self, key: String, value: String, cx: &mut Context<Self>) -> VariableRow {
+    fn make_row(
+        &mut self,
+        key: String,
+        value: String,
+        private: bool,
+        unset: bool,
+        cx: &mut Context<Self>,
+    ) -> VariableRow {
         let id = self.next_row_id;
         self.next_row_id += 1;
         let key_input = self.text_cell(
@@ -429,6 +586,8 @@ impl EnvironmentPanel {
             value: value_input,
             key_text: key,
             value_text: value,
+            private,
+            unset,
         }
     }
 
@@ -472,18 +631,23 @@ impl EnvironmentPanel {
                 row.key_text = text;
             } else {
                 row.value_text = text;
+                // Typing a value turns an unset private name into a set one;
+                // the name itself stays private until the marker is clicked.
+                if !row.value_text.is_empty() {
+                    row.unset = false;
+                }
             }
         }
-        self.emit_change(window, cx);
+        self.emit_change(ChangeCause::Edit, window, cx);
         cx.notify();
     }
 
-    fn emit_change(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn emit_change(&self, cause: ChangeCause, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading.get() {
             return;
         }
         if let Some(handler) = self.on_change.as_ref() {
-            handler(self.variables(), window, cx);
+            handler(self.variables(), self.private_names(), cause, window, cx);
         }
     }
 }
@@ -547,7 +711,14 @@ impl Render for EnvironmentPanel {
         let rows = self.rows.iter().map(|row| {
             let remove_panel = panel.clone();
             let press_panel = panel.clone();
+            let privacy_panel = panel.clone();
+            let reveal_panel = panel.clone();
+            let select_panel = panel.clone();
             let id = row.id;
+            let private = row.private;
+            let unset = row.unset;
+            let revealed = self.revealed == Some(id);
+            let masked = private && !revealed;
             // A key that also exists in the global set wins when variables are
             // resolved, so it is marked here instead of leaving the precedence
             // to a send-time surprise.
@@ -564,10 +735,67 @@ impl Render for EnvironmentPanel {
                 .rounded(radius::ROW)
                 .hover(|style| style.bg(theme::interaction::hover_wash()))
                 .child(div().flex_1().min_w(px(0.)).child(row.key.clone()))
-                .child(div().flex_1().min_w(px(0.)).child(row.value.clone()))
-                // The marker only takes space on the rows that carry it; the
-                // inputs grow back to full width everywhere else.
-                .children(overrides.then(|| override_marker(key, self.accent)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .items_center()
+                        .gap(space::S4)
+                        // A private value draws bullets instead of an input, so
+                        // it cannot be selected, edited, or copied until it is
+                        // revealed. Both states fill the same column.
+                        .child(if masked {
+                            masked_value(id, unset)
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(row.value.clone())
+                                .into_any_element()
+                        })
+                        // The control keeps its slot in both states, so showing
+                        // or hiding a value does not reflow the row.
+                        .children(private.then(|| reveal_control(id, revealed, reveal_panel))),
+                )
+                // The marker's slot is reserved on every row, so an environment
+                // that shadows a global key keeps the same field widths as one
+                // that does not.
+                .child(override_slot(overrides, key, self.accent))
+                // A click-only marker, like the override marker: the row's
+                // keyboard order stays key then value.
+                .child({
+                    let selector = format!("environment-variable-privacy-{id}");
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .flex_none()
+                        .w(type_role::MICRO.line_height())
+                        .h(type_role::MICRO.line_height())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(radius::ROW)
+                        .cursor_pointer()
+                        .text_role(type_role::MICRO)
+                        .text_color(if private {
+                            self.accent
+                        } else {
+                            theme::text::tertiary()
+                        })
+                        .hover(|style| {
+                            style
+                                .bg(theme::interaction::hover_wash())
+                                .text_color(theme::text::primary())
+                        })
+                        .tooltip(move |_, cx| cx.new(move |_| PrivacyTooltip { private }).into())
+                        .child(if private { "●" } else { "○" })
+                        .on_click(move |_, window, cx| {
+                            privacy_panel.update(cx, |panel, cx| {
+                                panel.toggle_private(id, window, cx);
+                            });
+                        })
+                })
                 .child(
                     div()
                         .id(("environment-remove-variable", id))
@@ -594,6 +822,11 @@ impl Render for EnvironmentPanel {
                             });
                         }),
                 )
+                // Picking another row's field or chrome masks the revealed
+                // value; the revealed row's own fields keep it shown.
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    select_panel.update(cx, |panel, cx| panel.select_row(id, cx));
+                })
                 // The key and value fields claim their own right presses for
                 // the editing menu, so what reaches the row is its chrome: the
                 // remove control, the override marker, and the row's padding.
@@ -633,6 +866,10 @@ impl Render for EnvironmentPanel {
                         .text_color(theme::text::tertiary())
                         .child(i18n::t(Key::EnvironmentValueHeader)),
                 )
+                // One spacer per trailing row control: the override slot, the
+                // privacy control, and the remove control.
+                .child(div().flex_none().w(type_role::MICRO.line_height()))
+                .child(div().flex_none().w(type_role::MICRO.line_height()))
                 .child(div().flex_none().w(px(20.)))
         });
 
@@ -653,6 +890,74 @@ impl Render for EnvironmentPanel {
             }))
             .children(menu)
     }
+}
+
+/// The bullets shown in place of a private value. The count is fixed so the
+/// cell never discloses the value's length.
+const MASKED_VALUE: &str = "••••••";
+
+/// A read-only cell in place of a private value's input. An unset private name
+/// says so instead of pretending to hold a hidden value.
+fn masked_value(id: u64, unset: bool) -> AnyElement {
+    let selector = format!("environment-variable-mask-{id}");
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .text_role(type_role::CODE)
+        .text_color(if unset {
+            theme::text::tertiary()
+        } else {
+            theme::text::secondary()
+        })
+        .child(if unset {
+            i18n::t(Key::VariableUnset)
+        } else {
+            MASKED_VALUE
+        })
+        .into_any_element()
+}
+
+/// The Show/Hide action for one private row. It is a row action, not a field:
+/// it never joins the keyboard order, and its slot exists in both states so
+/// swapping the input in does not reflow the row.
+fn reveal_control(id: u64, revealed: bool, panel: Entity<EnvironmentPanel>) -> AnyElement {
+    let selector = format!("environment-variable-reveal-{id}");
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .flex_none()
+        .w(px(38.))
+        .h(type_role::MICRO.line_height())
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius::ROW)
+        .cursor_pointer()
+        .text_role(type_role::MICRO)
+        .text_color(theme::text::tertiary())
+        .hover(|style| {
+            style
+                .bg(theme::interaction::hover_wash())
+                .text_color(theme::text::primary())
+        })
+        .child(i18n::t(if revealed {
+            Key::VariableHideValue
+        } else {
+            Key::VariableShowValue
+        }))
+        .on_click(move |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                if revealed {
+                    panel.hide_value(id, window, cx);
+                } else {
+                    panel.reveal_value(id, window, cx);
+                }
+            });
+        })
+        .into_any_element()
 }
 
 /// A compact symbol on an environment row whose key also exists in the global
@@ -677,6 +982,20 @@ fn override_marker(key: &str, accent: Rgba) -> AnyElement {
         .into_any_element()
 }
 
+/// The row's override column: the marker when the key shadows a global, an
+/// equally sized empty slot otherwise. Only the marker carries the debug
+/// selector, so a reserved slot is not mistaken for a real mark.
+fn override_slot(overrides: bool, key: &str, accent: Rgba) -> AnyElement {
+    if overrides {
+        override_marker(key, accent)
+    } else {
+        div()
+            .flex_none()
+            .w(type_role::MICRO.line_height())
+            .into_any_element()
+    }
+}
+
 /// Hover text for [`override_marker`].
 struct OverrideTooltip;
 
@@ -692,6 +1011,30 @@ impl Render for OverrideTooltip {
             .text_role(type_role::MICRO)
             .text_color(theme::text::primary())
             .child(i18n::t(Key::EnvironmentOverridesGlobal))
+    }
+}
+
+/// Hover text for the shared/private marker.
+struct PrivacyTooltip {
+    private: bool,
+}
+
+impl Render for PrivacyTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(space::S8)
+            .py(space::S6)
+            .rounded(radius::ROW)
+            .border_1()
+            .border_color(theme::border::default())
+            .bg(theme::surface::raised())
+            .text_role(type_role::MICRO)
+            .text_color(theme::text::primary())
+            .child(i18n::t(if self.private {
+                Key::VariablePrivacyPrivate
+            } else {
+                Key::VariablePrivacyShared
+            }))
     }
 }
 
@@ -749,7 +1092,25 @@ mod tests {
         let captured = changes.clone();
         cx.update(|_, app| {
             panel.update(app, |panel, _| {
-                panel.set_on_change(move |vars, _, _| captured.borrow_mut().push(vars));
+                panel.set_on_change(move |vars, _, _, _, _| captured.borrow_mut().push(vars));
+            });
+        });
+        changes
+    }
+
+    type Emitted = (BTreeMap<String, String>, BTreeSet<String>, ChangeCause);
+
+    fn state_recorder(
+        panel: &Entity<EnvironmentPanel>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Rc<RefCell<Vec<Emitted>>> {
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let captured = changes.clone();
+        cx.update(|_, app| {
+            panel.update(app, |panel, _| {
+                panel.set_on_change(move |vars, private, cause, _, _| {
+                    captured.borrow_mut().push((vars, private, cause));
+                });
             });
         });
         changes
@@ -759,7 +1120,7 @@ mod tests {
         let vars = BTreeMap::from([("host".to_owned(), "example.com".to_owned())]);
         let id = cx.update(|_, app| {
             panel.update(app, |panel, cx| {
-                panel.load(&vars, cx);
+                panel.load(&vars, &BTreeSet::new(), cx);
                 panel.rows()[0].id
             })
         });
@@ -864,7 +1225,7 @@ mod tests {
         ]);
         let (alpha, beta) = cx.update(|_, app| {
             panel.update(app, |panel, cx| {
-                panel.load(&vars, cx);
+                panel.load(&vars, &BTreeSet::new(), cx);
                 (panel.rows()[0].id, panel.rows()[1].id)
             })
         });
@@ -926,7 +1287,7 @@ mod tests {
         ]);
         let (alpha, beta, gamma) = cx.update(|_, app| {
             panel.update(app, |panel, cx| {
-                panel.load(&vars, cx);
+                panel.load(&vars, &BTreeSet::new(), cx);
                 (panel.rows()[0].id, panel.rows()[1].id, panel.rows()[2].id)
             })
         });
@@ -955,7 +1316,7 @@ mod tests {
         ]);
         let (alpha, beta) = cx.update(|_, app| {
             panel.update(app, |panel, cx| {
-                panel.load(&vars, cx);
+                panel.load(&vars, &BTreeSet::new(), cx);
                 (panel.rows()[0].id, panel.rows()[1].id)
             })
         });
@@ -1048,7 +1409,7 @@ mod tests {
         ]);
         let (alpha, beta) = cx.update(|_, app| {
             panel.update(app, |panel, cx| {
-                panel.load(&vars, cx);
+                panel.load(&vars, &BTreeSet::new(), cx);
                 (panel.rows()[0].id, panel.rows()[1].id)
             })
         });
@@ -1080,7 +1441,7 @@ mod tests {
         let vars = BTreeMap::from([("host".to_owned(), "example.com".to_owned())]);
         let id = cx.update(|_, app| {
             panel.update(app, |panel, cx| {
-                panel.load(&vars, cx);
+                panel.load(&vars, &BTreeSet::new(), cx);
                 panel.rows()[0].id
             })
         });
@@ -1139,7 +1500,7 @@ mod tests {
         let captured = changes.clone();
         cx.update(|_, app| {
             panel.update(app, |panel, _| {
-                panel.set_on_change(move |vars, _, _| {
+                panel.set_on_change(move |vars, _, _, _, _| {
                     captured.borrow_mut().push(vars);
                 });
             });
@@ -1230,7 +1591,7 @@ mod tests {
         let captured = changes.clone();
         cx.update(|_, app| {
             panel.update(app, |panel, _| {
-                panel.set_on_change(move |_, _, _| captured.set(captured.get() + 1));
+                panel.set_on_change(move |_, _, _, _, _| captured.set(captured.get() + 1));
             });
         });
 
@@ -1239,7 +1600,7 @@ mod tests {
             ("alpha".to_owned(), "a".to_owned()),
         ]);
         cx.update(|_, app| {
-            panel.update(app, |panel, cx| panel.load(&vars, cx));
+            panel.update(app, |panel, cx| panel.load(&vars, &BTreeSet::new(), cx));
         });
 
         assert_eq!(changes.get(), 0, "loading must not emit a change");
@@ -1253,5 +1614,282 @@ mod tests {
                 .collect();
             assert_eq!(keys, ["alpha", "zeta"]);
         });
+    }
+
+    #[gpui::test]
+    async fn the_privacy_marker_flips_a_row_without_joining_the_tab_order(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (panel, cx) = panel_view(cx);
+        let id = one_row(&panel, cx);
+        let changes = state_recorder(&panel, cx);
+        assert_eq!(
+            cx.update(|_, app| panel.read(app).focus_handles(app).len()),
+            2,
+            "the marker is a row action, not a third tab stop"
+        );
+
+        click(cx, leaked(format!("environment-variable-privacy-{id}")));
+
+        cx.update(|_, app| {
+            let panel = panel.read(app);
+            assert!(
+                panel.rows()[0].private,
+                "the row is private after the click"
+            );
+            assert_eq!(
+                panel.private_names(),
+                BTreeSet::from(["host".to_owned()]),
+                "only the private row is named"
+            );
+            assert_eq!(
+                panel.focus_handles(app).len(),
+                1,
+                "a masked value draws no field, and the marker adds none"
+            );
+        });
+        assert_eq!(changes.borrow().len(), 1);
+        let (vars, private, cause) = changes.borrow().last().cloned().expect("one change");
+        assert_eq!(
+            vars,
+            BTreeMap::from([("host".to_owned(), "example.com".to_owned())])
+        );
+        assert_eq!(private, BTreeSet::from(["host".to_owned()]));
+        assert_eq!(cause, ChangeCause::Privacy);
+
+        click(cx, leaked(format!("environment-variable-privacy-{id}")));
+
+        cx.update(|_, app| {
+            let panel = panel.read(app);
+            assert!(!panel.rows()[0].private, "the second click shares it again");
+            assert!(panel.private_names().is_empty());
+            assert_eq!(
+                panel.focus_handles(app).len(),
+                2,
+                "a shared row exposes its value field again"
+            );
+        });
+        let (_, private, cause) = changes.borrow().last().cloned().expect("one change");
+        assert!(private.is_empty());
+        assert_eq!(cause, ChangeCause::Privacy);
+    }
+
+    #[gpui::test]
+    async fn a_new_row_is_shared_and_an_unset_private_name_keeps_its_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (panel, cx) = panel_view(cx);
+        let vars = BTreeMap::from([("host".to_owned(), "example.com".to_owned())]);
+        let private = BTreeSet::from(["TOKEN".to_owned()]);
+        cx.update(|_, app| {
+            panel.update(app, |panel, cx| panel.load(&vars, &private, cx));
+        });
+        redraw(cx);
+        cx.update(|_, app| {
+            let panel = panel.read(app);
+            let keys: Vec<_> = panel
+                .rows()
+                .iter()
+                .map(|row| row.key.read(app).content().to_owned())
+                .collect();
+            assert_eq!(keys, ["TOKEN", "host"], "the unset name keeps its row");
+            assert!(
+                panel.rows()[0].unset,
+                "a private name with no local value is unset"
+            );
+            assert_eq!(
+                panel.rows()[0].value.read(app).content(),
+                "",
+                "an unset name has no value"
+            );
+            assert_eq!(
+                panel.variables(),
+                vars,
+                "an unset name contributes no empty value"
+            );
+            assert_eq!(panel.private_names(), private);
+        });
+
+        let id = cx.update(|window, app| panel.update(app, |panel, cx| panel.add_row(window, cx)));
+        cx.update(|_, app| {
+            let panel = panel.read(app);
+            let added = panel.rows().iter().find(|row| row.id == id).expect("row");
+            assert!(!added.private, "a new variable starts shared");
+        });
+
+        // Typing a value into the unset row sets it without sharing it.
+        let value = cx.update(|_, app| {
+            let panel = panel.read(app);
+            panel.rows()[0].value.clone()
+        });
+        cx.update(|window, app| {
+            value.update(app, |input, cx| input.set_content("s3cret", window, cx));
+        });
+        cx.update(|_, app| {
+            let panel = panel.read(app);
+            assert_eq!(
+                panel.variables().get("TOKEN").map(String::as_str),
+                Some("s3cret")
+            );
+            assert!(!panel.rows()[0].unset);
+            assert!(panel.rows()[0].private);
+        });
+    }
+
+    #[gpui::test]
+    async fn a_private_value_is_masked_until_show_reveals_it(cx: &mut gpui::TestAppContext) {
+        let (panel, cx) = panel_view(cx);
+        let vars = BTreeMap::from([("TOKEN".to_owned(), "s3cret".to_owned())]);
+        let private = BTreeSet::from(["TOKEN".to_owned()]);
+        let id = cx.update(|_, app| {
+            panel.update(app, |panel, cx| {
+                panel.load(&vars, &private, cx);
+                panel.rows()[0].id
+            })
+        });
+        redraw(cx);
+
+        let mask = leaked(format!("environment-variable-mask-{id}"));
+        let reveal = leaked(format!("environment-variable-reveal-{id}"));
+        assert!(
+            cx.debug_bounds(mask).is_some(),
+            "a private value paints bullets"
+        );
+        cx.update(|window, app| {
+            let panel = panel.read(app);
+            assert_eq!(panel.revealed(), None);
+            assert_eq!(
+                panel.focus_handles(app).len(),
+                1,
+                "a masked value is not a Tab stop"
+            );
+            assert!(!panel.rows()[0].value.read(app).is_focused(window));
+        });
+
+        click(cx, reveal);
+
+        assert!(
+            cx.debug_bounds(mask).is_none(),
+            "Show swaps the bullets out for the value field"
+        );
+        cx.update(|window, app| {
+            let panel = panel.read(app);
+            assert_eq!(panel.revealed(), Some(id));
+            assert_eq!(
+                panel.focus_handles(app).len(),
+                2,
+                "a revealed value is editable"
+            );
+            let row = &panel.rows()[0];
+            assert_eq!(row.value.read(app).content(), "s3cret");
+            assert!(
+                row.value.read(app).is_focused(window),
+                "the revealed value takes the caret"
+            );
+        });
+
+        click(cx, reveal);
+
+        assert!(
+            cx.debug_bounds(mask).is_some(),
+            "Hide swaps the field back to bullets"
+        );
+        cx.update(|window, app| {
+            let panel = panel.read(app);
+            assert_eq!(panel.revealed(), None);
+            assert!(panel.rows()[0].key.read(app).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    async fn one_private_value_is_revealed_at_a_time_and_switching_rows_masks_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (panel, cx) = panel_view(cx);
+        let vars = BTreeMap::from([
+            ("AY".to_owned(), "a".to_owned()),
+            ("BEE".to_owned(), "b".to_owned()),
+        ]);
+        let private = BTreeSet::from(["AY".to_owned(), "BEE".to_owned()]);
+        let (first, second) = cx.update(|_, app| {
+            panel.update(app, |panel, cx| {
+                panel.load(&vars, &private, cx);
+                (panel.rows()[0].id, panel.rows()[1].id)
+            })
+        });
+        redraw(cx);
+
+        click(cx, leaked(format!("environment-variable-reveal-{first}")));
+        assert_eq!(cx.update(|_, app| panel.read(app).revealed()), Some(first));
+
+        click(cx, leaked(format!("environment-variable-reveal-{second}")));
+        cx.update(|_, app| {
+            let panel = panel.read(app);
+            assert_eq!(
+                panel.revealed(),
+                Some(second),
+                "only one row is revealed at a time"
+            );
+            assert_eq!(
+                panel.focus_handles(app).len(),
+                3,
+                "two key fields and the revealed value"
+            );
+        });
+        assert!(
+            cx.debug_bounds(leaked(format!("environment-variable-mask-{first}")))
+                .is_some(),
+            "revealing another row masks the first"
+        );
+
+        // Picking the first row's chrome also masks the reveal.
+        let row = cx
+            .debug_bounds(leaked(format!("environment-variable-row-{first}")))
+            .expect("the row paints");
+        let position = point(row.left() + px(1.), row.center().y);
+        cx.simulate_mouse_down(position, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+        assert_eq!(cx.update(|_, app| panel.read(app).revealed()), None);
+
+        // Reloading a scope masks it again.
+        click(cx, leaked(format!("environment-variable-reveal-{second}")));
+        assert_eq!(cx.update(|_, app| panel.read(app).revealed()), Some(second));
+        cx.update(|_, app| {
+            panel.update(app, |panel, cx| panel.load(&vars, &private, cx));
+        });
+        assert_eq!(
+            cx.update(|_, app| panel.read(app).revealed()),
+            None,
+            "a reload masks the value"
+        );
+    }
+
+    #[gpui::test]
+    async fn copying_a_masked_row_copies_only_the_key(cx: &mut gpui::TestAppContext) {
+        let (panel, cx) = panel_view(cx);
+        let vars = BTreeMap::from([("TOKEN".to_owned(), "s3cret".to_owned())]);
+        let private = BTreeSet::from(["TOKEN".to_owned()]);
+        cx.update(|_, app| {
+            panel.update(app, |panel, cx| panel.load(&vars, &private, cx));
+        });
+        redraw(cx);
+
+        // The masked row draws no value field, so the only text on the row a
+        // copy action can reach is the key.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".to_owned()));
+        cx.update(|window, app| {
+            let panel = panel.read(app);
+            let key = panel.rows()[0].key.read(app).focus_handle().clone();
+            window.focus(&key);
+        });
+        cx.dispatch_action(crate::views::text_input::Copy);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some("TOKEN"),
+            "copying a masked row yields only its key"
+        );
     }
 }

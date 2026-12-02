@@ -12,6 +12,7 @@ pub mod paths;
 pub mod preferences;
 pub mod recents;
 pub mod script;
+pub mod secrets;
 pub mod session;
 pub mod storage;
 pub mod url_query;

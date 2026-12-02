@@ -8,7 +8,7 @@
 //! handlers can receive it explicitly when they open, close, or focus a
 //! surface, and so the source guard can prove state holds none of it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use gpui::{App, AppContext as _, Context, Entity, FocusHandle, Pixels, Point, Rgba, WeakEntity};
@@ -22,7 +22,7 @@ use crate::metrics::type_role;
 use crate::overlay::{Layer, OverlayHost, OverlayKind};
 use crate::theme;
 use crate::views::AppShell;
-use crate::views::environment_panel::EnvironmentPanel;
+use crate::views::environment_panel::{ChangeCause, EnvironmentPanel};
 use crate::views::text_area::TextArea;
 use crate::views::text_input::TextInput;
 use crate::workspace::{MoveTarget, RowMenuTarget, VariableTarget};
@@ -191,20 +191,36 @@ impl ShellWidgets {
     /// through the shell, so the bundle keeps a weak shell handle. Tests build
     /// it without a shell through [`ShellWidgets::new_for_test`].
     pub(crate) fn new(state: &Entity<AppState>, shell: WeakEntity<AppShell>, cx: &mut App) -> Self {
-        let (accent, globals, environment_vars, slug, preferences) = {
+        let (
+            accent,
+            globals,
+            global_private,
+            environment_vars,
+            environment_private,
+            slug,
+            preferences,
+        ) = {
             let state = state.read(cx);
             let accent = theme::protocol_accent(state.draft_protocol(), state.draft_method());
             let globals = state.workspace().workspace.vars.clone();
+            let global_private = state.workspace().workspace.private_vars.clone();
             let slug = state.environment_panel_slug().map(str::to_owned);
-            let environment_vars = slug
+            let (environment_vars, environment_private) = slug
                 .as_deref()
                 .and_then(|slug| state.workspace().environment(slug))
-                .map(|loaded| loaded.environment.vars.clone())
+                .map(|loaded| {
+                    (
+                        loaded.environment.vars.clone(),
+                        loaded.environment.private_vars.clone(),
+                    )
+                })
                 .unwrap_or_default();
             (
                 accent,
                 globals,
+                global_private,
                 environment_vars,
+                environment_private,
                 slug,
                 state.preferences().clone(),
             )
@@ -214,14 +230,23 @@ impl ShellWidgets {
 
         let weak_state = state.downgrade();
         let initial_globals = globals.clone();
+        let initial_global_private = global_private;
         let global_panel = cx.new(move |cx| {
             let mut panel = EnvironmentPanel::new(cx);
             panel.set_accent(accent, cx);
-            panel.load(&initial_globals, cx);
-            panel.set_on_change(move |vars, _window, cx| {
+            panel.load(&initial_globals, &initial_global_private, cx);
+            panel.set_on_change(move |vars, private, cause, _window, cx| {
                 if let Some(state) = weak_state.upgrade() {
-                    state.update(cx, |state, cx| {
-                        state.apply_variable_change(VariableTarget::Defaults, vars, cx);
+                    state.update(cx, |state, cx| match cause {
+                        ChangeCause::Privacy => state.apply_variable_privacy(
+                            VariableTarget::Defaults,
+                            vars,
+                            private,
+                            cx,
+                        ),
+                        ChangeCause::Edit => {
+                            state.apply_variable_state(VariableTarget::Defaults, vars, private, cx)
+                        }
                     });
                 }
             });
@@ -230,15 +255,16 @@ impl ShellWidgets {
 
         let weak_state = state.downgrade();
         let initial_environment_vars = environment_vars;
+        let initial_environment_private = environment_private;
         let initial_keys = global_keys.clone();
         let environment_panel = cx.new(move |cx| {
             let mut panel = EnvironmentPanel::new(cx);
             panel.set_accent(accent, cx);
-            panel.load(&initial_environment_vars, cx);
+            panel.load(&initial_environment_vars, &initial_environment_private, cx);
             // Environment rows whose keys also exist in the global set shadow
             // those values at send time and are marked in the list.
             panel.set_global_keys(initial_keys, cx);
-            panel.set_on_change(move |vars, _window, cx| {
+            panel.set_on_change(move |vars, private, cause, _window, cx| {
                 if let Some(state) = weak_state.upgrade() {
                     state.update(cx, |state, cx| {
                         // The panel only exists while an environment is loaded;
@@ -246,7 +272,15 @@ impl ShellWidgets {
                         let Some(slug) = state.environment_panel_slug().map(str::to_owned) else {
                             return;
                         };
-                        state.apply_variable_change(VariableTarget::Environment { slug }, vars, cx);
+                        let target = VariableTarget::Environment { slug };
+                        match cause {
+                            ChangeCause::Privacy => {
+                                state.apply_variable_privacy(target, vars, private, cx)
+                            }
+                            ChangeCause::Edit => {
+                                state.apply_variable_state(target, vars, private, cx)
+                            }
+                        }
                     });
                 }
             });
@@ -324,15 +358,20 @@ impl ShellWidgets {
     /// Pushes the current accent, defaults key set, and rows into the panels
     /// when the state they describe has moved.
     pub(crate) fn sync(&mut self, state: &Entity<AppState>, cx: &mut App) {
-        let (accent, keys, slug, revision, globals, vars) = {
+        let (accent, keys, slug, revision, globals, global_private, vars, environment_private) = {
             let state = state.read(cx);
             let accent = theme::protocol_accent(state.draft_protocol(), state.draft_method());
             let keys: BTreeSet<String> = state.workspace().workspace.vars.keys().cloned().collect();
             let slug = state.environment_panel_slug().map(str::to_owned);
-            let vars: BTreeMap<String, String> = slug
+            let (vars, environment_private) = slug
                 .as_deref()
                 .and_then(|slug| state.workspace().environment(slug))
-                .map(|loaded| loaded.environment.vars.clone())
+                .map(|loaded| {
+                    (
+                        loaded.environment.vars.clone(),
+                        loaded.environment.private_vars.clone(),
+                    )
+                })
                 .unwrap_or_default();
             (
                 accent,
@@ -340,7 +379,9 @@ impl ShellWidgets {
                 slug,
                 state.panels_revision(),
                 state.workspace().workspace.vars.clone(),
+                state.workspace().workspace.private_vars.clone(),
                 vars,
+                environment_private,
             )
         };
         if self.panel_accent != Some(accent) {
@@ -366,9 +407,9 @@ impl ShellWidgets {
         self.loaded_slug = Some(slug);
 
         self.global_panel
-            .update(cx, |panel, cx| panel.load(&globals, cx));
+            .update(cx, |panel, cx| panel.load(&globals, &global_private, cx));
         self.environment_panel
-            .update(cx, |panel, cx| panel.load(&vars, cx));
+            .update(cx, |panel, cx| panel.load(&vars, &environment_private, cx));
     }
 
     /// The settings dialog's editable number fields.
