@@ -45,7 +45,7 @@ use crate::cookies::{CookieJar, describe_response_cookies};
 use crate::error::PosthasteError;
 use crate::history::REDACTED_VALUE;
 use crate::model::{
-    ApiKeyLocation, HttpMethod, MultipartPart, RequestAuth, RequestBody, RequestProtocol,
+    ApiKeyLocation, HttpMethod, KeyValue, MultipartPart, RequestAuth, RequestBody, RequestProtocol,
     RequestSpec, ResponseRecord,
 };
 use crate::storage::WorkspaceStore;
@@ -190,8 +190,10 @@ impl HttpExecutor {
 
     /// Sends `spec`, returning the response or a typed failure.
     ///
-    /// This is [`Self::execute_streaming`] with the events dropped, so both
-    /// paths share one transport, one set of limits, and one record shape.
+    /// This composes and validates the request once through
+    /// [`prepare_request`] and then sends the prepared value, so header
+    /// conversion, JSON validation, and body encoding never run twice for one
+    /// send.
     pub async fn execute(
         &self,
         spec: &RequestSpec,
@@ -211,28 +213,136 @@ impl HttpExecutor {
         &self,
         spec: &RequestSpec,
         cancel: oneshot::Receiver<()>,
+        sink: impl FnMut(ResponseEvent) + Send,
+    ) -> Result<ResponseRecord, PosthasteError> {
+        let prepared = prepare_request(spec)?;
+        self.execute_prepared_streaming(prepared, cancel, sink)
+            .await
+    }
+
+    /// Sends a request already composed and validated by [`prepare_request`].
+    ///
+    /// This is [`Self::execute_prepared_streaming`] with the events dropped.
+    pub async fn execute_prepared(
+        &self,
+        prepared: PreparedRequest,
+        cancel: oneshot::Receiver<()>,
+    ) -> Result<ResponseRecord, PosthasteError> {
+        self.execute_prepared_streaming(prepared, cancel, |_| {})
+            .await
+    }
+
+    /// Sends a prepared request, reporting the response as it arrives.
+    ///
+    /// The timeout is the one recorded by [`prepare_request`], or the
+    /// executor's default when the request set none. It bounds the send and
+    /// the body read together, exactly as [`Self::execute_streaming`] does.
+    pub async fn execute_prepared_streaming(
+        &self,
+        prepared: PreparedRequest,
+        cancel: oneshot::Receiver<()>,
         mut sink: impl FnMut(ResponseEvent) + Send,
     ) -> Result<ResponseRecord, PosthasteError> {
-        let timeout = spec
-            .timeout_ms
-            .map(Duration::from_millis)
-            .unwrap_or(self.config.default_timeout);
-
-        match tokio::time::timeout(timeout, self.execute_inner(spec, cancel, &mut sink)).await {
+        let timeout = prepared.timeout.unwrap_or(self.config.default_timeout);
+        match tokio::time::timeout(
+            timeout,
+            self.execute_prepared_inner(prepared, cancel, &mut sink),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(PosthasteError::Timeout),
         }
     }
 
-    async fn execute_inner(
+    /// Builds the transport request from a prepared value.
+    ///
+    /// Upload bodies are opened here, at send time: a file becomes a streaming
+    /// reqwest body and multipart file parts are opened into a form whose
+    /// boundary reqwest generates. Everything else was composed once by
+    /// [`prepare_request`], and an in-memory body is moved into the builder
+    /// without another copy.
+    async fn prepared_builder(
         &self,
-        spec: &RequestSpec,
+        prepared: PreparedRequest,
+    ) -> Result<reqwest::RequestBuilder, PosthasteError> {
+        let PreparedRequest {
+            method,
+            url,
+            mut headers,
+            body,
+            ..
+        } = prepared;
+        let assets_root = self.workspace.as_ref().map(WorkspaceStore::root);
+
+        let mut streamed = None;
+        let mut multipart = None;
+        match body {
+            PreparedBody::None => {}
+            PreparedBody::Bytes(bytes) => streamed = Some(reqwest::Body::from(bytes)),
+            PreparedBody::File { path } => {
+                let resolved = resolve_upload_path(&path, assets_root)?;
+                let file = tokio::fs::File::open(&resolved)
+                    .await
+                    .map_err(|error| PosthasteError::InvalidBody(format!("{path}: {error}")))?;
+                if !has_transport_header(&headers, "content-length") {
+                    let length = file
+                        .metadata()
+                        .await
+                        .map_err(|error| PosthasteError::InvalidBody(format!("{path}: {error}")))?
+                        .len();
+                    headers.push((
+                        HeaderName::from_static("content-length"),
+                        HeaderValue::from_str(&length.to_string())
+                            .map_err(|error| PosthasteError::InvalidBody(error.to_string()))?,
+                    ));
+                }
+                streamed = Some(reqwest::Body::from(file));
+            }
+            PreparedBody::Multipart(parts) => {
+                let mut form = reqwest::multipart::Form::new();
+                for part in parts {
+                    match part {
+                        PreparedPart::Text { key, value } => {
+                            form = form.text(key, value);
+                        }
+                        PreparedPart::File { key, path } => {
+                            let resolved = resolve_upload_path(&path, assets_root)?;
+                            form = form.file(key.clone(), resolved).await.map_err(|error| {
+                                PosthasteError::InvalidBody(format!("{key}: {path}: {error}"))
+                            })?;
+                        }
+                    }
+                }
+                multipart = Some(form);
+            }
+        }
+
+        // Headers are applied before the body, as the previous composer did, so
+        // a multipart request's generated Content-Type stays after the user
+        // rows on the wire.
+        let mut builder = self
+            .client
+            .request(method, url)
+            .headers(headers.into_iter().collect());
+        if let Some(form) = multipart {
+            builder = builder.multipart(form);
+        } else if let Some(body) = streamed {
+            builder = builder.body(body);
+        }
+        Ok(builder)
+    }
+
+    async fn execute_prepared_inner(
+        &self,
+        prepared: PreparedRequest,
         mut cancel: oneshot::Receiver<()>,
         sink: &mut (impl FnMut(ResponseEvent) + ?Sized),
     ) -> Result<ResponseRecord, PosthasteError> {
-        let request = compose_request(spec, self.workspace.as_ref()).await?;
+        // Upload files are opened before the clock starts, so the recorded
+        // duration measures the exchange, not local file handling.
+        let request = self.prepared_builder(prepared).await?;
         let started = Instant::now();
-        let request = request.into_builder(&self.client);
 
         let mut response = tokio::select! {
             biased;
@@ -310,13 +420,35 @@ impl HttpExecutor {
     }
 }
 
-/// Validates everything that can be checked without touching files or the
-/// network.
+/// Validates and composes a request once, returning the value Send consumes.
 ///
 /// An empty or missing upload file is deliberately not an error here: the
 /// editor calls this while a file row is half-filled, and Send reports the
 /// file problem from [`validate_upload_files`] instead.
-pub fn validate_request(spec: &RequestSpec) -> Result<(), PosthasteError> {
+///
+/// The checks run in one order and one time only: the URL is parsed, a
+/// non-empty JSON body is validated, and each composed header row is
+/// converted and validated. Header conversion builds the transport list, so a
+/// caller that sends the returned value never repeats this work.
+pub fn validate_request(spec: &RequestSpec) -> Result<PreparedRequest, PosthasteError> {
+    prepare_request(spec)
+}
+
+/// Composes and validates `spec` once into the value the transport consumes.
+///
+/// This is the single composition step of a send: the URL is parsed once,
+/// enabled query rows and the active credential are applied once, a JSON body
+/// is validated once, and every header row is converted once. An in-memory
+/// body (JSON, text, or form) is encoded into one shared [`Bytes`] buffer;
+/// upload bodies keep their paths and are opened by the executor while the
+/// request is written.
+///
+/// The same local rejection rules as [`validate_request`] apply: a WebSocket
+/// handshake ignores any body kept from an HTTP draft, only absolute
+/// `http`/`https` URLs are accepted, and a multipart request validates its
+/// user `Content-Type`/`Content-Length` rows even though reqwest writes those
+/// headers around the generated boundary.
+pub fn prepare_request(spec: &RequestSpec) -> Result<PreparedRequest, PosthasteError> {
     // A WebSocket handshake carries no body, so a body kept from an HTTP draft
     // must not block the connection; only the URL and headers are checked.
     let bodyless;
@@ -335,16 +467,139 @@ pub fn validate_request(spec: &RequestSpec) -> Result<(), PosthasteError> {
         RequestProtocol::Http => HTTP_SCHEMES,
         RequestProtocol::WebSocket => WS_SCHEMES,
     };
-    let canonical = compose_canonical_with_schemes(probed, schemes)?;
+    let (url, canonical_headers) = compose_strict_request(probed, schemes)?;
     if probed.protocol == RequestProtocol::Http
         && let RequestBody::Json(body) = &probed.body
     {
         validate_json_body(body)?;
     }
-    for (name, value) in &canonical.headers {
-        validate_header(name, value)?;
+
+    let multipart = matches!(probed.body, RequestBody::Multipart(_));
+    let mut headers = Vec::with_capacity(canonical_headers.len());
+    for (name, value) in &canonical_headers {
+        // The conversion validates the row, so a multipart row reqwest will
+        // not carry is still checked exactly like any other header.
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|error| PosthasteError::InvalidHeader(format!("{name} ({error})")))?;
+        let header_value = HeaderValue::from_str(value)
+            .map_err(|error| PosthasteError::InvalidHeader(format!("{name} ({error})")))?;
+        if multipart
+            && (name.eq_ignore_ascii_case("content-type")
+                || name.eq_ignore_ascii_case("content-length"))
+        {
+            continue;
+        }
+        headers.push((header_name, header_value));
     }
-    Ok(())
+
+    let body = match &probed.body {
+        RequestBody::None => PreparedBody::None,
+        RequestBody::Json(text) | RequestBody::Text(text) => {
+            PreparedBody::Bytes(Bytes::copy_from_slice(text.as_bytes()))
+        }
+        RequestBody::Form(rows) => PreparedBody::Bytes(Bytes::from(encode_form_rows(rows))),
+        RequestBody::File { path } => PreparedBody::File { path: path.clone() },
+        RequestBody::Multipart(parts) => PreparedBody::Multipart(
+            parts
+                .iter()
+                .filter(|part| part.enabled() && !part.key().is_empty())
+                .map(|part| match part {
+                    MultipartPart::Text { key, value, .. } => PreparedPart::Text {
+                        key: key.clone(),
+                        value: value.clone(),
+                    },
+                    MultipartPart::File { key, path, .. } => PreparedPart::File {
+                        key: key.clone(),
+                        path: path.clone(),
+                    },
+                })
+                .collect(),
+        ),
+    };
+
+    Ok(PreparedRequest {
+        method: to_method(probed.method),
+        url,
+        headers,
+        body,
+        timeout: probed.timeout_ms.map(Duration::from_millis),
+    })
+}
+
+/// One request composed and validated once, ready for the transport.
+///
+/// [`prepare_request`] builds it from a resolved [`RequestSpec`]: the URL is
+/// parsed, query rows and authentication are composed, header rows are
+/// converted and validated, and an in-memory body is encoded into one shared
+/// [`Bytes`] buffer. Execution consumes the value without recomposing,
+/// re-parsing, or copying the body.
+#[derive(Debug, Clone)]
+pub struct PreparedRequest {
+    method: Method,
+    url: Url,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    body: PreparedBody,
+    /// The request's own timeout, if it set one. The executor applies its
+    /// configured default otherwise.
+    timeout: Option<Duration>,
+}
+
+impl PreparedRequest {
+    /// The transport method Send uses.
+    pub fn method(&self) -> Method {
+        self.method.clone()
+    }
+
+    /// The parsed URL, with the enabled query rows and a query credential
+    /// already composed on.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// The validated transport headers, in wire order. A multipart request
+    /// never lists its content type or length here: reqwest writes both around
+    /// the boundary it generates.
+    pub fn headers(&self) -> &[(HeaderName, HeaderValue)] {
+        &self.headers
+    }
+
+    /// The body plan. In-memory bodies share one buffer by handle; upload
+    /// bodies keep paths and are opened at send.
+    pub fn body(&self) -> &PreparedBody {
+        &self.body
+    }
+
+    /// The request's own timeout, when it set one.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+}
+
+/// The body of a [`PreparedRequest`].
+#[derive(Debug, Clone)]
+pub enum PreparedBody {
+    /// The request sends no body.
+    None,
+    /// The whole body, encoded once and shared by handle.
+    Bytes(Bytes),
+    /// A single file, opened and streamed at send.
+    File { path: String },
+    /// A multipart part plan; reqwest builds the form and its boundary at send.
+    Multipart(Vec<PreparedPart>),
+}
+
+/// One part of a prepared multipart body.
+#[derive(Debug, Clone)]
+pub enum PreparedPart {
+    Text {
+        key: String,
+        value: String,
+    },
+    /// A file part, opened and streamed at send.
+    File {
+        key: String,
+        path: String,
+    },
 }
 
 /// The headers the client adds to `spec` beyond the rows the request defines,
@@ -352,7 +607,7 @@ pub fn validate_request(spec: &RequestSpec) -> Result<(), PosthasteError> {
 /// the effective request is visible.
 ///
 /// A user header with the same name (matched without regard to case) replaces
-/// the generated one, matching how [`compose_request`] and the transport layer
+/// the generated one, matching how [`prepare_request`] and the transport layer
 /// treat an existing header.
 pub fn generated_headers(spec: &RequestSpec, assets_root: Option<&Path>) -> Vec<GeneratedHeader> {
     generated_headers_with_file_length(spec, body_length(&spec.body, assets_root))
@@ -393,7 +648,7 @@ pub fn generated_headers_with_file_length(
 
     let length = match &spec.body {
         RequestBody::File { .. } => file_length,
-        body => body_bytes(body).map(|bytes| bytes.len() as u64),
+        body => body_length(body, None),
     };
     if let Some(length) = length
         && !user_supplies("content-length")
@@ -465,7 +720,7 @@ fn auth_header_name(auth: &RequestAuth) -> Option<&str> {
 ///
 /// The URL already carries the enabled query rows, the headers already carry
 /// the active credential and the default content type, and the body is in its
-/// mode. Header names and values stay as written: [`compose_request`] turns
+/// mode. Header names and values stay as written: [`prepare_request`] turns
 /// them into `reqwest` types, which is where transport validation happens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CanonicalRequest {
@@ -509,7 +764,7 @@ pub enum CanonicalPart {
 /// The rendered script must describe the request Send would perform, so both
 /// paths consume this function. Failures are the same URL errors
 /// [`validate_request`] reports; header validation is left to
-/// [`compose_request`] because the preview may show a draft the transport
+/// [`prepare_request`] because the preview may show a draft the transport
 /// would reject.
 pub fn compose_canonical(spec: &RequestSpec) -> Result<CanonicalRequest, PosthasteError> {
     compose_canonical_with_schemes(spec, HTTP_SCHEMES)
@@ -569,6 +824,25 @@ fn compose_with_schemes_and_origins(
         },
         composed,
     ))
+}
+
+/// Composes the strict URL and header rows once, keeping the parsed [`Url`].
+///
+/// The preview paths above render the same composition to strings for the
+/// script and inspector. This path is what [`prepare_request`] uses: it keeps
+/// the [`Url`] the composition built, so the request target is never parsed a
+/// second time.
+fn compose_strict_request(
+    spec: &RequestSpec,
+    schemes: &[&str],
+) -> Result<(Url, Vec<(String, String)>), PosthasteError> {
+    let mut url = UrlComposition::strict_with(spec, schemes)?;
+    append_query_rows(&mut url, spec);
+    let (headers, _) = compose_headers(spec, &mut url);
+    match url {
+        UrlComposition::Parsed(url) => Ok((url, headers)),
+        UrlComposition::Textual(_) => unreachable!("the strict composition is parsed"),
+    }
 }
 
 /// Composes the header rows and records where each one came from.
@@ -667,10 +941,54 @@ pub fn compose_canonical_lenient_inspected(
     compose_canonical_lenient_inspected_with_schemes(spec, HTTP_SCHEMES, assets_root)
 }
 
+/// The lenient composition before a body is attached.
+struct LenientComposition {
+    url: String,
+    headers: Vec<(String, String)>,
+    composed: Vec<ComposedHeader>,
+    notice: Option<String>,
+}
+
 fn compose_lenient_inner(
     spec: &RequestSpec,
     schemes: &[&str],
 ) -> (CanonicalRequest, Vec<ComposedHeader>, Option<String>) {
+    let composition = compose_lenient_composition(spec, schemes);
+    (
+        CanonicalRequest {
+            method: spec.method.as_str().to_owned(),
+            url: composition.url,
+            headers: composition.headers,
+            body: canonical_body(&spec.body),
+        },
+        composition.composed,
+        composition.notice,
+    )
+}
+
+/// Composes the lenient URL and headers the inspector displays, without
+/// building a body.
+///
+/// The inspector reads only the URL and the composed header rows. Attaching a
+/// [`CanonicalRequest`] would clone the draft's whole body text into a
+/// canonical body for nothing; this path stops before that copy while keeping
+/// the public lenient composition (used by the script preview) unchanged.
+pub(crate) fn compose_lenient_display_with_schemes(
+    spec: &RequestSpec,
+    schemes: &[&str],
+    assets_root: Option<&Path>,
+) -> (String, Vec<ComposedHeader>, Option<String>) {
+    let mut composition = compose_lenient_composition(spec, schemes);
+    append_transport_defaults(
+        spec,
+        assets_root,
+        &mut composition.headers,
+        &mut composition.composed,
+    );
+    (composition.url, composition.composed, composition.notice)
+}
+
+fn compose_lenient_composition(spec: &RequestSpec, schemes: &[&str]) -> LenientComposition {
     let mut url = UrlComposition::preview_with(spec, schemes);
     let url_valid = matches!(url, UrlComposition::Parsed(_));
     // Query rows use the textual appender even when the URL parsed: its
@@ -699,16 +1017,12 @@ fn compose_lenient_inner(
         }
     }
 
-    (
-        CanonicalRequest {
-            method: spec.method.as_str().to_owned(),
-            url: url.finish(),
-            headers,
-            body: canonical_body(&spec.body),
-        },
+    LenientComposition {
+        url: url.finish(),
+        headers,
         composed,
         notice,
-    )
+    }
 }
 
 /// The canonical URL after the enabled query rows have been appended.
@@ -888,6 +1202,12 @@ fn has_header(headers: &[(String, String)], name: &str) -> bool {
         .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
 }
 
+fn has_transport_header(headers: &[(HeaderName, HeaderValue)], name: &str) -> bool {
+    headers
+        .iter()
+        .any(|(existing, _)| existing.as_str().eq_ignore_ascii_case(name))
+}
+
 fn canonical_body(body: &RequestBody) -> CanonicalBody {
     match body {
         RequestBody::None => CanonicalBody::None,
@@ -916,134 +1236,6 @@ fn canonical_body(body: &RequestBody) -> CanonicalBody {
                 .collect(),
         ),
     }
-}
-
-#[derive(Debug)]
-struct ComposedRequest {
-    method: Method,
-    url: Url,
-    headers: Vec<(HeaderName, HeaderValue)>,
-    body: ComposedBody,
-}
-
-/// The body as the transport will send it.
-#[derive(Debug)]
-enum ComposedBody {
-    None,
-    Bytes(Bytes),
-    /// A single file, streamed from disk as the request is written.
-    Stream(reqwest::Body),
-    /// A multipart form; reqwest owns the boundary and any computed length.
-    Multipart(reqwest::multipart::Form),
-}
-
-impl ComposedRequest {
-    fn into_builder(self, client: &Client) -> reqwest::RequestBuilder {
-        let mut builder = client
-            .request(self.method, self.url)
-            .headers(self.headers.into_iter().collect());
-        match self.body {
-            ComposedBody::None => {}
-            ComposedBody::Bytes(bytes) => builder = builder.body(bytes),
-            ComposedBody::Stream(body) => builder = builder.body(body),
-            ComposedBody::Multipart(form) => builder = builder.multipart(form),
-        }
-        builder
-    }
-}
-
-async fn compose_request(
-    spec: &RequestSpec,
-    workspace: Option<&WorkspaceStore>,
-) -> Result<ComposedRequest, PosthasteError> {
-    let canonical = compose_canonical(spec)?;
-    let assets_root = workspace.map(WorkspaceStore::root);
-
-    // The canonical request keeps header strings as written; this is the one
-    // place the transport rules are enforced, so Send's errors are unchanged.
-    let mut headers = Vec::with_capacity(canonical.headers.len());
-    for (name, value) in &canonical.headers {
-        // A multipart request's content type and length are written by reqwest
-        // around the generated boundary; a user row of either name is ignored
-        // rather than duplicated.
-        if matches!(spec.body, RequestBody::Multipart(_))
-            && (name.eq_ignore_ascii_case("content-type")
-                || name.eq_ignore_ascii_case("content-length"))
-        {
-            continue;
-        }
-        validate_header(name, value)?;
-        let header_name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|error| PosthasteError::InvalidHeader(format!("{name} ({error})")))?;
-        let header_value = HeaderValue::from_str(value)
-            .map_err(|error| PosthasteError::InvalidHeader(format!("{name} ({error})")))?;
-        headers.push((header_name, header_value));
-    }
-
-    if let RequestBody::Json(body) = &spec.body {
-        validate_json_body(body)?;
-    }
-
-    let body = match &spec.body {
-        RequestBody::Multipart(parts) => {
-            let mut form = reqwest::multipart::Form::new();
-            for part in parts
-                .iter()
-                .filter(|part| part.enabled() && !part.key().is_empty())
-            {
-                match part {
-                    MultipartPart::Text { key, value, .. } => {
-                        form = form.text(key.clone(), value.clone());
-                    }
-                    MultipartPart::File { key, path, .. } => {
-                        let resolved = resolve_upload_path(path, assets_root)?;
-                        form = form.file(key.clone(), resolved).await.map_err(|error| {
-                            PosthasteError::InvalidBody(format!("{key}: {path}: {error}"))
-                        })?;
-                    }
-                }
-            }
-            ComposedBody::Multipart(form)
-        }
-        RequestBody::File { path } => {
-            let resolved = resolve_upload_path(path, assets_root)?;
-            let file = tokio::fs::File::open(&resolved)
-                .await
-                .map_err(|error| PosthasteError::InvalidBody(format!("{path}: {error}")))?;
-            if !has_header(&canonical.headers, "content-length") {
-                let length = file
-                    .metadata()
-                    .await
-                    .map_err(|error| PosthasteError::InvalidBody(format!("{path}: {error}")))?
-                    .len();
-                headers.push((
-                    HeaderName::from_static("content-length"),
-                    HeaderValue::from_str(&length.to_string())
-                        .map_err(|error| PosthasteError::InvalidBody(error.to_string()))?,
-                ));
-            }
-            ComposedBody::Stream(reqwest::Body::from(file))
-        }
-        _ => match canonical.body {
-            CanonicalBody::None => ComposedBody::None,
-            CanonicalBody::Raw(text) => {
-                ComposedBody::Bytes(Bytes::copy_from_slice(text.as_bytes()))
-            }
-            CanonicalBody::Form(pairs) => {
-                ComposedBody::Bytes(Bytes::from(encode_form_pairs(&pairs)))
-            }
-            CanonicalBody::File { .. } | CanonicalBody::Multipart(_) => {
-                unreachable!("an upload body is composed from the request itself")
-            }
-        },
-    };
-
-    Ok(ComposedRequest {
-        method: to_method(spec.method),
-        url: parse_url(&canonical.url)?,
-        headers,
-        body,
-    })
 }
 
 /// Rejects an upload the workspace cannot read before any network work starts.
@@ -1186,19 +1378,28 @@ pub fn file_media_type(path: &str) -> String {
 }
 
 /// The exact bytes an in-memory body mode sends. `None` for a bodyless request
-/// and for upload bodies, whose bytes are read at send.
+/// and for upload bodies, whose bytes are read at send. Test-only: the Send
+/// path prepares its one buffer in [`prepare_request`] and measures it through
+/// [`body_length`] without encoding the body again.
+#[cfg(test)]
 fn body_bytes(body: &RequestBody) -> Option<Bytes> {
-    match canonical_body(body) {
-        CanonicalBody::None => None,
-        CanonicalBody::Raw(text) => Some(Bytes::copy_from_slice(text.as_bytes())),
-        CanonicalBody::Form(pairs) => Some(Bytes::from(encode_form_pairs(&pairs))),
-        CanonicalBody::File { .. } | CanonicalBody::Multipart(_) => None,
+    match body {
+        RequestBody::None => None,
+        RequestBody::Json(text) | RequestBody::Text(text) => {
+            Some(Bytes::copy_from_slice(text.as_bytes()))
+        }
+        RequestBody::Form(rows) => Some(Bytes::from(encode_form_rows(rows))),
+        RequestBody::File { .. } | RequestBody::Multipart(_) => None,
     }
 }
 
 /// The encoded body length when it can be known before sending, for the
 /// generated-header preview. A file's length comes from its metadata; a
 /// multipart body's framing is unknown until reqwest builds it.
+///
+/// The in-memory modes are measured without allocating their bytes: a JSON or
+/// text body is already UTF-8 text, and a form body is encoded once for the
+/// length the transport will send.
 pub(crate) fn body_length(body: &RequestBody, assets_root: Option<&Path>) -> Option<u64> {
     match body {
         RequestBody::File { path } => {
@@ -1206,8 +1407,9 @@ pub(crate) fn body_length(body: &RequestBody, assets_root: Option<&Path>) -> Opt
             let metadata = std::fs::metadata(resolved).ok()?;
             metadata.is_file().then_some(metadata.len())
         }
-        RequestBody::Multipart(_) => None,
-        body => body_bytes(body).map(|bytes| bytes.len() as u64),
+        RequestBody::None | RequestBody::Multipart(_) => None,
+        RequestBody::Json(text) | RequestBody::Text(text) => Some(text.len() as u64),
+        RequestBody::Form(rows) => Some(encode_form_rows(rows).len() as u64),
     }
 }
 
@@ -1293,6 +1495,20 @@ fn to_method(method: HttpMethod) -> Method {
     }
 }
 
+/// Encodes the enabled, named rows of a form body exactly as the transport
+/// sends them. This is the one encoding both [`prepare_request`] and
+/// [`body_length`] use, so the buffer and its stated length cannot diverge.
+fn encode_form_rows(rows: &[KeyValue]) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for row in rows.iter().filter(|row| row.enabled && !row.key.is_empty()) {
+        serializer.append_pair(&row.key, &row.value);
+    }
+    serializer.finish()
+}
+
+/// Encodes already-filtered canonical form pairs. Test-only: the Send path
+/// filters and encodes the draft's rows once in [`encode_form_rows`].
+#[cfg(test)]
 fn encode_form_pairs(pairs: &[(String, String)]) -> String {
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     for (key, value) in pairs {
@@ -2024,14 +2240,12 @@ mod tests {
         ];
         spec.body = RequestBody::Json(r#"{"ok":true}"#.into());
 
-        let request = compose_request(&spec, None)
-            .await
-            .expect("request composes");
-        assert_eq!(request.method, Method::POST);
-        assert_eq!(request.url.path(), "/api");
+        let request = prepare_request(&spec).expect("request composes");
+        assert_eq!(request.method(), Method::POST);
+        assert_eq!(request.url().path(), "/api");
 
         let query: Vec<(String, String)> = request
-            .url
+            .url()
             .query_pairs()
             .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect();
@@ -2040,10 +2254,13 @@ mod tests {
             vec![("keep".into(), "1".into()), ("page".into(), "2".into())]
         );
 
-        assert_eq!(header(&request.headers, "accept"), Some("application/json"));
-        assert_eq!(header(&request.headers, "x-skip"), None);
         assert_eq!(
-            header(&request.headers, "content-type"),
+            header(request.headers(), "accept"),
+            Some("application/json")
+        );
+        assert_eq!(header(request.headers(), "x-skip"), None);
+        assert_eq!(
+            header(request.headers(), "content-type"),
             Some("application/json")
         );
         assert_eq!(
@@ -2061,17 +2278,15 @@ mod tests {
         spec.headers = vec![KeyValue::new("", "ignored"), KeyValue::new("x-keep", "1")];
         spec.body = RequestBody::Form(vec![KeyValue::new("", ""), KeyValue::new("field", "value")]);
 
-        let request = compose_request(&spec, None)
-            .await
-            .expect("an unnamed row does not block the request");
+        let request = prepare_request(&spec).expect("an unnamed row does not block the request");
         let query: Vec<(String, String)> = request
-            .url
+            .url()
             .query_pairs()
             .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect();
         assert_eq!(query, vec![("page".into(), "2".into())]);
-        assert_eq!(header(&request.headers, "x-keep"), Some("1"));
-        assert_eq!(header(&request.headers, "accept"), None);
+        assert_eq!(header(request.headers(), "x-keep"), Some("1"));
+        assert_eq!(header(request.headers(), "accept"), None);
         assert_eq!(composed_body_bytes(&request), Some(b"field=value".to_vec()));
     }
 
@@ -2082,11 +2297,9 @@ mod tests {
         spec.headers = vec![KeyValue::new("Content-Type", "text/csv")];
         spec.body = RequestBody::Text("a,b".into());
 
-        let request = compose_request(&spec, None)
-            .await
-            .expect("request composes");
+        let request = prepare_request(&spec).expect("request composes");
         let content_types: Vec<_> = request
-            .headers
+            .headers()
             .iter()
             .filter(|(name, _)| name == CONTENT_TYPE)
             .collect();
@@ -2109,11 +2322,9 @@ mod tests {
             },
         ]);
 
-        let request = compose_request(&spec, None)
-            .await
-            .expect("request composes");
+        let request = prepare_request(&spec).expect("request composes");
         assert_eq!(
-            header(&request.headers, "content-type"),
+            header(request.headers(), "content-type"),
             Some("application/x-www-form-urlencoded")
         );
         let body = String::from_utf8(composed_body_bytes(&request).unwrap()).unwrap();
@@ -2135,11 +2346,107 @@ mod tests {
         spec.url = "https://example.com".into();
         spec.body = RequestBody::None;
 
-        let request = compose_request(&spec, None)
+        let request = prepare_request(&spec).expect("request composes");
+        assert!(matches!(request.body(), PreparedBody::None));
+        assert_eq!(header(request.headers(), "content-type"), None);
+    }
+
+    #[test]
+    fn validate_request_returns_the_prepared_request() {
+        let mut spec = RequestSpec::new("prepared");
+        spec.method = HttpMethod::Post;
+        spec.url = "https://example.com/items".into();
+        spec.query = vec![KeyValue::new("page", "2")];
+        spec.body = RequestBody::Json(r#"{"ok":true}"#.into());
+
+        let prepared = validate_request(&spec).expect("valid input prepares");
+        assert_eq!(prepared.method(), Method::POST);
+        assert_eq!(prepared.url().as_str(), "https://example.com/items?page=2");
+        assert_eq!(
+            header(prepared.headers(), "content-type"),
+            Some("application/json")
+        );
+        assert_eq!(
+            composed_body_bytes(&prepared),
+            Some(r#"{"ok":true}"#.as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn prepare_request_encodes_one_shared_body_buffer() {
+        let mut spec = RequestSpec::new("one buffer");
+        spec.url = "https://example.com".into();
+        let json = format!(r#"{{"note":"{}"}}"#, "bird ".repeat(1024));
+        spec.body = RequestBody::Json(json.clone());
+
+        let prepared = prepare_request(&spec).expect("valid json prepares");
+        let PreparedBody::Bytes(bytes) = prepared.body() else {
+            panic!("a JSON body is one in-memory buffer");
+        };
+        assert_eq!(bytes.len(), json.len());
+
+        // A handle clone — what the executor receives — shares the allocation
+        // instead of copying the body bytes.
+        let handled = prepared.clone();
+        let PreparedBody::Bytes(shared) = handled.body() else {
+            panic!("the clone keeps the same body mode");
+        };
+        assert_eq!(bytes.as_ptr(), shared.as_ptr());
+        assert_eq!(bytes.len(), shared.len());
+    }
+
+    #[test]
+    fn multipart_header_rows_are_validated_but_left_to_reqwest() {
+        let mut spec = RequestSpec::new("multipart headers");
+        spec.url = "https://example.com/upload".into();
+        spec.body = RequestBody::Multipart(Vec::new());
+        spec.headers = vec![
+            KeyValue::new("Content-Type", "multipart/form-data; boundary=mine"),
+            KeyValue::new("Content-Length", "99"),
+        ];
+
+        let prepared = prepare_request(&spec).expect("multipart headers prepare");
+        assert_eq!(header(prepared.headers(), "content-type"), None);
+        assert_eq!(header(prepared.headers(), "content-length"), None);
+
+        // The row is still validated even though reqwest writes the header.
+        spec.headers = vec![KeyValue::new("Content-Type", "bad\nvalue")];
+        assert!(matches!(
+            prepare_request(&spec),
+            Err(PosthasteError::InvalidHeader(_))
+        ));
+    }
+
+    #[test]
+    fn a_websocket_probe_prepares_no_body() {
+        let mut spec = RequestSpec::new("socket");
+        spec.protocol = RequestProtocol::WebSocket;
+        spec.url = "wss://example.com/socket".into();
+        spec.body = RequestBody::Json("not json".into());
+
+        let prepared = prepare_request(&spec).expect("the bodyless probe skips the body");
+        assert!(matches!(prepared.body(), PreparedBody::None));
+        assert_eq!(prepared.url().scheme(), "wss");
+    }
+
+    #[tokio::test]
+    async fn a_prepared_request_executes_without_recomposing() {
+        let server = ChunkedServer::spawn(Duration::ZERO, vec![b"prepared".to_vec()]);
+        let mut spec = streaming_spec(&server);
+        spec.method = HttpMethod::Post;
+        spec.body = RequestBody::Json(r#"{"ok":true}"#.into());
+
+        let prepared = prepare_request(&spec).expect("the request prepares");
+        assert_eq!(prepared.url().as_str(), server.url());
+        let executor = HttpExecutor::new(HttpConfig::default()).expect("executor");
+        let (_cancel, cancel_rx) = oneshot::channel();
+        let record = executor
+            .execute_prepared(prepared, cancel_rx)
             .await
-            .expect("request composes");
-        assert!(matches!(request.body, ComposedBody::None));
-        assert_eq!(header(&request.headers, "content-type"), None);
+            .expect("the prepared request runs");
+
+        assert_eq!(record.status, 200);
+        assert_eq!(record.body, Bytes::from_static(b"prepared"));
     }
 
     #[test]
@@ -2361,11 +2668,9 @@ mod tests {
         spec.auth = RequestAuth::Bearer {
             token: "abc".into(),
         };
-        let request = compose_request(&spec, None)
-            .await
-            .expect("request composes");
+        let request = prepare_request(&spec).expect("request composes");
         assert_eq!(
-            header(&request.headers, "authorization"),
+            header(request.headers(), "authorization"),
             Some("Bearer abc")
         );
 
@@ -2373,17 +2678,15 @@ mod tests {
             username: "user".into(),
             password: "pass".into(),
         };
-        let request = compose_request(&spec, None)
-            .await
-            .expect("request composes");
+        let request = prepare_request(&spec).expect("request composes");
         assert_eq!(
-            header(&request.headers, "authorization"),
+            header(request.headers(), "authorization"),
             Some("Basic dXNlcjpwYXNz"),
             "Basic credentials are base64-encoded user:password"
         );
         assert_eq!(
             request
-                .headers
+                .headers()
                 .iter()
                 .filter(|(name, _)| name == "authorization")
                 .count(),
@@ -2400,22 +2703,18 @@ mod tests {
             value: "secret".into(),
             location: ApiKeyLocation::Header,
         };
-        let request = compose_request(&spec, None)
-            .await
-            .expect("request composes");
-        assert_eq!(header(&request.headers, "x-api-key"), Some("secret"));
+        let request = prepare_request(&spec).expect("request composes");
+        assert_eq!(header(request.headers(), "x-api-key"), Some("secret"));
 
         spec.auth = RequestAuth::ApiKey {
             key: "api_key".into(),
             value: "secret".into(),
             location: ApiKeyLocation::Query,
         };
-        let request = compose_request(&spec, None)
-            .await
-            .expect("request composes");
-        assert_eq!(header(&request.headers, "x-api-key"), None);
+        let request = prepare_request(&spec).expect("request composes");
+        assert_eq!(header(request.headers(), "x-api-key"), None);
         let query: Vec<(String, String)> = request
-            .url
+            .url()
             .query_pairs()
             .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect();
@@ -2431,16 +2730,14 @@ mod tests {
         spec.auth = RequestAuth::Bearer {
             token: "theirs".into(),
         };
-        let request = compose_request(&spec, None)
-            .await
-            .expect("request composes");
+        let request = prepare_request(&spec).expect("request composes");
         assert_eq!(
-            header(&request.headers, "authorization"),
+            header(request.headers(), "authorization"),
             Some("Bearer mine")
         );
         assert_eq!(
             request
-                .headers
+                .headers()
                 .iter()
                 .filter(|(name, _)| name == "authorization")
                 .count(),
@@ -2452,11 +2749,9 @@ mod tests {
             value: "theirs".into(),
             location: ApiKeyLocation::Query,
         };
-        let request = compose_request(&spec, None)
-            .await
-            .expect("request composes");
+        let request = prepare_request(&spec).expect("request composes");
         let query: Vec<(String, String)> = request
-            .url
+            .url()
             .query_pairs()
             .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect();
@@ -2464,11 +2759,9 @@ mod tests {
 
         // A disabled row is not sent, so the credential applies.
         spec.query[0].enabled = false;
-        let request = compose_request(&spec, None)
-            .await
-            .expect("request composes");
+        let request = prepare_request(&spec).expect("request composes");
         let query: Vec<(String, String)> = request
-            .url
+            .url()
             .query_pairs()
             .map(|(key, value)| (key.into_owned(), value.into_owned()))
             .collect();
@@ -2500,11 +2793,9 @@ mod tests {
             },
         ] {
             spec.auth = auth;
-            let request = compose_request(&spec, None)
-                .await
-                .expect("request composes");
-            assert_eq!(header(&request.headers, "authorization"), None);
-            assert!(request.url.query().is_none());
+            let request = prepare_request(&spec).expect("request composes");
+            assert_eq!(header(request.headers(), "authorization"), None);
+            assert!(request.url().query().is_none());
         }
     }
 
@@ -2774,19 +3065,17 @@ mod tests {
     async fn canonical_composition_matches_the_sent_request() {
         for spec in equivalence_drafts() {
             let canonical = compose_canonical(&spec).expect("canonical composes");
-            let request = compose_request(&spec, None)
-                .await
-                .expect("request composes");
+            let request = prepare_request(&spec).expect("request composes");
 
-            assert_eq!(canonical.method, request.method.as_str(), "{spec:?}");
-            assert_eq!(canonical.url, request.url.to_string(), "{spec:?}");
+            assert_eq!(canonical.method, request.method().as_str(), "{spec:?}");
+            assert_eq!(canonical.url, request.url().to_string(), "{spec:?}");
             assert_eq!(
                 canonical.headers.len(),
-                request.headers.len(),
+                request.headers().len(),
                 "same header count for {spec:?}"
             );
             for ((canonical_name, canonical_value), (sent_name, sent_value)) in
-                canonical.headers.iter().zip(&request.headers)
+                canonical.headers.iter().zip(request.headers())
             {
                 assert_eq!(
                     canonical_name.to_ascii_lowercase(),
@@ -2815,10 +3104,8 @@ mod tests {
 
         for spec in equivalence_drafts() {
             let canonical = compose_canonical(&spec).expect("canonical composes");
-            let request = compose_request(&spec, None)
-                .await
-                .expect("request composes");
-            assert_eq!(canonical.url, request.url.to_string(), "{spec:?}");
+            let request = prepare_request(&spec).expect("request composes");
+            assert_eq!(canonical.url, request.url().to_string(), "{spec:?}");
 
             let basic = matches!(spec.auth, RequestAuth::Basic { .. });
             for format in ScriptFormat::ALL {
@@ -2864,13 +3151,13 @@ mod tests {
         }
     }
 
-    /// The in-memory body a composed request carries. Upload bodies are
+    /// The in-memory body a prepared request carries. Upload bodies are
     /// asserted through their capture server instead.
-    fn composed_body_bytes(request: &ComposedRequest) -> Option<Vec<u8>> {
-        match &request.body {
-            ComposedBody::None => None,
-            ComposedBody::Bytes(bytes) => Some(bytes.to_vec()),
-            ComposedBody::Stream(_) | ComposedBody::Multipart(_) => {
+    fn composed_body_bytes(request: &PreparedRequest) -> Option<Vec<u8>> {
+        match request.body() {
+            PreparedBody::None => None,
+            PreparedBody::Bytes(bytes) => Some(bytes.to_vec()),
+            PreparedBody::File { .. } | PreparedBody::Multipart(_) => {
                 panic!("this draft has an upload body")
             }
         }

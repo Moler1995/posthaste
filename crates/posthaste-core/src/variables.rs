@@ -340,6 +340,18 @@ pub fn resolve_request_lossy(spec: &RequestSpec, vars: &Variables) -> (RequestSp
     (resolved, missing.into_iter().collect())
 }
 
+/// Resolves the placeholders in a single templated string, keeping the names
+/// that have no value.
+///
+/// Callers that need one field's resolution — a draft's URL for the cookie
+/// dialog, say — use this instead of [`resolve_request_lossy`], which clones
+/// the whole spec and re-substitutes, and therefore copies, its body too.
+pub fn resolve_text(input: &str, vars: &Variables) -> (String, Vec<String>) {
+    let mut missing = BTreeSet::new();
+    let resolved = substitute(input, vars, &mut missing);
+    (resolved, missing.into_iter().collect())
+}
+
 fn resolve_row(
     target: &mut KeyValue,
     source: &KeyValue,
@@ -473,6 +485,16 @@ mod tests {
         spec.body = RequestBody::Text("hello {{value}}".to_owned());
         let resolved = resolve_request(&spec, &vars(&[("value", "world")])).expect("text resolves");
         assert_eq!(resolved.body, RequestBody::Text("hello world".to_owned()));
+    }
+
+    #[test]
+    fn resolves_a_single_string_and_names_what_it_could_not() {
+        let (resolved, missing) = resolve_text(
+            "https://{{host}}/{{path}}?keep={{keep}}",
+            &vars(&[("host", "api.example.com"), ("keep", "1")]),
+        );
+        assert_eq!(resolved, "https://api.example.com/{{path}}?keep=1");
+        assert_eq!(missing, vec!["path".to_owned()]);
     }
 
     #[test]

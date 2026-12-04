@@ -10,12 +10,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle,
     InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, Render, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, actions, div, point, px, svg,
+    Pixels, Point, Render, Rgba, ScrollHandle, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity,
+    Window, actions, div, point, px, svg,
 };
 use posthaste_core::cookies::{
     CookieInfo, CookieJar, PersistenceState, cookie_url, draft_url, has_manual_cookie_header,
@@ -31,7 +33,9 @@ use posthaste_core::model::{
 use posthaste_core::script::ScriptFormat;
 use posthaste_core::storage::WorkspaceStore;
 use posthaste_core::url_query::{join_url_query, merge_query_rows, split_url_query};
-use posthaste_core::variables::{VariableCatalog, resolve_request_lossy};
+use posthaste_core::variables::{
+    VariableCatalog, placeholders, resolve_request_lossy, resolve_text,
+};
 
 use super::cookie_selection::CookieSelection;
 use super::response_viewer::format_bytes;
@@ -39,6 +43,7 @@ use super::script_preview::{JarCookieNote, ScriptPreview};
 use super::scrollbar::{ScrollSource, Scrollbars, scroll_frame};
 use super::text_area::{Syntax, TextArea};
 use super::text_input::TextInput;
+use super::text_input::variable_assist::PlaceholderSpans;
 use crate::draft::DraftChange;
 use crate::i18n::{self, Key, MessageKey, counted};
 use crate::metrics::{TypeRole, TypeStyle as _, layout, radius, space, type_role};
@@ -57,7 +62,7 @@ use body::BodyView;
 use cookies::cookie_cell_text;
 pub(crate) use cookies::cookies_modal;
 use options::{OptionsView, parse_subprotocols};
-use table::TableView;
+use table::{FIRST_FRAME_ROW_LIMIT, TableView};
 
 actions!(posthaste_request_editor, [FocusNext, FocusPrevious]);
 
@@ -124,6 +129,101 @@ impl TableMenuTarget {
 pub(crate) struct TableMenuState {
     pub(crate) position: Point<Pixels>,
     pub(crate) target: TableMenuTarget,
+}
+
+/// Which cell of a table row owns the caret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableCellPart {
+    Key,
+    Value,
+}
+
+/// The table cell with keyboard focus.
+///
+/// The editor tracks this centrally, so painting a row never has to ask both
+/// of its field entities whether they are focused, and focus identity survives
+/// the row's element being unmounted by the virtualized list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TableCellId {
+    kind: RowKind,
+    row: u64,
+    part: TableCellPart,
+}
+
+/// A row's debug-selector strings, formatted once when the row is created.
+/// Painting clones the stored value instead of formatting on every frame.
+struct RowSelectors {
+    row: String,
+    toggle: String,
+    kind_badge: String,
+    choose: String,
+    key_cell: String,
+    value_cell: String,
+    remove: String,
+}
+
+impl RowSelectors {
+    fn for_row(kind: RowKind, id: u64) -> Self {
+        let prefix = kind.selector_prefix();
+        Self {
+            row: format!("request-{prefix}-row-{id}"),
+            toggle: format!("toggle-{prefix}-{id}"),
+            kind_badge: format!("multipart-kind-{id}"),
+            choose: format!("choose-{prefix}-{id}"),
+            key_cell: format!("cell-{prefix}-{id}-key"),
+            value_cell: format!("cell-{prefix}-{id}-value"),
+            remove: format!("remove-{prefix}-{id}"),
+        }
+    }
+}
+
+/// One cell's focus and blur listeners. The subscriptions keep them installed
+/// while the row lives, including while its element is scrolled out of the
+/// mounted range.
+struct RowCellWatch {
+    _focus: Subscription,
+    _blur: Subscription,
+}
+
+/// A row's two cell watches, installed the first time the row is mounted.
+/// The watches are never read; they exist so their subscriptions stay alive.
+#[allow(dead_code)]
+struct RowFocusWatches {
+    key: RowCellWatch,
+    value: RowCellWatch,
+}
+
+/// A cell focus that waits for the next frame to mount its row after a scroll.
+struct PendingTableFocus {
+    cell: TableCellId,
+    /// The focus the request was made from, so a later focus elsewhere wins.
+    previous: Option<FocusHandle>,
+    strategy: ScrollStrategy,
+    attempts: u8,
+}
+
+/// The row a table context menu is anchored to, and where inside that row the
+/// pointer pressed. Each paint recomputes the panel position from this
+/// identity, so an inner scroll moves the menu with its row.
+#[derive(Clone, Copy, Debug)]
+struct TableMenuAnchor {
+    kind: RowKind,
+    row: u64,
+    offset: Point<Pixels>,
+}
+
+/// The active table's cell slots in `template_inputs` and the sub-range whose
+/// rows the virtualized list mounts. Cells outside the mounted range hide
+/// their assist cards instead of leaving them at stale window coordinates.
+struct TableFieldMask {
+    table: std::ops::Range<usize>,
+    mounted: std::ops::Range<usize>,
+}
+
+impl TableFieldMask {
+    fn allows(&self, slot: usize) -> bool {
+        !self.table.contains(&slot) || self.mounted.contains(&slot)
+    }
 }
 
 /// The cookie row's context menu actions, in painted order.
@@ -378,8 +478,15 @@ pub(crate) struct Row {
     /// A multipart row whose value is a file path rather than literal text.
     /// Every other table's rows keep this `false`.
     pub file: bool,
+    /// The selector strings this row paints. Formatted once when the row is
+    /// created so a repaint never formats per visible row.
+    selectors: RowSelectors,
     key_text: String,
     value_text: String,
+    /// The focus/blur listeners that report this row's cells to the editor.
+    /// Installed when the row first becomes visible; they keep working while
+    /// the row's element is scrolled out of the mounted range.
+    focus_watches: Option<RowFocusWatches>,
 }
 
 type ChangeHandler = Box<dyn Fn(DraftChange, &mut Window, &mut App) + 'static>;
@@ -413,6 +520,73 @@ struct FileFacts {
     exists: bool,
 }
 
+/// The URL half of validation: the URL, query rows, headers, auth, and
+/// protocol, validated with the body left out.
+///
+/// A URL-only edit recomputes this half and leaves the cached body outcome
+/// untouched.
+struct UrlValidation {
+    revision: u64,
+    /// Placeholder names the URL half cannot resolve.
+    missing: Vec<String>,
+    /// The URL error, if the resolved URL half does not compose.
+    error: Option<String>,
+}
+
+/// The body half of validation, plus the facts header generation reuses.
+struct BodyValidation {
+    revision: u64,
+    /// Placeholder names the body cannot resolve.
+    missing: Vec<String>,
+    /// The JSON body error, if the resolved body is malformed.
+    error: Option<String>,
+    /// The same body mode with its text and rows emptied, so composing the
+    /// generated headers on a URL-only edit never touches the body's bytes.
+    probe: RequestBody,
+    /// The `Content-Length` the composer shows for this body, measured when
+    /// the body last changed. `None` means no previewed length.
+    content_length: Option<u64>,
+    /// True while a large JSON body's syntax check runs off the UI thread.
+    /// The error is absent during the check; the editor says so instead of
+    /// presenting the body as valid.
+    checking_json: bool,
+    /// Whether re-resolving with another variable catalog can change this
+    /// outcome. A placeholder-free text body cannot, so a catalog change
+    /// leaves it — and any syntax check keyed to its revision — untouched.
+    catalog_dependent: bool,
+}
+
+/// A text body at least this large is checked for JSON syntax in the
+/// background. Parsing it on the UI thread takes long enough to stall a frame,
+/// and in debug builds the 5 MiB scenario body takes well over 100 ms.
+const LARGE_JSON_CHECK: usize = 512 * 1024;
+
+/// How long to wait after the last body edit before checking a large JSON
+/// body, so a burst of keystrokes starts one check instead of one per key.
+const JSON_CHECK_DEBOUNCE: Duration = Duration::from_millis(120);
+
+/// The message the core JSON validator reports for `text`, without composing
+/// the request around it. An empty body is allowed, matching the composer.
+fn json_body_error(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(text)
+        .err()
+        .map(|error| error.to_string())
+}
+
+/// The composer's encoded `Content-Length` for a form body, asked from the
+/// composer itself so the editor cannot drift from its URL encoding.
+fn encoded_form_length(body: &RequestBody) -> Option<u64> {
+    let mut spec = RequestSpec::new("Request");
+    spec.body = body.clone();
+    generated_headers_with_file_length(&spec, None)
+        .into_iter()
+        .find(|header| header.name == "Content-Length")
+        .and_then(|header| header.value.parse().ok())
+}
+
 /// Editable state for the request pane.
 pub struct RequestEditor {
     /// The selected request's method and protocol. The draft owns them; these
@@ -431,6 +605,36 @@ pub struct RequestEditor {
     /// above whenever they change. Painted from the cache so a large body is
     /// not cloned on every frame.
     generated: Vec<GeneratedHeader>,
+    /// Bumped when anything the URL half reads changes: the URL, query rows,
+    /// headers, auth, catalog, protocol, or a draft load.
+    url_revision: u64,
+    /// Bumped when anything the body half reads changes: the body mode, text,
+    /// form or multipart rows, file path, file facts, catalog, or a load.
+    body_revision: u64,
+    /// The URL half's last outcome, reused while `url_revision` holds.
+    url_validation: Option<UrlValidation>,
+    /// The body half's last outcome, reused while `body_revision` holds.
+    body_validation: Option<BodyValidation>,
+    /// The revision of the large JSON body whose syntax check is running, and
+    /// the task that runs it. Replacing the task cancels the previous check.
+    json_check: Option<(u64, Task<()>)>,
+    /// The generation of the large JSON body's running **Format** action.
+    /// A newer request supersedes it, and only the latest installs.
+    json_format_generation: u64,
+    /// Whether a large JSON body is being formatted off the UI thread.
+    json_formatting: bool,
+    /// Body validations actually performed. Test-only, so a URL-only edit can
+    /// prove it reused the unchanged body result.
+    #[cfg(test)]
+    body_validations: Cell<usize>,
+    /// Body resolutions actually performed. Test-only, so a placeholder-free
+    /// body edit can prove it did not resolve the text.
+    #[cfg(test)]
+    body_resolutions: Cell<usize>,
+    /// Template-input lists built. Test-only, so a repaint can prove its
+    /// overlay passes share one build.
+    #[cfg(test)]
+    template_builds: Cell<u64>,
     /// The URL Send would use: the draft with `{{placeholders}}` resolved. The
     /// app pushes it because resolution needs the active variables, which this
     /// editor does not hold. `None` until the first push.
@@ -442,7 +646,14 @@ pub struct RequestEditor {
     subprotocols_input: Entity<TextInput>,
     body_input: Entity<TextArea>,
     body_mode: BodyMode,
-    body_text: String,
+    /// The body text as a shared, immutable value, so the background JSON
+    /// check and a `DraftChange::BodyText` can hold it without copying. The
+    /// draft takes its one owned copy only when it applies the change.
+    body_text: SharedString,
+    /// The body's placeholders as of the last content change, carried by the
+    /// area's change notification. Large-body validation derives missing names
+    /// from these ranges instead of resolving a copy of the text.
+    body_spans: PlaceholderSpans,
     /// The File mode's recorded path. Kept while the request stays selected so
     /// switching modes and back does not lose the choice.
     file_path: String,
@@ -496,6 +707,31 @@ pub struct RequestEditor {
     /// The tab body's scroll position, kept across frames and tabs so the bar
     /// reads and writes the same region the wheel moves.
     tab_scroll: ScrollHandle,
+    /// Set while a table waits for the frame after its first paint, which
+    /// measures the tab scroller so the table can virtualize. The first frame
+    /// of a long table paints only a leading window rather than every row.
+    first_frame_table_repaint: bool,
+    /// The editable row block's inner scroll position. It is live only while
+    /// the active table is taller than its viewport; the tab scroll above it
+    /// keeps the column header and add action fixed.
+    table_scroll: UniformListScrollHandle,
+    /// The table cell with keyboard focus. Focus listeners update it, so the
+    /// renderer paints the ring without checking every row's two fields.
+    focused_table_cell: Option<TableCellId>,
+    /// A focus that waits for the next frame to mount its row after a scroll.
+    pending_table_focus: Option<PendingTableFocus>,
+    /// The row a context menu is anchored to, if it is a row menu.
+    table_menu_anchor: Option<TableMenuAnchor>,
+    /// The active table's mounted row range and inner offset as of the last
+    /// render, so assist cards are rebuilt when the range or offset changes.
+    table_view_marker: Option<(RowKind, usize, usize, Pixels)>,
+    /// The active table's mounted row range as of the last render, so a
+    /// deferred focus can tell whether its row is really mounted.
+    mounted_table_rows: Cell<Option<(RowKind, usize, usize)>>,
+    /// Row elements constructed in the current frame. Test-only instrumentation
+    /// for the virtualized row range.
+    #[cfg(test)]
+    rows_constructed: Cell<usize>,
     /// The cookie dialog's table scroll position, kept across frames so its
     /// bar reads and writes the region the wheel moves. The dialog is rebuilt
     /// from a snapshot every render, so the handle lives here.
@@ -687,13 +923,13 @@ impl RequestEditor {
                 .with_line_numbers()
                 .host_variable_overlay()
                 .on_overlay_change(overlay_host(overlay))
-                .on_change(move |text, window, cx| {
+                .on_change(move |text, spans, window, cx| {
                     if loading.get() {
                         return;
                     }
                     if let Some(editor) = weak.upgrade() {
                         editor.update(cx, |editor, cx| {
-                            editor.body_changed(text, window, cx);
+                            editor.body_changed(text, spans, window, cx);
                         });
                     }
                 })
@@ -796,13 +1032,27 @@ impl RequestEditor {
             timeout_ms: spec.timeout_ms,
             subprotocols: spec.subprotocols,
             generated: Vec::new(),
+            url_revision: 0,
+            body_revision: 0,
+            url_validation: None,
+            body_validation: None,
+            json_check: None,
+            json_format_generation: 0,
+            json_formatting: false,
+            #[cfg(test)]
+            body_validations: Cell::new(0),
+            #[cfg(test)]
+            body_resolutions: Cell::new(0),
+            #[cfg(test)]
+            template_builds: Cell::new(0),
             resolved_url: None,
             url_input,
             timeout_input,
             subprotocols_input,
             body_input,
             body_mode: BodyMode::None,
-            body_text: String::new(),
+            body_text: SharedString::default(),
+            body_spans: PlaceholderSpans::default(),
             file_path: String::new(),
             workspace: None,
             file_notice: None,
@@ -828,6 +1078,15 @@ impl RequestEditor {
             cookies_selecting: false,
             tab: RequestTab::Params,
             tab_scroll: ScrollHandle::new(),
+            first_frame_table_repaint: false,
+            table_scroll: UniformListScrollHandle::new(),
+            focused_table_cell: None,
+            pending_table_focus: None,
+            table_menu_anchor: None,
+            table_view_marker: None,
+            mounted_table_rows: Cell::new(None),
+            #[cfg(test)]
+            rows_constructed: Cell::new(0),
             cookies_scroll: ScrollHandle::new(),
             method_menu_open: false,
             table_menu: None,
@@ -871,7 +1130,7 @@ impl RequestEditor {
         self.workspace = workspace;
         // The draft may have loaded before the store was known, so a relative
         // upload path only resolves now.
-        self.refresh_file_facts();
+        self.refresh_file_facts(cx);
         cx.notify();
     }
 
@@ -1110,14 +1369,58 @@ impl RequestEditor {
         }
         self.body_input
             .update(cx, |input, cx| input.set_variable_catalog(catalog, cx));
-        // Defining or removing a name can turn the same draft valid or invalid.
-        self.refresh_validation();
-        cx.notify();
+        // Defining or removing a name can turn the same draft valid or
+        // invalid, but only fields that carry placeholders can move. A
+        // placeholder-free half keeps its cached outcome — and a large JSON
+        // syntax check already installed or running for it — across the push,
+        // so an environment switch never re-parses a multi-megabyte body or
+        // re-resolves a long row set.
+        let url_can_move = self.url_half_reads_catalog();
+        let body_can_move = self
+            .body_validation
+            .as_ref()
+            .is_none_or(|validation| validation.catalog_dependent);
+        if url_can_move && body_can_move {
+            self.refresh_validation();
+        } else if url_can_move {
+            self.refresh_url_validation();
+        } else if body_can_move {
+            self.refresh_body_validation();
+        }
+        self.schedule_json_check(cx);
+        if url_can_move || body_can_move {
+            cx.notify();
+        }
+    }
+
+    /// Whether any text feeding the URL half carries a placeholder. Only a
+    /// placeholder reads the catalog; without one the same text resolves
+    /// identically under every catalog, so a push cannot move the URL outcome
+    /// and must not clone, resolve, or validate the loaded rows for it.
+    fn url_half_reads_catalog(&self) -> bool {
+        let auth = &self.auth_text;
+        [
+            self.url.as_str(),
+            auth.token.as_str(),
+            auth.username.as_str(),
+            auth.password.as_str(),
+            auth.key.as_str(),
+            auth.value.as_str(),
+        ]
+        .into_iter()
+        .any(|text| text.contains("{{"))
+            || [RowKind::Header, RowKind::Query].into_iter().any(|kind| {
+                self.rows(kind)
+                    .iter()
+                    .any(|row| row.key_text.contains("{{") || row.value_text.contains("{{"))
+            })
     }
 
     /// Every text field whose content is templated at Send time. The request
     /// name, method, and timeout intentionally do not take part.
     fn template_inputs(&self) -> Vec<Entity<TextInput>> {
+        #[cfg(test)]
+        self.template_builds.set(self.template_builds.get() + 1);
         let mut inputs = vec![self.url_input.clone()];
         inputs.extend([
             self.auth_fields.token.clone(),
@@ -1158,13 +1461,27 @@ impl RequestEditor {
     /// off. An open editing menu comes before any assist card: right-clicking
     /// dismisses the card and opens the menu in its place.
     pub(crate) fn variable_overlay(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        // Every pass below looks at the same fields; build the list once.
+        let fields = self.template_inputs();
+        // Cells of an active table whose row is not mounted keep their state
+        // (the field entity survives), but their floating layers must not be
+        // painted at the coordinates the row used to occupy. Hiding them is
+        // the editor's only lever: a field's own menu state is private.
+        let mask = self.table_field_mask();
+        let allows = |slot: usize| match &mask {
+            Some(mask) => mask.allows(slot),
+            None => true,
+        };
         let body = self.body_input.read(cx);
         if body.has_context_menu()
             && let Some(overlay) = body.context_menu_overlay(self.body_input.clone())
         {
             return Some(overlay);
         }
-        for field in self.template_inputs() {
+        for (slot, field) in fields.iter().enumerate() {
+            if !allows(slot) {
+                continue;
+            }
             let input = field.read(cx);
             if input.has_context_menu()
                 && let Some(overlay) = input.context_menu_overlay(field.clone())
@@ -1180,7 +1497,10 @@ impl RequestEditor {
         {
             return Some(overlay);
         }
-        for field in self.template_inputs() {
+        for (slot, field) in fields.iter().enumerate() {
+            if !allows(slot) {
+                continue;
+            }
             let input = field.read(cx);
             if input.has_variable_overlay()
                 && (input.has_variable_assignment() || input.is_focused(window))
@@ -1199,7 +1519,10 @@ impl RequestEditor {
         {
             return Some(overlay);
         }
-        for field in self.template_inputs() {
+        for (slot, field) in fields.iter().enumerate() {
+            if !allows(slot) {
+                continue;
+            }
             let input = field.read(cx);
             if !input.has_variable_overlay()
                 && input.has_variable_hover()
@@ -1214,6 +1537,9 @@ impl RequestEditor {
     /// Replaces the editor contents with `spec`.
     pub fn load(&mut self, spec: &RequestSpec, cx: &mut Context<Self>) {
         self.loading.set(true);
+        // The previous draft's outcomes say nothing about this one.
+        self.url_revision = self.url_revision.wrapping_add(1);
+        self.body_revision = self.body_revision.wrapping_add(1);
         let mut spec = spec.clone();
         spec.normalize_query();
         let spec = &spec;
@@ -1223,9 +1549,9 @@ impl RequestEditor {
         self.timeout_ms = spec.timeout_ms;
         self.subprotocols = spec.subprotocols.clone();
         self.body_mode = BodyMode::from_body(&spec.body);
-        self.body_text = match &spec.body {
-            RequestBody::Json(text) | RequestBody::Text(text) => text.clone(),
-            _ => String::new(),
+        let body_text = match &spec.body {
+            RequestBody::Json(text) | RequestBody::Text(text) => SharedString::new(text.clone()),
+            _ => SharedString::default(),
         };
         self.file_path = match &spec.body {
             RequestBody::File { path } => path.clone(),
@@ -1241,8 +1567,11 @@ impl RequestEditor {
         self.reveal_errors = false;
         // The previous draft's resolution says nothing about this one.
         self.resolved_url = None;
-        // The menu targets a row from the draft being replaced.
+        // The menu targets a row from the draft being replaced, and the row
+        // block's scroll and focus belong to rows that are about to be
+        // replaced too.
         self.table_menu = None;
+        self.reset_table_view();
 
         // The field shows the rows as a query, not the stored base URL alone.
         let url = join_url_query(&spec.url, &spec.query);
@@ -1260,12 +1589,15 @@ impl RequestEditor {
             self.tab = RequestTab::Params;
             self.reset_tab_scroll();
         }
-        let body_text = self.body_text.clone();
         let body_syntax = self.body_mode.syntax();
         self.body_input.update(cx, |input, cx| {
-            input.set_content_quiet(body_text);
+            input.set_content_quiet(body_text.to_string());
             input.set_syntax(body_syntax, cx);
         });
+        // The quiet load did not notify, so index the installed text now:
+        // the stored spans cover this draft, and the first keystroke after
+        // the load splices instead of walking a large body.
+        self.set_body(body_text, None, cx);
 
         // Only the stored type survives a request change. The other types'
         // fields are cleared so another request never inherits a credential.
@@ -1328,9 +1660,10 @@ impl RequestEditor {
             self.reset_cookie_form(cx);
         }
         self.sync_accents(cx);
-        self.refresh_file_facts();
+        self.read_file_facts();
         self.loading.set(false);
         self.refresh_validation();
+        self.schedule_json_check(cx);
         cx.notify();
     }
 
@@ -1417,6 +1750,7 @@ impl RequestEditor {
         }
         self.sync_accents(cx);
         self.refresh_validation();
+        self.schedule_json_check(cx);
         self.emit_change(DraftChange::Protocol(protocol), window, cx);
         cx.notify();
     }
@@ -1462,8 +1796,9 @@ impl RequestEditor {
 
     /// Each tab is its own document; a scroll position earned in one must not
     /// pin the next tab's content below its top.
-    fn reset_tab_scroll(&self) {
+    fn reset_tab_scroll(&mut self) {
         self.tab_scroll.set_offset(point(px(0.), px(0.)));
+        self.reset_table_view();
     }
 
     /// The jar dialog's table scroll handle. The dialog snapshots its rows on
@@ -1477,6 +1812,7 @@ impl RequestEditor {
     pub(crate) fn open_cookies(&mut self, cx: &mut Context<Self>) {
         self.method_menu_open = false;
         self.table_menu = None;
+        self.table_menu_anchor = None;
         self.cookie_menu = None;
         self.reset_cookie_form(cx);
         self.cookies_open = true;
@@ -1677,6 +2013,9 @@ impl RequestEditor {
     ) {
         self.method_menu_open = false;
         self.table_menu = Some(TableMenuState { position, target });
+        // A manual position is not anchored to a row; row menus set the anchor
+        // right after this call.
+        self.table_menu_anchor = None;
         window.focus(&self.table_menu_focus);
         self.emit_overlay_change(cx);
         cx.notify();
@@ -1686,6 +2025,7 @@ impl RequestEditor {
     pub(crate) fn close_table_menu(&mut self, cx: &mut Context<Self>) {
         if self.table_menu.is_some() {
             self.table_menu = None;
+            self.table_menu_anchor = None;
             self.emit_overlay_change(cx);
             cx.notify();
         }
@@ -1695,6 +2035,7 @@ impl RequestEditor {
         self.method_menu_open = !self.method_menu_open;
         // The dropdown and the table menu never share the window.
         self.table_menu = None;
+        self.table_menu_anchor = None;
         self.emit_overlay_change(cx);
         cx.notify();
     }
@@ -1785,6 +2126,7 @@ impl RequestEditor {
         self.method = method;
         self.sync_accents(cx);
         self.refresh_validation();
+        self.schedule_json_check(cx);
         self.emit_change(DraftChange::Method(method), window, cx);
         cx.notify();
     }
@@ -1830,49 +2172,137 @@ impl RequestEditor {
             return;
         }
         self.body_mode = mode;
+        // Form and Multipart each show a table; switching modes changes which
+        // rows the inner viewport is showing.
+        self.reset_table_view();
         let body = self.body_for_mode(mode);
         let change = Self::body_change(&body);
         let syntax = mode.syntax();
         self.body_input
             .update(cx, |input, cx| input.set_syntax(syntax, cx));
-        self.refresh_validation();
+        self.refresh_body_validation();
+        self.schedule_json_check(cx);
         self.emit_change(change, window, cx);
         cx.notify();
     }
 
     /// Rewrites the JSON body with two-space indentation. The replacement is a
     /// single undo step. Invalid JSON leaves the text and caret untouched and
-    /// reveals the existing inline error instead.
+    /// reveals the existing inline error instead. A large body is formatted
+    /// off the UI thread, with the toolbar saying so while it runs.
     pub fn format_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.body_mode != BodyMode::Json || self.body_text.trim().is_empty() {
             return;
         }
+        if self.body_text.len() >= LARGE_JSON_CHECK {
+            self.start_json_format(window, cx);
+            return;
+        }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&self.body_text) else {
             self.body_touched = true;
-            self.refresh_validation();
+            self.refresh_body_validation();
+            self.schedule_json_check(cx);
             cx.notify();
             return;
         };
         if let Ok(pretty) = serde_json::to_string_pretty(&value) {
             // The input's change callback updates this editor, so reporting
-            // from inside `format_body` would re-enter it. Write this
-            // editor's copy first, then replace the text quietly as one undo
-            // step and report the change once from here.
-            self.body_text = pretty.clone();
+            // from inside `format_body` would re-enter it. Replace the text
+            // quietly as one undo step, index it for the stored spans, and
+            // report the change once from here.
+            let pretty = SharedString::new(pretty);
             self.body_input.update(cx, |input, cx| {
-                input.replace_content_quiet(pretty.clone(), cx);
+                input.replace_content_quiet(pretty.to_string(), cx);
             });
-            self.refresh_validation();
+            self.set_body(pretty.clone(), None, cx);
+            self.refresh_body_validation();
+            self.schedule_json_check(cx);
             self.emit_change(
                 DraftChange::BodyText {
                     json: true,
-                    text: SharedString::new(pretty),
+                    text: pretty,
                 },
                 window,
                 cx,
             );
             cx.notify();
         }
+    }
+
+    /// Formats a large JSON body in the background. The parse and the
+    /// pretty-print both allocate and walk the whole text, so neither belongs
+    /// on the frame path; the toolbar shows a hint until the result installs.
+    fn start_json_format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.json_format_generation = self.json_format_generation.wrapping_add(1);
+        let generation = self.json_format_generation;
+        let revision = self.body_revision;
+        self.json_formatting = true;
+        let text = self.body_text.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let pretty = cx
+                .background_spawn(async move {
+                    serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                })
+                .await;
+            let _ = this.update_in(cx, |editor, window, cx| {
+                editor.install_json_format(generation, revision, pretty, window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Installs a background format when it still describes the current body.
+    /// Editing the body or leaving JSON mode in the meantime wins.
+    fn install_json_format(
+        &mut self,
+        generation: u64,
+        revision: u64,
+        pretty: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.json_format_generation {
+            return;
+        }
+        self.json_formatting = false;
+        if revision != self.body_revision || self.body_mode != BodyMode::Json {
+            cx.notify();
+            return;
+        }
+        let Some(pretty) = pretty else {
+            self.body_touched = true;
+            self.refresh_body_validation();
+            self.schedule_json_check(cx);
+            cx.notify();
+            return;
+        };
+        // The installed text supersedes any check still waiting to run.
+        self.json_check = None;
+        let pretty = SharedString::new(pretty);
+        self.body_input.update(cx, |input, cx| {
+            input.replace_content_quiet(pretty.to_string(), cx);
+        });
+        self.set_body(pretty.clone(), None, cx);
+        self.refresh_body_validation();
+        // A successful pretty-print proves the text is valid, so skip the
+        // redundant background check the size rule would otherwise start.
+        if let Some(validation) = self.body_validation.as_mut() {
+            validation.error = None;
+            validation.checking_json = false;
+        }
+        self.compose_validation();
+        self.emit_change(
+            DraftChange::BodyText {
+                json: true,
+                text: pretty,
+            },
+            window,
+            cx,
+        );
+        cx.notify();
     }
 
     /// The File mode's **Choose…** action: import the picked file into the
@@ -1933,8 +2363,7 @@ impl RequestEditor {
         self.body_mode = BodyMode::File;
         self.body_input
             .update(cx, |input, cx| input.set_syntax(Syntax::Plain, cx));
-        self.refresh_file_facts();
-        self.refresh_validation();
+        self.refresh_file_facts(cx);
         self.emit_change(DraftChange::BodyFile(self.file_path.clone()), window, cx);
         cx.notify();
     }
@@ -2022,7 +2451,7 @@ impl RequestEditor {
             row.value
                 .update(cx, |input, _| input.set_content_quiet(value));
         }
-        self.refresh_validation();
+        self.refresh_rows_validation(kind);
         self.emit_rows(kind, window, cx);
         cx.notify();
     }
@@ -2039,19 +2468,18 @@ impl RequestEditor {
         cx: &mut Context<Self>,
     ) -> u64 {
         let id = row.id;
-        let key_focus = row.key.read(cx).focus_handle().clone();
         let rows = self.rows_mut(kind);
         let index = index.min(rows.len());
         rows.insert(index, row);
         if kind == RowKind::Query {
             self.project_url(window, cx);
         }
-        self.refresh_validation();
+        self.refresh_rows_validation(kind);
         self.emit_rows(kind, window, cx);
         // A new row is always followed by naming it, so the caret lands in the
         // new key cell instead of leaving the empty row behind the keyboard.
-        window.focus(&key_focus);
-        cx.notify();
+        // For a long table this also scrolls the row into view before focus.
+        self.focus_table_cell(kind, index, TableCellPart::Key, window, cx);
         id
     }
 
@@ -2110,10 +2538,30 @@ impl RequestEditor {
         cx: &mut Context<Self>,
     ) {
         self.rows_mut(kind).retain(|row| row.id != id);
+        // Nothing may keep pointing at the row that just disappeared.
+        if self
+            .focused_table_cell
+            .is_some_and(|cell| cell.kind == kind && cell.row == id)
+        {
+            self.focused_table_cell = None;
+        }
+        if self
+            .pending_table_focus
+            .as_ref()
+            .is_some_and(|pending| pending.cell.kind == kind && pending.cell.row == id)
+        {
+            self.pending_table_focus = None;
+        }
+        if self
+            .table_menu_anchor
+            .is_some_and(|anchor| anchor.kind == kind && anchor.row == id)
+        {
+            self.table_menu_anchor = None;
+        }
         if kind == RowKind::Query {
             self.project_url(window, cx);
         }
-        self.refresh_validation();
+        self.refresh_rows_validation(kind);
         self.emit_rows(kind, window, cx);
         cx.notify();
     }
@@ -2131,7 +2579,7 @@ impl RequestEditor {
         if kind == RowKind::Query {
             self.project_url(window, cx);
         }
-        self.refresh_validation();
+        self.refresh_rows_validation(kind);
         self.emit_rows(kind, window, cx);
         cx.notify();
     }
@@ -2201,8 +2649,15 @@ impl RequestEditor {
         let target = current
             .saturating_add_signed(delta)
             .clamp(0, handles.len() - 1);
-        window.focus(&handles[target]);
-        cx.notify();
+        // A table destination may be outside the mounted rows. The central
+        // tracker scrolls it into view and defers focus until the row mounts;
+        // every other destination is a plain focus.
+        if let Some((kind, row, part)) = self.table_cell_at_focus_index(target) {
+            self.focus_table_cell(kind, row, part, window, cx);
+        } else {
+            window.focus(&handles[target]);
+            cx.notify();
+        }
     }
 
     /// Refills the add form with the request's host and `/`, and clears any
@@ -2401,8 +2856,10 @@ impl RequestEditor {
             value: value_input,
             enabled,
             file: false,
+            selectors: RowSelectors::for_row(kind, id),
             key_text: key,
             value_text: value,
+            focus_watches: None,
         }
     }
 
@@ -2465,7 +2922,7 @@ impl RequestEditor {
         self.url = base.clone();
         self.mirror_query_rows(rows, cx);
         self.url_touched = true;
-        self.refresh_validation();
+        self.refresh_url_validation();
         // Text that carries a query changes two fields: the base URL and the
         // query table mirrored from it.
         self.emit_change(DraftChange::Url(base), window, cx);
@@ -2565,29 +3022,49 @@ impl RequestEditor {
         cx.notify();
     }
 
-    fn body_changed(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Stores the body text and the spans that locate its placeholders, so
+    /// the two can never disagree. Typing passes the shared text built from
+    /// the change notification and the spans it carried; a programmatic
+    /// replacement (load, pretty format) passes `None` and the spans are read
+    /// back from the input, whose assist cache has just indexed the same
+    /// text. Refreshing there also keeps the cache current across a quiet
+    /// replacement, so the next keystroke splices instead of walking a large
+    /// body.
+    fn set_body(
+        &mut self,
+        text: SharedString,
+        spans: Option<PlaceholderSpans>,
+        cx: &mut Context<Self>,
+    ) {
+        let spans = spans.unwrap_or_else(|| {
+            self.body_input
+                .update(cx, |input, _| input.current_placeholder_spans())
+        });
         self.body_text = text;
+        self.body_spans = spans;
+    }
+
+    fn body_changed(
+        &mut self,
+        text: String,
+        spans: PlaceholderSpans,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The notification's copy becomes the one shared value: the editor
+        // stores a handle and the draft change carries a handle, so this path
+        // materializes no further body. Applying the change is the only owned
+        // copy a keystroke still makes.
+        let text = SharedString::new(text);
+        self.set_body(text.clone(), Some(spans), cx);
         let change = match self.body_mode {
-            BodyMode::Json => Some(DraftChange::BodyText {
-                json: true,
-                text: {
-                    #[cfg(any(test, debug_assertions))]
-                    crate::draft::note_body_copy(self.body_text.len());
-                    SharedString::new(self.body_text.clone())
-                },
-            }),
-            BodyMode::Text => Some(DraftChange::BodyText {
-                json: false,
-                text: {
-                    #[cfg(any(test, debug_assertions))]
-                    crate::draft::note_body_copy(self.body_text.len());
-                    SharedString::new(self.body_text.clone())
-                },
-            }),
+            BodyMode::Json => Some(DraftChange::BodyText { json: true, text }),
+            BodyMode::Text => Some(DraftChange::BodyText { json: false, text }),
             BodyMode::None | BodyMode::Form | BodyMode::Multipart | BodyMode::File => None,
         };
         self.body_touched = true;
-        self.refresh_validation();
+        self.refresh_body_validation();
+        self.schedule_json_check(cx);
         if let Some(change) = change {
             self.emit_change(change, window, cx);
         }
@@ -2630,7 +3107,7 @@ impl RequestEditor {
         };
         *target = text;
         let auth = self.auth_from_fields();
-        self.refresh_validation();
+        self.refresh_url_validation();
         self.emit_change(DraftChange::Auth(auth), window, cx);
         cx.notify();
     }
@@ -2646,7 +3123,7 @@ impl RequestEditor {
         }
         self.auth_kind = kind;
         let auth = self.auth_from_fields();
-        self.refresh_validation();
+        self.refresh_url_validation();
         self.emit_change(DraftChange::Auth(auth), window, cx);
         cx.notify();
     }
@@ -2663,7 +3140,7 @@ impl RequestEditor {
         self.auth_location = location;
         if self.auth_kind == AuthKind::ApiKey {
             let auth = self.auth_from_fields();
-            self.refresh_validation();
+            self.refresh_url_validation();
             self.emit_change(DraftChange::Auth(auth), window, cx);
         }
         cx.notify();
@@ -2685,10 +3162,26 @@ impl RequestEditor {
                 row.value_text = text;
             }
         }
+        // Typing into the focused row keeps it inside the row viewport; the
+        // caret can move the visible edge without any other scroll request.
+        let edited = TableCellId {
+            kind,
+            row: id,
+            part: if is_key {
+                TableCellPart::Key
+            } else {
+                TableCellPart::Value
+            },
+        };
+        if self.focused_table_cell == Some(edited)
+            && let Some(index) = self.table_row_index(kind, id)
+        {
+            self.ensure_table_row_visible(kind, index);
+        }
         if kind == RowKind::Query {
             self.project_url(window, cx);
         }
-        self.refresh_validation();
+        self.refresh_rows_validation(kind);
         self.emit_rows(kind, window, cx);
         cx.notify();
     }
@@ -2700,6 +3193,332 @@ impl RequestEditor {
             RowKind::Form => &mut self.form_rows,
             RowKind::Multipart => &mut self.multipart_rows,
         }
+    }
+
+    /// The table the selected tab shows, if it shows one.
+    fn active_table_kind(&self) -> Option<RowKind> {
+        match self.tab {
+            RequestTab::Params => Some(RowKind::Query),
+            RequestTab::Headers => Some(RowKind::Header),
+            RequestTab::Body => match self.body_mode {
+                BodyMode::Form => Some(RowKind::Form),
+                BodyMode::Multipart => Some(RowKind::Multipart),
+                _ => None,
+            },
+            RequestTab::Auth | RequestTab::Options => None,
+        }
+    }
+
+    fn table_row_index(&self, kind: RowKind, id: u64) -> Option<usize> {
+        self.rows(kind).iter().position(|row| row.id == id)
+    }
+
+    /// The table cell at `index` in `focus_handles` order: slot zero is the
+    /// URL, then each row's key and value cells.
+    fn table_cell_at_focus_index(&self, index: usize) -> Option<(RowKind, usize, TableCellPart)> {
+        let kind = self.active_table_kind()?;
+        let cell = index.checked_sub(1)?;
+        let row = cell / 2;
+        if row >= self.rows(kind).len() {
+            return None;
+        }
+        let part = if cell % 2 == 0 {
+            TableCellPart::Key
+        } else {
+            TableCellPart::Value
+        };
+        Some((kind, row, part))
+    }
+
+    /// The cell slot the editor's field list starts at, for the table's mask.
+    fn table_field_start(&self, kind: RowKind) -> usize {
+        // The URL field and the five auth fields come first in
+        // `template_inputs`, then each row's key and value.
+        let after_auth = 6;
+        let after_headers = after_auth + self.header_rows.len() * 2;
+        let after_query = after_headers + self.query_rows.len() * 2;
+        match kind {
+            RowKind::Header => after_auth,
+            RowKind::Query => after_headers,
+            RowKind::Form => after_query,
+            RowKind::Multipart => after_query + self.form_rows.len() * 2,
+        }
+    }
+
+    /// The active table's cell slots, split into the table's own range and the
+    /// mounted part. Cards for cells in the table but outside the mounted range
+    /// hide instead of painting at coordinates their row no longer occupies.
+    fn table_field_mask(&self) -> Option<TableFieldMask> {
+        let kind = self.active_table_kind()?;
+        let start = self.table_field_start(kind);
+        let count = self.rows(kind).len();
+        let table = self.table_window(kind);
+        let table_range = start..start + count * 2;
+        let mounted = if table.virtualized {
+            start + table.first * 2..start + table.last * 2
+        } else {
+            table_range.clone()
+        };
+        Some(TableFieldMask {
+            table: table_range,
+            mounted,
+        })
+    }
+
+    /// Focuses `part` of the row at `index`, scrolling the row into view first
+    /// when the virtualized list has not mounted it.
+    fn focus_table_cell(
+        &mut self,
+        kind: RowKind,
+        index: usize,
+        part: TableCellPart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.rows(kind).get(index) else {
+            return;
+        };
+        let id = row.id;
+        let handle = match part {
+            TableCellPart::Key => row.key.read(cx).focus_handle().clone(),
+            TableCellPart::Value => row.value.read(cx).focus_handle().clone(),
+        };
+        let cell = TableCellId {
+            kind,
+            row: id,
+            part,
+        };
+        self.focused_table_cell = Some(cell);
+        let table = self.table_window(kind);
+        if self.active_table_kind() == Some(kind)
+            && table.virtualized
+            && !table.row_fully_visible(index)
+        {
+            let strategy = Self::scroll_strategy_for(index, &table);
+            self.table_scroll.scroll_to_item(index, strategy);
+            self.pending_table_focus = Some(PendingTableFocus {
+                cell,
+                previous: window.focused(cx),
+                strategy,
+                attempts: 0,
+            });
+        } else {
+            window.focus(&handle);
+        }
+        cx.notify();
+    }
+
+    /// Scrolls a row into view when the focused cell's text changes, so typing
+    /// never leaves the edited row behind the row viewport.
+    fn ensure_table_row_visible(&self, kind: RowKind, index: usize) {
+        if self.active_table_kind() != Some(kind) {
+            return;
+        }
+        let table = self.table_window(kind);
+        if table.virtualized && !table.row_fully_visible(index) {
+            self.table_scroll
+                .scroll_to_item(index, Self::scroll_strategy_for(index, &table));
+        }
+    }
+
+    /// The scroll strategy that brings row `index` just inside the viewport
+    /// from whichever edge it is closest to.
+    fn scroll_strategy_for(index: usize, table: &table::TableWindow) -> ScrollStrategy {
+        let row_top = f32::from(layout::CONTROL) * index as f32;
+        if row_top < f32::from(table.offset) {
+            ScrollStrategy::Top
+        } else {
+            ScrollStrategy::Bottom
+        }
+    }
+
+    fn table_cell_focused(&mut self, cell: TableCellId, cx: &mut Context<Self>) {
+        if self.focused_table_cell != Some(cell) {
+            self.focused_table_cell = Some(cell);
+            cx.notify();
+        }
+    }
+
+    fn table_cell_blurred(&mut self, cell: TableCellId, cx: &mut Context<Self>) {
+        if self.focused_table_cell == Some(cell) {
+            self.focused_table_cell = None;
+            cx.notify();
+        }
+    }
+
+    /// Installs focus listeners for the active table's mounted cells. A row
+    /// keeps its listeners for its lifetime, so a cell that was visible once
+    /// still reports focus while its element is scrolled out of range.
+    fn watch_visible_table_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = self.active_table_kind() else {
+            return;
+        };
+        let table = self.table_window(kind);
+        // Before the tab has bounds the table paints only a leading window,
+        // and the frame after it measures the tab and mounts the visible
+        // range this installs listeners for.
+        if !table.sized {
+            return;
+        }
+        let count = self.rows(kind).len();
+        let (first, last) = if table.virtualized {
+            (table.first.min(count), table.last.min(count))
+        } else {
+            (0, count)
+        };
+        for index in first..last {
+            if self.rows(kind)[index].focus_watches.is_some() {
+                continue;
+            }
+            let row = &self.rows(kind)[index];
+            let id = row.id;
+            let key_handle = row.key.read(cx).focus_handle().clone();
+            let value_handle = row.value.read(cx).focus_handle().clone();
+            let key_focus = cx.on_focus(&key_handle, window, move |editor, _window, cx| {
+                editor.table_cell_focused(
+                    TableCellId {
+                        kind,
+                        row: id,
+                        part: TableCellPart::Key,
+                    },
+                    cx,
+                );
+            });
+            let key_blur = cx.on_blur(&key_handle, window, move |editor, _window, cx| {
+                editor.table_cell_blurred(
+                    TableCellId {
+                        kind,
+                        row: id,
+                        part: TableCellPart::Key,
+                    },
+                    cx,
+                );
+            });
+            let value_focus = cx.on_focus(&value_handle, window, move |editor, _window, cx| {
+                editor.table_cell_focused(
+                    TableCellId {
+                        kind,
+                        row: id,
+                        part: TableCellPart::Value,
+                    },
+                    cx,
+                );
+            });
+            let value_blur = cx.on_blur(&value_handle, window, move |editor, _window, cx| {
+                editor.table_cell_blurred(
+                    TableCellId {
+                        kind,
+                        row: id,
+                        part: TableCellPart::Value,
+                    },
+                    cx,
+                );
+            });
+            // A cell focused before its row was first mounted (a click on a
+            // freshly added row, or a test) is picked up here.
+            let focused_now = window.focused(cx);
+            if focused_now
+                .as_ref()
+                .is_some_and(|focus| focus == &key_handle)
+            {
+                self.focused_table_cell = Some(TableCellId {
+                    kind,
+                    row: id,
+                    part: TableCellPart::Key,
+                });
+            } else if focused_now
+                .as_ref()
+                .is_some_and(|focus| focus == &value_handle)
+            {
+                self.focused_table_cell = Some(TableCellId {
+                    kind,
+                    row: id,
+                    part: TableCellPart::Value,
+                });
+            }
+            self.rows_mut(kind)[index].focus_watches = Some(RowFocusWatches {
+                key: RowCellWatch {
+                    _focus: key_focus,
+                    _blur: key_blur,
+                },
+                value: RowCellWatch {
+                    _focus: value_focus,
+                    _blur: value_blur,
+                },
+            });
+        }
+    }
+
+    /// Focuses a pending cell once the frame that requests its scroll has
+    /// mounted the row. The request is dropped if focus moved elsewhere
+    /// meanwhile, and retried once if the row still is not mounted.
+    fn defer_table_focus(
+        &mut self,
+        pending: PendingTableFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.focused(cx) != pending.previous {
+            return;
+        }
+        cx.defer_in(window, move |editor, window, cx| {
+            if window.focused(cx) != pending.previous {
+                return;
+            }
+            let Some(index) = editor.table_row_index(pending.cell.kind, pending.cell.row) else {
+                return;
+            };
+            let mounted = editor
+                .mounted_table_rows
+                .get()
+                .is_some_and(|(kind, first, last)| {
+                    kind == pending.cell.kind && first <= index && index < last
+                });
+            if !mounted && pending.attempts == 0 {
+                editor.table_scroll.scroll_to_item(index, pending.strategy);
+                editor.pending_table_focus = Some(PendingTableFocus {
+                    cell: pending.cell,
+                    previous: pending.previous,
+                    strategy: pending.strategy,
+                    attempts: 1,
+                });
+                cx.notify();
+                return;
+            }
+            let Some(row) = editor.rows(pending.cell.kind).get(index) else {
+                return;
+            };
+            let handle = match pending.cell.part {
+                TableCellPart::Key => row.key.read(cx).focus_handle().clone(),
+                TableCellPart::Value => row.value.read(cx).focus_handle().clone(),
+            };
+            window.focus(&handle);
+        });
+    }
+
+    /// Tells the overlay host when the active table's mounted range or inner
+    /// offset changes, so root-mounted assist cards are rebuilt from their
+    /// fields' fresh anchors as the row block scrolls.
+    fn report_table_scroll(&mut self, cx: &mut Context<Self>) {
+        let marker = self.active_table_kind().map(|kind| {
+            let table = self.table_window(kind);
+            (kind, table.first, table.last, table.offset)
+        });
+        if self.table_view_marker.is_some() && marker != self.table_view_marker {
+            self.emit_overlay_change(cx);
+        }
+        self.table_view_marker = marker;
+    }
+
+    /// Clears the row block's view state when the table it belongs to changes
+    /// identity: the tab switches, a draft loads, or the body mode changes.
+    fn reset_table_view(&mut self) {
+        self.table_scroll = UniformListScrollHandle::new();
+        self.focused_table_cell = None;
+        self.pending_table_focus = None;
+        self.table_menu_anchor = None;
+        self.table_view_marker = None;
+        self.mounted_table_rows.set(None);
     }
 
     /// The rows of `kind` as stored key/value pairs, in table order.
@@ -2739,8 +3558,8 @@ impl RequestEditor {
     fn body_for_mode(&self, mode: BodyMode) -> RequestBody {
         match mode {
             BodyMode::None => RequestBody::None,
-            BodyMode::Json => RequestBody::Json(self.body_text.clone()),
-            BodyMode::Text => RequestBody::Text(self.body_text.clone()),
+            BodyMode::Json => RequestBody::Json(self.body_text.to_string()),
+            BodyMode::Text => RequestBody::Text(self.body_text.to_string()),
             BodyMode::Form => RequestBody::Form(
                 self.form_rows
                     .iter()
@@ -2758,29 +3577,386 @@ impl RequestEditor {
         }
     }
 
+    /// The full validation pass. Both halves are invalidated and recomputed,
+    /// so fields set directly rather than through an edit callback (draft
+    /// loads, tests, and catalog pushes a body can depend on) can never read
+    /// a stale outcome.
     fn refresh_validation(&mut self) {
-        self.url_error = None;
-        self.body_error = None;
-        // Check the draft Send would build, not the raw text: `{{baseUrl}}/post`
-        // parses as a relative URL, and a JSON body may take values from
-        // variables. A missing name blocks the send before the URL or body is
-        // read, so leave the field alone rather than blame the wrong text.
-        let spec = self.current_spec();
-        #[cfg(any(test, debug_assertions))]
-        if matches!(self.body_mode, BodyMode::Json | BodyMode::Text) {
-            crate::draft::note_body_copy(self.body_text.len());
+        self.url_revision = self.url_revision.wrapping_add(1);
+        self.body_revision = self.body_revision.wrapping_add(1);
+        self.revalidate();
+    }
+
+    /// Marks the URL half stale and revalidates. The body cache is reused, so
+    /// a URL-only edit does not resolve, clone, compose, or parse the body.
+    fn refresh_url_validation(&mut self) {
+        self.url_revision = self.url_revision.wrapping_add(1);
+        self.revalidate();
+    }
+
+    /// Marks the body half stale and revalidates, reusing the URL outcome.
+    fn refresh_body_validation(&mut self) {
+        self.body_revision = self.body_revision.wrapping_add(1);
+        self.revalidate();
+    }
+
+    /// Marks the half a row table feeds stale.
+    fn refresh_rows_validation(&mut self, kind: RowKind) {
+        match kind {
+            RowKind::Header | RowKind::Query => self.refresh_url_validation(),
+            RowKind::Form | RowKind::Multipart => self.refresh_body_validation(),
         }
-        self.generated = generated_headers_with_file_length(&spec, self.upload_file_length());
-        let (resolved, missing) = resolve_request_lossy(&spec, &self.variable_catalog.variables());
-        if !missing.is_empty() {
+    }
+
+    /// Recomputes whichever halves advanced, then composes their outcomes.
+    fn revalidate(&mut self) {
+        if self
+            .url_validation
+            .as_ref()
+            .is_none_or(|validation| validation.revision != self.url_revision)
+        {
+            self.url_validation = Some(self.compute_url_validation());
+        }
+        if self
+            .body_validation
+            .as_ref()
+            .is_none_or(|validation| validation.revision != self.body_revision)
+        {
+            self.body_validation = Some(self.compute_body_validation());
+        }
+        self.compose_validation();
+    }
+
+    /// Whether a large JSON body's syntax check is still running. The body
+    /// toolbar says so instead of leaving the error area blank.
+    pub(super) fn body_checking_json(&self) -> bool {
+        self.body_validation
+            .as_ref()
+            .is_some_and(|validation| validation.checking_json)
+    }
+
+    /// Starts the background syntax check a large JSON body needs, unless the
+    /// same revision is already being checked. Called after every validation
+    /// pass that can change the body; a burst of edits restarts the debounce,
+    /// so only the final text is parsed.
+    fn schedule_json_check(&mut self, cx: &mut Context<Self>) {
+        if !self.body_checking_json() {
             return;
         }
-        match validate_request(&resolved) {
-            Ok(()) => {}
-            Err(PosthasteError::InvalidUrl(message)) => self.url_error = Some(message),
-            Err(PosthasteError::InvalidBody(message)) => self.body_error = Some(message),
-            Err(_) => {}
+        let revision = self.body_revision;
+        if self
+            .json_check
+            .as_ref()
+            .is_some_and(|(checked, _)| *checked == revision)
+        {
+            return;
         }
+        // A handle clone, not a body copy: the worker parses the same
+        // allocation the editor shows.
+        let text = self.body_text.clone();
+        let vars = self.variable_catalog.variables();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(JSON_CHECK_DEBOUNCE).await;
+            // Parse exactly the text the validation half would have parsed: a
+            // placeholder-free body as written, a templated one resolved with
+            // the catalog this check was scheduled under. A catalog change
+            // bumps the body revision, so a check stale in that way is
+            // discarded on install.
+            let error = cx
+                .background_spawn(async move {
+                    if placeholders(&text).is_empty() {
+                        json_body_error(&text)
+                    } else {
+                        let (resolved, _) = resolve_text(&text, &vars);
+                        json_body_error(&resolved)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.install_json_check(revision, error, cx);
+            });
+        });
+        // Dropping the previous task cancels its debounce, or abandons a parse
+        // already running on a background thread whose result is discarded.
+        self.json_check = Some((revision, task));
+    }
+
+    /// Installs a background JSON check when it still describes the current
+    /// body; an edit or mode switch since it started wins.
+    fn install_json_check(&mut self, revision: u64, error: Option<String>, cx: &mut Context<Self>) {
+        if revision != self.body_revision {
+            return;
+        }
+        let Some(validation) = self.body_validation.as_mut() else {
+            return;
+        };
+        if !validation.checking_json {
+            return;
+        }
+        validation.error = error;
+        validation.checking_json = false;
+        self.compose_validation();
+        cx.notify();
+    }
+
+    /// Validates the URL half against a bodyless draft. Check the draft Send
+    /// would build, not the raw text: `{{baseUrl}}/post` parses as a relative
+    /// URL. A missing name blocks the send before the URL or body is read, so
+    /// the composer leaves the field alone rather than blame the wrong text.
+    fn compute_url_validation(&self) -> UrlValidation {
+        let mut spec = RequestSpec::new("Request");
+        spec.method = self.method;
+        spec.protocol = self.protocol;
+        spec.url = self.url.clone();
+        spec.subprotocols = self.subprotocols.clone();
+        spec.headers = self.key_values(RowKind::Header);
+        spec.query = self.key_values(RowKind::Query);
+        spec.timeout_ms = self.timeout_ms;
+        spec.auth = self.auth_from_fields();
+        let (resolved, missing) = resolve_request_lossy(&spec, &self.variable_catalog.variables());
+        let error = match validate_request(&resolved) {
+            Ok(_) => None,
+            Err(PosthasteError::InvalidUrl(message)) => Some(message),
+            // A bodyless probe cannot report a body error, and the editor has
+            // always ignored header errors.
+            Err(_) => None,
+        };
+        UrlValidation {
+            revision: self.url_revision,
+            missing,
+            error,
+        }
+    }
+
+    /// Validates the body half and measures the `Content-Length` the composer
+    /// shows. A placeholder-free text body is measured without cloning,
+    /// resolving, or rendering it.
+    fn compute_body_validation(&self) -> BodyValidation {
+        #[cfg(test)]
+        self.body_validations.set(self.body_validations.get() + 1);
+        match self.body_mode {
+            BodyMode::None => BodyValidation {
+                revision: self.body_revision,
+                missing: Vec::new(),
+                error: None,
+                probe: RequestBody::None,
+                content_length: None,
+                checking_json: false,
+                catalog_dependent: false,
+            },
+            BodyMode::Json | BodyMode::Text => self.compute_text_body_validation(),
+            BodyMode::Form => {
+                let body = self.body_for_mode(BodyMode::Form);
+                // The composer encodes the exact wire bytes; ask it for the
+                // length rather than reimplementing its form encoding.
+                let content_length = encoded_form_length(&body);
+                let (_, missing) = self.resolve_body(body);
+                BodyValidation {
+                    revision: self.body_revision,
+                    missing,
+                    error: None,
+                    probe: RequestBody::Form(Vec::new()),
+                    content_length,
+                    checking_json: false,
+                    // A row may carry a placeholder, so a catalog change can
+                    // move the missing-name list.
+                    catalog_dependent: true,
+                }
+            }
+            BodyMode::Multipart => {
+                let (_, missing) = self.resolve_body(self.body_for_mode(BodyMode::Multipart));
+                BodyValidation {
+                    revision: self.body_revision,
+                    missing,
+                    error: None,
+                    probe: RequestBody::Multipart(Vec::new()),
+                    // reqwest decides multipart framing at send; the composer
+                    // previews no length.
+                    content_length: None,
+                    checking_json: false,
+                    catalog_dependent: true,
+                }
+            }
+            BodyMode::File => {
+                let path = self.file_path.clone();
+                let (_, missing) = self.resolve_body(RequestBody::File { path: path.clone() });
+                BodyValidation {
+                    revision: self.body_revision,
+                    missing,
+                    error: None,
+                    probe: RequestBody::File { path },
+                    content_length: self.upload_file_length(),
+                    checking_json: false,
+                    // A recorded file path is never templated.
+                    catalog_dependent: false,
+                }
+            }
+        }
+    }
+
+    /// The text and JSON halves of body validation. A placeholder is the only
+    /// thing that can change what the validator parses or what the composer
+    /// measures, so a body without stored spans skips resolution; a large
+    /// templated body derives its missing names from those spans instead of
+    /// resolving a copy of the text.
+    fn compute_text_body_validation(&self) -> BodyValidation {
+        let is_json = self.body_mode == BodyMode::Json;
+        let text = self.body_text.as_str();
+        let probe = if is_json {
+            RequestBody::Json(String::new())
+        } else {
+            RequestBody::Text(String::new())
+        };
+        let mut missing = Vec::new();
+        let mut error = None;
+        let mut checking_json = false;
+        // The stored spans were classified from this same text when it was
+        // stored, so asking them is never a rescan of the body.
+        let catalog_dependent = !self.body_spans.raw.is_empty();
+        if !catalog_dependent {
+            if is_json && self.protocol == RequestProtocol::Http && !text.trim().is_empty() {
+                // A large body's syntax check belongs to the background; the
+                // editor paints a hint until it installs.
+                if text.len() >= LARGE_JSON_CHECK {
+                    checking_json = true;
+                } else {
+                    error = json_body_error(text);
+                }
+            }
+        } else if text.len() >= LARGE_JSON_CHECK {
+            // A large templated body is never resolved on the UI thread. The
+            // stored spans name every placeholder, so checking those names
+            // against the catalog yields the same sorted list a full
+            // resolution would, without materializing the resolved text.
+            missing = self.missing_body_names();
+            if is_json && self.protocol == RequestProtocol::Http {
+                // Non-empty by construction at this size; the parse itself
+                // belongs to the background check.
+                checking_json = true;
+            }
+        } else {
+            let body = self.body_for_mode(self.body_mode);
+            let (resolved, unresolved) = self.resolve_body(body);
+            missing = unresolved;
+            if is_json
+                && self.protocol == RequestProtocol::Http
+                && let RequestBody::Json(resolved_text) = &resolved
+            {
+                // The same size rule as a placeholder-free body: a large
+                // resolved text is parsed on the background, never here.
+                if resolved_text.len() >= LARGE_JSON_CHECK {
+                    checking_json = true;
+                } else {
+                    error = json_body_error(resolved_text);
+                }
+            }
+        }
+        BodyValidation {
+            revision: self.body_revision,
+            missing,
+            error,
+            probe,
+            // The composer measures the draft's raw bytes, placeholders and
+            // all, so the text length is its Content-Length.
+            content_length: Some(text.len() as u64),
+            checking_json,
+            catalog_dependent,
+        }
+    }
+
+    /// The unresolved names a full resolution would report, read from the
+    /// stored raw spans instead of scanning or resolving the text. Sorted and
+    /// deduplicated like the resolver's name set.
+    fn missing_body_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .body_spans
+            .raw
+            .iter()
+            .filter(|span| !self.variable_catalog.contains(&span.name))
+            .map(|span| span.name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Resolves a body-only draft, so the URL half's fields are not cloned or
+    /// substituted a second time.
+    fn resolve_body(&self, body: RequestBody) -> (RequestBody, Vec<String>) {
+        #[cfg(test)]
+        self.body_resolutions.set(self.body_resolutions.get() + 1);
+        #[cfg(any(test, debug_assertions))]
+        if matches!(body, RequestBody::Json(_) | RequestBody::Text(_)) {
+            crate::draft::note_body_copy(match &body {
+                RequestBody::Json(text) | RequestBody::Text(text) => text.len(),
+                _ => 0,
+            });
+        }
+        let mut spec = RequestSpec::new("Request");
+        spec.body = body;
+        let (resolved, missing) = resolve_request_lossy(&spec, &self.variable_catalog.variables());
+        (resolved.body, missing)
+    }
+
+    /// Composes the two cached outcomes exactly as the unsplit pass did: a
+    /// missing name anywhere clears both displayed errors, and a URL error
+    /// wins over a body error.
+    fn compose_validation(&mut self) {
+        let missing = self
+            .url_validation
+            .as_ref()
+            .is_some_and(|validation| !validation.missing.is_empty())
+            || self
+                .body_validation
+                .as_ref()
+                .is_some_and(|validation| !validation.missing.is_empty());
+        let url_error = self
+            .url_validation
+            .as_ref()
+            .and_then(|validation| validation.error.clone());
+        let body_error = self
+            .body_validation
+            .as_ref()
+            .and_then(|validation| validation.error.clone());
+        self.url_error = if missing { None } else { url_error.clone() };
+        self.body_error = if missing || url_error.is_some() {
+            None
+        } else {
+            body_error
+        };
+        self.generated = self.compose_generated_headers();
+    }
+
+    /// Recomposes the generated header rows from the current URL half and the
+    /// cached body shape. The body's text is never measured or cloned here, so
+    /// a URL-only edit stays independent of the body's size.
+    fn compose_generated_headers(&self) -> Vec<GeneratedHeader> {
+        let Some(body) = self.body_validation.as_ref() else {
+            return Vec::new();
+        };
+        let mut spec = RequestSpec::new("Request");
+        spec.method = self.method;
+        spec.protocol = self.protocol;
+        spec.url = self.url.clone();
+        spec.subprotocols = self.subprotocols.clone();
+        spec.headers = self.key_values(RowKind::Header);
+        spec.query = self.key_values(RowKind::Query);
+        spec.timeout_ms = self.timeout_ms;
+        spec.auth = self.auth_from_fields();
+        // The probe keeps the mode and file path, which choose the content
+        // type, but carries no text or rows.
+        spec.body = body.probe.clone();
+        let mut generated = generated_headers_with_file_length(&spec, body.content_length);
+        if let Some(length) = body.content_length
+            && let Some(row) = generated
+                .iter_mut()
+                .find(|header| header.name == "Content-Length")
+        {
+            // The empty probe measured zero; the real body's cached length is
+            // what the composer would have written.
+            row.value = length.to_string();
+        }
+        generated
     }
 
     fn emit_change(&self, change: DraftChange, window: &mut Window, cx: &mut Context<Self>) {
@@ -2843,6 +4019,33 @@ impl Render for RequestEditor {
         // The first frame is where the editor first has a window, so the
         // activation observer that refreshes the file facts is installed here.
         self.observe_activation(window, cx);
+        // Table focus and scroll bookkeeping runs before the content is built:
+        // this frame must paint the right focus ring, and a deferred Tab focus
+        // needs the row that this frame's prepaint mounts. The menu follows its
+        // row's identity, and a changed row range tells the overlay host to
+        // rebuild assist cards at their fields' fresh anchors.
+        self.watch_visible_table_focus(window, cx);
+        if let Some(pending) = self.pending_table_focus.take() {
+            self.defer_table_focus(pending, window, cx);
+        }
+        self.sync_table_menu(window, cx);
+        self.report_table_scroll(cx);
+        // A fresh tab has no measured viewport on its first frame, so a long
+        // table paints only a leading window (see `render_table`). Ask for
+        // the next frame here: it measures the tab scroller, and the notify
+        // makes the table virtualize then instead of waiting for an unrelated
+        // repaint. Re-armed if that frame still finds no viewport, so a table
+        // first painted while hidden catches up as soon as it is shown.
+        let unmeasured_table = self.active_table_kind().is_some_and(|kind| {
+            self.rows(kind).len() > FIRST_FRAME_ROW_LIMIT && !self.table_window(kind).sized
+        });
+        if unmeasured_table && !self.first_frame_table_repaint {
+            self.first_frame_table_repaint = true;
+            cx.on_next_frame(window, |editor, _, cx| {
+                editor.first_frame_table_repaint = false;
+                cx.notify();
+            });
+        }
         let editor = cx.entity();
         let generation = self.workspace_generation(cx);
         let content: gpui::AnyElement = match self.tab {
@@ -2982,16 +4185,6 @@ fn tab_scroll_region(
 }
 
 impl RequestEditor {
-    /// The cached length of the body's upload file, when the facts describe
-    /// that exact file.
-    /// Recomputes the read-only header rows from the fields as they stand.
-    /// Called when the upload file's facts change, since its length is one of
-    /// them; every other change already goes through `refresh_validation`.
-    fn refresh_generated_headers(&mut self) {
-        let spec = self.current_spec();
-        self.generated = generated_headers_with_file_length(&spec, self.upload_file_length());
-    }
-
     fn upload_file_length(&self) -> Option<u64> {
         if self.body_mode != BodyMode::File {
             return None;
@@ -3011,9 +4204,23 @@ impl RequestEditor {
         }
     }
 
-    /// Reads the chosen file's facts once. Called when a draft loads, when a
-    /// file is chosen, and when the window regains focus; never from render.
-    fn refresh_file_facts(&mut self) {
+    /// Re-reads the chosen file's facts and revalidates the body that depends
+    /// on them. Called when a file is chosen and when the window regains
+    /// focus; never from render.
+    fn refresh_file_facts(&mut self, cx: &mut Context<Self>) {
+        self.read_file_facts();
+        // Only the File mode reads the file's length, so only it has a body
+        // half to refresh. A text or JSON body must not be re-parsed just
+        // because the window was activated.
+        if self.body_mode == BodyMode::File {
+            self.refresh_body_validation();
+            self.schedule_json_check(cx);
+        }
+    }
+
+    /// Reads the chosen file's facts once, without validating. A draft load
+    /// reads the facts before its one full validation pass.
+    fn read_file_facts(&mut self) {
         #[cfg(test)]
         {
             self.metadata_reads += 1;
@@ -3032,7 +4239,6 @@ impl RequestEditor {
             facts.modified = metadata.modified().ok();
         }
         self.file_facts = facts;
-        self.refresh_generated_headers();
     }
 
     /// Refreshes the file facts when the window is brought forward, since a
@@ -3043,7 +4249,7 @@ impl RequestEditor {
         }
         self.activation = Some(cx.observe_window_activation(window, |editor, window, cx| {
             if window.is_window_active() {
-                editor.refresh_file_facts();
+                editor.refresh_file_facts(cx);
                 cx.notify();
             }
         }));
@@ -3134,6 +4340,29 @@ mod tests {
         ]
         .into();
         VariableCatalog::from_scopes(&defaults, None)
+    }
+
+    /// Stores a body the way the production paths do: the input shows the
+    /// text, the editor shares it, and the spans are indexed from the same
+    /// content, so validation never reads a stale span set.
+    fn set_body_text(editor: &mut RequestEditor, text: &str, cx: &mut Context<RequestEditor>) {
+        editor
+            .body_input
+            .update(cx, |input, _| input.set_content_quiet(text.to_owned()));
+        editor.set_body(SharedString::new(text), None, cx);
+    }
+
+    /// The missing names a direct scan of `text` finds, independent of any
+    /// span cache. The stored spans and marks must always reduce to this.
+    fn full_scan_missing(text: &str, catalog: &VariableCatalog) -> Vec<String> {
+        let mut names: Vec<String> = placeholders(text)
+            .into_iter()
+            .filter(|span| !catalog.contains(&span.name))
+            .map(|span| span.name)
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
     fn focus_field(field: &Entity<TextInput>, cx: &mut gpui::VisualTestContext) {
@@ -3282,6 +4511,1033 @@ mod tests {
         });
         // The line itself is painted by the request pane's URL row; the shell
         // tests assert `request-url-error` is present after a failed send.
+    }
+
+    /// A body this large is never parsed on the UI thread: the toolbar says a
+    /// check is running, and the error arrives later from the background.
+    #[gpui::test]
+    async fn a_large_json_body_is_checked_off_the_ui_thread(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_body_mode(BodyMode::Json, window, cx);
+                editor.set_tab(RequestTab::Body, cx);
+            });
+        });
+        let body = cx.update(|_, app| editor.read(app).body_input());
+
+        // Invalid JSON over the threshold, with no variable placeholder so the
+        // editor does not resolve and validate it synchronously.
+        let mut text = String::with_capacity(LARGE_JSON_CHECK + 16);
+        text.push_str(r#"{"broken":"#);
+        while text.len() < LARGE_JSON_CHECK {
+            text.push('x');
+        }
+        cx.update(|window, app| {
+            body.update(app, |input, cx| input.set_content(text.clone(), window, cx));
+        });
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(
+            cx.debug_bounds("request-body-checking").is_some(),
+            "a large JSON body shows the checking hint"
+        );
+        assert!(
+            cx.debug_bounds("request-body-error").is_none(),
+            "the error is not known until the background check finishes"
+        );
+
+        cx.executor()
+            .advance_clock(JSON_CHECK_DEBOUNCE + Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(
+            cx.debug_bounds("request-body-checking").is_none(),
+            "the hint clears once the check installs"
+        );
+        assert!(
+            cx.debug_bounds("request-body-error").is_some(),
+            "the background check reports the syntax error"
+        );
+    }
+
+    /// A large body that carries a placeholder is resolved and checked on the
+    /// background as well; the UI thread only measures it and reports the
+    /// missing names.
+    #[gpui::test]
+    async fn a_large_templated_json_body_is_checked_off_the_ui_thread(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = editor_view(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                editor.set_body_mode(BodyMode::Json, window, cx);
+                editor.set_tab(RequestTab::Body, cx);
+            });
+        });
+        let body = cx.update(|_, app| editor.read(app).body_input());
+
+        let mut text = String::with_capacity(LARGE_JSON_CHECK + 32);
+        text.push_str(r#"{"token":"{{token}}","broken":"#);
+        while text.len() < LARGE_JSON_CHECK {
+            text.push('x');
+        }
+        cx.update(|window, app| {
+            body.update(app, |input, cx| input.set_content(text.clone(), window, cx));
+        });
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(
+            cx.debug_bounds("request-body-checking").is_some(),
+            "a templated large body shows the checking hint"
+        );
+        assert!(
+            cx.debug_bounds("request-body-error").is_none(),
+            "the resolved text is not parsed on the UI thread"
+        );
+
+        cx.executor()
+            .advance_clock(JSON_CHECK_DEBOUNCE + Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(
+            cx.debug_bounds("request-body-checking").is_none(),
+            "the hint clears once the background check installs"
+        );
+        assert!(
+            cx.debug_bounds("request-body-error").is_some(),
+            "the background check reports the syntax error"
+        );
+    }
+
+    /// A valid large templated body resolves and parses on the worker; the
+    /// checking hint clears with no error and no full resolve on the UI thread.
+    #[gpui::test]
+    async fn a_valid_large_templated_body_clears_the_check_without_an_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = editor_view(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                editor.set_body_mode(BodyMode::Json, window, cx);
+                editor.set_tab(RequestTab::Body, cx);
+            });
+        });
+        let body = cx.update(|_, app| editor.read(app).body_input());
+
+        let mut text = String::with_capacity(LARGE_JSON_CHECK + 32);
+        text.push_str(r#"{"token":"{{token}}","data":""#);
+        while text.len() < LARGE_JSON_CHECK {
+            text.push('x');
+        }
+        text.push_str(r#""}"#);
+        let resolutions = cx.update(|_, app| editor.read(app).body_resolutions.get());
+        cx.update(|window, app| {
+            body.update(app, |input, cx| input.set_content(text.clone(), window, cx));
+        });
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(
+            cx.debug_bounds("request-body-checking").is_some(),
+            "a templated large body shows the checking hint"
+        );
+
+        cx.executor()
+            .advance_clock(JSON_CHECK_DEBOUNCE + Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(
+            cx.debug_bounds("request-body-checking").is_none(),
+            "the hint clears once the worker's resolved parse installs"
+        );
+        assert!(
+            cx.debug_bounds("request-body-error").is_none(),
+            "a valid resolved body reports no error"
+        );
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_text, text);
+            assert!(
+                editor.body_error().is_none(),
+                "the installed check cleared the error"
+            );
+            assert!(!editor.body_checking_json());
+            assert_eq!(
+                editor.body_resolutions.get(),
+                resolutions,
+                "the worker resolved the body, not the UI thread"
+            );
+        });
+    }
+
+    /// The error installed for a large templated body is exactly the error a
+    /// direct parse of the resolved text produces, line and column included.
+    #[gpui::test]
+    async fn a_large_templated_error_matches_the_resolved_parse(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                editor.set_body_mode(BodyMode::Json, window, cx);
+                editor.set_tab(RequestTab::Body, cx);
+            });
+        });
+        let body = cx.update(|_, app| editor.read(app).body_input());
+
+        let mut text = String::with_capacity(LARGE_JSON_CHECK + 32);
+        text.push_str("{\n  \"token\": \"{{token}}\",\n  \"broken\": ");
+        while text.len() < LARGE_JSON_CHECK {
+            text.push('x');
+        }
+        text.push_str("\n}");
+        let (resolved, missing) = resolve_text(&text, &assist_catalog().variables());
+        assert!(missing.is_empty(), "the fixture only uses defined names");
+        let expected = json_body_error(&resolved).expect("the resolved fixture is invalid");
+        assert!(
+            expected.contains("line 3 column 13"),
+            "the fixture breaks at the first value after \"broken\": {expected}"
+        );
+
+        cx.update(|window, app| {
+            body.update(app, |input, cx| input.set_content(text.clone(), window, cx));
+        });
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(cx.debug_bounds("request-body-error").is_none());
+
+        cx.executor()
+            .advance_clock(JSON_CHECK_DEBOUNCE + Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(
+                editor.body_error(),
+                Some(expected.as_str()),
+                "the installed error must equal parsing the resolved text"
+            );
+            assert!(!editor.body_checking_json());
+        });
+    }
+
+    /// A check that finishes after the body changed never installs its stale
+    /// result. The edit lands before the debounce fires and leaves no check of
+    /// its own to replace the pending one, so only the revision guard
+    /// protects the error area.
+    #[gpui::test]
+    async fn a_check_that_finishes_after_an_edit_is_discarded(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_body_mode(BodyMode::Json, window, cx);
+                editor.set_tab(RequestTab::Body, cx);
+            });
+        });
+        let body = cx.update(|_, app| editor.read(app).body_input());
+
+        let mut text = String::with_capacity(LARGE_JSON_CHECK + 16);
+        text.push_str(r#"{"broken":"#);
+        while text.len() < LARGE_JSON_CHECK {
+            text.push('x');
+        }
+        cx.update(|window, app| {
+            body.update(app, |input, cx| input.set_content(text.clone(), window, cx));
+        });
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(
+            cx.debug_bounds("request-body-checking").is_some(),
+            "the first body starts a background check"
+        );
+
+        // The replacement is small and valid, so this edit computes its
+        // validation inline and schedules no new check; the pending one stays
+        // alive until its debounce expires.
+        cx.update(|window, app| {
+            body.update(app, |input, cx| {
+                input.set_content(r#"{"ok":1}"#, window, cx)
+            });
+        });
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(cx.debug_bounds("request-body-checking").is_none());
+        assert!(cx.debug_bounds("request-body-error").is_none());
+
+        cx.executor()
+            .advance_clock(JSON_CHECK_DEBOUNCE + Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_text, r#"{"ok":1}"#);
+            assert!(
+                editor.body_error().is_none(),
+                "the stale syntax error must not install"
+            );
+            assert!(!editor.body_checking_json());
+        });
+    }
+
+    /// Formatting a large body runs in the background too; the toolbar says
+    /// so, and the pretty text installs once the parse finishes.
+    #[gpui::test]
+    async fn a_large_json_body_is_formatted_off_the_ui_thread(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_body_mode(BodyMode::Json, window, cx);
+                editor.set_tab(RequestTab::Body, cx);
+            });
+        });
+        let body = cx.update(|_, app| editor.read(app).body_input());
+
+        let mut text = String::with_capacity(LARGE_JSON_CHECK + 32);
+        text.push_str(
+            r#"{"key":"{{token}}#);
+        while text.len() < LARGE_JSON_CHECK {
+            text.push('x');
+        }
+        text.push_str(r#""}"#,
+        );
+        cx.update(|window, app| {
+            body.update(app, |input, cx| input.set_content(text.clone(), window, cx));
+        });
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| editor.format_body(window, cx));
+        });
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(
+            cx.debug_bounds("request-body-formatting").is_some(),
+            "a large body shows the formatting hint while the parse runs"
+        );
+
+        cx.run_until_parked();
+        cx.update(|window, app| window.draw(app).clear());
+        assert!(
+            cx.debug_bounds("request-body-formatting").is_none(),
+            "the hint clears once the formatted text installs"
+        );
+        let expected = serde_json::to_string_pretty(
+            &serde_json::from_str::<serde_json::Value>(&text).expect("the fixture is valid JSON"),
+        )
+        .expect("pretty");
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_text, expected);
+            assert_eq!(body.read(app).content(), expected);
+            assert!(
+                editor.body_error().is_none(),
+                "a successful pretty-print proves the body is valid"
+            );
+            assert!(
+                !editor.body_checking_json(),
+                "no redundant check follows the format"
+            );
+            // The quiet install refreshed the stored spans, so they describe
+            // the formatted text and agree with the marks the area will paint.
+            assert_eq!(editor.body_spans.raw, placeholders(&expected));
+            assert!(
+                editor
+                    .body_spans
+                    .missing
+                    .iter()
+                    .any(|span| span.name == "token"),
+                "the placeholder survived the pretty-print"
+            );
+            assert_eq!(body.read(app).missing_spans(), editor.body_spans.missing);
+        });
+    }
+
+    /// A quiet load indexes the body it installs: the stored spans describe
+    /// the loaded text, and the first keystroke reuses that index instead of
+    /// scanning the body again.
+    #[gpui::test]
+    async fn loading_a_body_refreshes_the_stored_spans(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        let (editor, cx) = editor_view(cx);
+        let text = format!(
+            r#"{{"token":"{{{{token}}}}","missing":"{{{{missing}}}}","pad":"{}"}}"#,
+            "x".repeat(2048)
+        );
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                let mut spec = RequestSpec::new("Loaded");
+                spec.body = RequestBody::Json(text.clone());
+                editor.load(&spec, cx);
+            });
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_text, text);
+            assert_eq!(editor.body_spans.raw, placeholders(&text));
+            assert_eq!(
+                editor
+                    .body_spans
+                    .missing
+                    .iter()
+                    .map(|span| span.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["missing"]
+            );
+            assert_eq!(
+                full_scan_missing(&text, &editor.variable_catalog),
+                ["missing".to_owned()]
+            );
+            // The load itself indexed the body once; nothing is pending
+            // behind the returned spans.
+            assert_eq!(editor.body_input.read(app).span_scans(), 1);
+            assert_matches_uncached(editor);
+        });
+
+        cx.update(|window, app| {
+            let body = editor.read(app).body_input();
+            body.update(app, |input, cx| {
+                input.replace_text_in_range(None, " ", window, cx)
+            });
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_input.read(app).span_scans(), 1);
+            assert_eq!(editor.body_spans.raw, placeholders(&editor.body_text));
+            assert_eq!(
+                editor
+                    .body_spans
+                    .missing
+                    .iter()
+                    .map(|span| span.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["missing"]
+            );
+            assert_eq!(
+                editor.body_input.read(app).missing_spans(),
+                editor.body_spans.missing
+            );
+            assert_matches_uncached(editor);
+        });
+    }
+
+    /// Pretty-printing replaces the body quietly; the stored spans and the
+    /// area's marks both follow the formatted text.
+    #[gpui::test]
+    async fn formatting_a_body_refreshes_the_stored_spans(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                editor.set_body_mode(BodyMode::Json, window, cx);
+            });
+        });
+        let body = cx.update(|_, app| editor.read(app).body_input());
+        let text = r#"{"token":"{{token}}","other":"{{missing}}"}"#;
+        cx.update(|window, app| {
+            body.update(app, |input, cx| input.set_content(text, window, cx));
+        });
+
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| editor.format_body(window, cx));
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert!(
+                editor.body_text.contains('\n'),
+                "the body was pretty-printed"
+            );
+            assert_eq!(editor.body_spans.raw, placeholders(&editor.body_text));
+            assert_eq!(
+                editor
+                    .body_spans
+                    .missing
+                    .iter()
+                    .map(|span| span.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["missing"]
+            );
+            assert_eq!(body.read(app).content(), editor.body_text.as_str());
+            assert_eq!(body.read(app).missing_spans(), editor.body_spans.missing);
+            assert_eq!(
+                full_scan_missing(&editor.body_text, &editor.variable_catalog),
+                ["missing".to_owned()]
+            );
+            assert_matches_uncached(editor);
+        });
+    }
+
+    /// Undo and redo arrive as ordinary changes; the spans they restore match
+    /// a scan of the restored text in both directions.
+    #[gpui::test]
+    async fn undoing_and_redoing_an_edit_restores_the_stored_spans(cx: &mut gpui::TestAppContext) {
+        use crate::views::text_input::EditCommand;
+        use gpui::EntityInputHandler as _;
+
+        let (editor, cx) = editor_view(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                editor.set_body_mode(BodyMode::Json, window, cx);
+            });
+        });
+        let body = cx.update(|_, app| editor.read(app).body_input());
+        let initial = r#"{"a":"{{host}}"}"#;
+        cx.update(|window, app| {
+            body.update(app, |input, cx| input.set_content(initial, window, cx));
+        });
+        let before = cx.update(|_, app| editor.read(app).body_spans.clone());
+
+        // The caret sits at the end after a load, so this appends one edit
+        // that adds a second placeholder.
+        cx.update(|window, app| {
+            body.update(app, |input, cx| {
+                input.replace_text_in_range(None, r#","b":"{{missing}}""#, window, cx)
+            });
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_spans.raw, placeholders(&editor.body_text));
+            assert!(
+                editor
+                    .body_spans
+                    .missing
+                    .iter()
+                    .any(|span| span.name == "missing")
+            );
+        });
+
+        cx.update(|window, app| {
+            body.update(app, |input, cx| {
+                input.perform_edit(EditCommand::Undo, window, cx)
+            });
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_text, initial);
+            assert_eq!(editor.body_spans.raw, before.raw);
+            assert!(editor.body_spans.missing.is_empty());
+            assert_eq!(body.read(app).content(), editor.body_text.as_str());
+            assert_eq!(body.read(app).missing_spans(), editor.body_spans.missing);
+            assert_matches_uncached(editor);
+        });
+
+        cx.update(|window, app| {
+            body.update(app, |input, cx| {
+                input.perform_edit(EditCommand::Redo, window, cx)
+            });
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_spans.raw, placeholders(&editor.body_text));
+            assert_eq!(
+                editor
+                    .body_spans
+                    .missing
+                    .iter()
+                    .map(|span| span.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["missing"]
+            );
+            assert_eq!(body.read(app).missing_spans(), editor.body_spans.missing);
+            assert_matches_uncached(editor);
+        });
+    }
+
+    /// A change whose generation is more than one past the span cache still
+    /// produces the spans a full scan would.
+    #[gpui::test]
+    async fn a_generation_gap_falls_back_to_a_full_scan(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        let (editor, cx) = editor_view(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                editor.set_body_mode(BodyMode::Json, window, cx);
+            });
+        });
+        let body = cx.update(|_, app| editor.read(app).body_input());
+        cx.update(|window, app| {
+            body.update(app, |input, cx| {
+                input.set_content(r#"{"a":"{{host}}"}"#, window, cx)
+            });
+        });
+
+        // Two quiet replacements the notification path never sees, then one
+        // typed edit: its delta describes only the last replacement, so the
+        // cache is two generations behind.
+        cx.update(|_, app| {
+            body.update(app, |input, _| {
+                input.set_content_quiet(r#"{"b":"{{missing}}"}"#)
+            });
+        });
+        cx.update(|_, app| {
+            body.update(app, |input, _| {
+                input.set_content_quiet(r#"{"c":"{{other}}"}"#)
+            });
+        });
+        cx.update(|window, app| {
+            body.update(app, |input, cx| {
+                input.replace_text_in_range(None, " ", window, cx)
+            });
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_text, body.read(app).content());
+            assert_eq!(editor.body_spans.raw, placeholders(&editor.body_text));
+            assert_eq!(
+                editor
+                    .body_spans
+                    .missing
+                    .iter()
+                    .map(|span| span.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["other"]
+            );
+            assert_eq!(
+                full_scan_missing(&editor.body_text, &editor.variable_catalog),
+                ["other".to_owned()]
+            );
+            assert_matches_uncached(editor);
+        });
+    }
+
+    /// The unsplit pass the editor used to run, so the cached URL and body
+    /// outcomes can be compared against it verbatim.
+    fn full_validation(editor: &RequestEditor) -> (Option<String>, Option<String>) {
+        let spec = editor.current_spec();
+        let (resolved, missing) =
+            resolve_request_lossy(&spec, &editor.variable_catalog.variables());
+        if !missing.is_empty() {
+            return (None, None);
+        }
+        match validate_request(&resolved) {
+            Ok(_) => (None, None),
+            Err(PosthasteError::InvalidUrl(message)) => (Some(message), None),
+            Err(PosthasteError::InvalidBody(message)) => (None, Some(message)),
+            Err(_) => (None, None),
+        }
+    }
+
+    /// Asserts the cached outcome and the recomposed generated headers equal
+    /// the unsplit pass over the same fields.
+    fn assert_matches_uncached(editor: &RequestEditor) {
+        assert_eq!(
+            (editor.url_error.clone(), editor.body_error.clone()),
+            full_validation(editor),
+            "the cached errors must match a full validation"
+        );
+        assert_eq!(
+            editor.generated,
+            generated_headers_with_file_length(&editor.current_spec(), editor.upload_file_length()),
+            "the generated headers must match the uncached composer"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_url_edit_reuses_the_unchanged_body_result(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        // The scenario's 5 MiB JSON body: a placeholder plus a large payload.
+        let mut body = String::with_capacity(5 * 1024 * 1024 + 32);
+        body.push_str(r#"{"token":"{{token}}","data":""#);
+        body.push_str(&"x".repeat(5 * 1024 * 1024));
+        body.push_str(r#""}"#);
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                editor.url = "https://api.example.com/items".into();
+                editor.body_mode = BodyMode::Json;
+                editor.body_text = body.into();
+                // A direct fixture assignment, so index the spans it skipped.
+                editor.body_spans.raw = placeholders(editor.body_text.as_str());
+                editor.refresh_validation();
+                assert_matches_uncached(editor);
+            });
+            editor.update(app, |editor, _| {
+                // Count from a settled draft: only the upcoming URL edit.
+                editor.body_validations.set(0);
+                editor.body_resolutions.set(0);
+            });
+        });
+
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.url_changed("https://api.example.com/other".to_owned(), window, cx)
+            });
+        });
+
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(
+                editor.body_validations.get(),
+                0,
+                "a URL-only edit must reuse the cached body outcome"
+            );
+            assert_eq!(
+                editor.body_resolutions.get(),
+                0,
+                "a URL-only edit must not resolve the body"
+            );
+            assert_matches_uncached(editor);
+        });
+    }
+
+    #[gpui::test]
+    async fn a_placeholder_free_body_is_measured_without_resolving(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        cx.update(|_, app| {
+            editor.update(app, |editor, _| {
+                editor.url = "https://api.example.com/items".into();
+                editor.body_mode = BodyMode::Json;
+                editor.body_text = r#"{"pi":3.14159,"unit":"µs"}"#.into();
+                editor.body_resolutions.set(0);
+                editor.body_validations.set(0);
+                editor.refresh_body_validation();
+            });
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_validations.get(), 1);
+            assert_eq!(
+                editor.body_resolutions.get(),
+                0,
+                "a placeholder-free body is not resolved"
+            );
+            assert!(editor.body_error.is_none());
+            let length = editor
+                .generated
+                .iter()
+                .find(|header| header.name == "Content-Length")
+                .expect("the composer shows a length");
+            assert_eq!(
+                length.value,
+                editor.body_text.len().to_string(),
+                "the length is the text's byte length, multibyte text included"
+            );
+            assert_matches_uncached(editor);
+        });
+
+        // A small complete placeholder still resolves immediately.
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                set_body_text(editor, r#"{"token":"{{token}}"}"#, cx);
+                editor.refresh_body_validation();
+            });
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert!(
+                editor.body_resolutions.get() > 0,
+                "a placeholder body falls back to resolution"
+            );
+            assert_matches_uncached(editor);
+        });
+    }
+
+    /// A large templated body derives its missing names from the stored spans:
+    /// the composed result matches a full resolution for defined, missing,
+    /// empty-valued, and repeated names, and no copy is resolved.
+    #[gpui::test]
+    async fn large_templated_validation_matches_a_full_resolution(cx: &mut gpui::TestAppContext) {
+        use std::collections::BTreeMap;
+
+        let (editor, cx) = editor_view(cx);
+        let mut body = String::from(
+            r#"{"a":"{{defined}}","b":"{{missing}}","c":"{{empty}}","d":"{{missing}}","e":"{{defined}}"}"#,
+        );
+        body.push_str(&"x".repeat(LARGE_JSON_CHECK));
+        let mut defaults = BTreeMap::new();
+        defaults.insert("defined".to_owned(), "value".to_owned());
+        defaults.insert("empty".to_owned(), String::new());
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(VariableCatalog::from_scopes(&defaults, None), cx);
+                let mut spec = RequestSpec::new("Large");
+                spec.url = "https://example.test/items".into();
+                spec.body = RequestBody::Json(body.clone());
+                editor.load(&spec, cx);
+            });
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            // The resolver's own answer for the same body, as the small path
+            // would compute it: an empty value still resolves, and a repeated
+            // missing name is listed once.
+            let mut probe = RequestSpec::new("Probe");
+            probe.body = editor.body_for_mode(editor.body_mode);
+            let (_, full_missing) =
+                resolve_request_lossy(&probe, &editor.variable_catalog.variables());
+            assert_eq!(full_missing, ["missing".to_owned()]);
+
+            let validation = editor.body_validation.as_ref().expect("the body validated");
+            assert_eq!(validation.missing, full_missing, "the same sorted list");
+            assert!(validation.checking_json, "the parse is deferred");
+            assert_eq!(
+                validation.content_length,
+                Some(editor.body_text.len() as u64),
+                "Content-Length stays the raw text's byte length"
+            );
+            assert_eq!(
+                editor.body_resolutions.get(),
+                0,
+                "a large templated body is not resolved"
+            );
+            assert_matches_uncached(editor);
+        });
+
+        // A large plain-text body takes the same route; it used to resolve the
+        // text only to learn the missing names.
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_body_mode(BodyMode::Text, window, cx)
+            });
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            let validation = editor
+                .body_validation
+                .as_ref()
+                .expect("the body revalidated");
+            assert_eq!(validation.missing, ["missing".to_owned()]);
+            assert!(
+                !validation.checking_json,
+                "a text body has no JSON check to defer"
+            );
+            assert_eq!(
+                editor.body_resolutions.get(),
+                0,
+                "a large templated text body is not resolved either"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_catalog_push_skips_a_body_that_cannot_read_it(cx: &mut gpui::TestAppContext) {
+        use std::collections::BTreeMap;
+
+        let (editor, cx) = editor_view(cx);
+        // The scenario's large, placeholder-free JSON body: an environment
+        // switch pushes a new catalog, and that push must not copy, rescan,
+        // or re-check a body that cannot depend on the names.
+        let mut body = String::with_capacity(LARGE_JSON_CHECK + 32);
+        body.push_str(r#"{"data":""#);
+        body.push_str(&"x".repeat(LARGE_JSON_CHECK));
+        body.push_str(r#""}"#);
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                editor.url = "https://{{host}}/items".into();
+                editor.body_mode = BodyMode::Json;
+                editor.body_text = body.into();
+                editor.refresh_validation();
+                editor.schedule_json_check(cx);
+            });
+        });
+        let body_revision = cx.update(|_, app| editor.read(app).body_revision);
+        cx.update(|_, app| {
+            editor.update(app, |editor, _| {
+                editor.body_validations.set(0);
+                editor.body_resolutions.set(0);
+            });
+        });
+
+        // An environment without `host`: the URL half must move, the body
+        // half must stay exactly where it was, pending check included.
+        let defaults: BTreeMap<String, String> = [("token".to_owned(), "t".to_owned())].into();
+        let catalog = VariableCatalog::from_scopes(&defaults, None);
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| editor.set_variable_catalog(catalog, cx));
+        });
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(
+                editor.body_revision, body_revision,
+                "a placeholder-free body is not invalidated"
+            );
+            assert_eq!(
+                editor.body_validations.get(),
+                0,
+                "a placeholder-free body is not re-measured"
+            );
+            assert_eq!(
+                editor.body_resolutions.get(),
+                0,
+                "a placeholder-free body is not resolved"
+            );
+            assert!(
+                editor.body_checking_json(),
+                "the pending syntax check survives the push"
+            );
+            assert_eq!(
+                editor
+                    .url_validation
+                    .as_ref()
+                    .expect("the URL half validated")
+                    .missing,
+                vec!["host".to_owned()],
+                "the URL half follows the new catalog"
+            );
+        });
+
+        // A body carrying a placeholder still revalidates: its resolved text
+        // moved, so its missing names and error can move with it.
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                set_body_text(editor, r#"{"token":"{{token}}"}"#, cx);
+                editor.refresh_body_validation();
+            });
+        });
+        cx.update(|_, app| {
+            editor.update(app, |editor, _| editor.body_validations.set(0));
+        });
+        let empty: BTreeMap<String, String> = BTreeMap::new();
+        let catalog = VariableCatalog::from_scopes(&empty, None);
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| editor.set_variable_catalog(catalog, cx));
+        });
+        cx.update(|_, app| {
+            assert_eq!(
+                editor.read(app).body_validations.get(),
+                1,
+                "a placeholder-carrying body follows the catalog"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_catalog_push_skips_a_url_half_that_cannot_read_it(cx: &mut gpui::TestAppContext) {
+        use std::collections::BTreeMap;
+
+        let (editor, cx) = editor_view(cx);
+        // A long table with no placeholder anywhere: an environment switch
+        // pushes a new catalog, and that push must not clone, resolve, or
+        // validate every loaded row for a half that cannot depend on the
+        // names.
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                let mut spec = RequestSpec::new("Long query");
+                spec.url = "http://127.0.0.1/echo".to_owned();
+                spec.query = (0..500)
+                    .map(|index| KeyValue::new(format!("k{index}"), format!("v{index}")))
+                    .collect();
+                editor.load(&spec, cx);
+                editor.set_variable_catalog(assist_catalog(), cx);
+            });
+        });
+        let before = cx.update(|_, app| {
+            editor
+                .read(app)
+                .url_validation
+                .as_ref()
+                .expect("the loaded URL half validated")
+                .revision
+        });
+
+        let defaults: BTreeMap<String, String> = [("token".to_owned(), "t".to_owned())].into();
+        let catalog = VariableCatalog::from_scopes(&defaults, None);
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| editor.set_variable_catalog(catalog, cx));
+        });
+        cx.update(|_, app| {
+            assert_eq!(
+                editor
+                    .read(app)
+                    .url_validation
+                    .as_ref()
+                    .expect("the URL half keeps its outcome")
+                    .revision,
+                before,
+                "a placeholder-free URL half is not revalidated"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn cached_validation_and_lengths_match_the_uncached_pass(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        let dir = tempfile::tempdir().expect("temp directory");
+        let upload = dir.path().join("report.bin");
+        std::fs::write(&upload, b"0123456789").expect("write the upload");
+
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_variable_catalog(assist_catalog(), cx);
+                editor.url = "https://api.example.com/items?q={{token}}".into();
+                editor.body_mode = BodyMode::Form;
+                let rows = editor.rows_from(
+                    vec![
+                        KeyValue::new("a b", "c&d"),
+                        KeyValue::new("uni", "é"),
+                        KeyValue::new("gone", "{{missing}}"),
+                    ],
+                    RowKind::Form,
+                    cx,
+                );
+                editor.form_rows = rows;
+                editor.refresh_validation();
+                assert_matches_uncached(editor);
+
+                // An invalid URL wins over a malformed body, exactly as the
+                // single validate_request call ordered them.
+                editor.url = "not a url".into();
+                editor.body_mode = BodyMode::Json;
+                editor.body_text = r#"{"ok":"#.into();
+                editor.refresh_validation();
+                assert!(editor.url_error.is_some());
+                assert!(editor.body_error.is_none());
+                assert_matches_uncached(editor);
+
+                // A WebSocket draft ignores a malformed JSON body.
+                editor.url = "wss://api.example.com/socket".into();
+                editor.protocol = RequestProtocol::WebSocket;
+                editor.refresh_validation();
+                assert!(editor.url_error.is_none());
+                assert!(editor.body_error.is_none());
+                assert_matches_uncached(editor);
+
+                // A missing variable anywhere clears both displayed errors.
+                editor.protocol = RequestProtocol::Http;
+                editor.url = "https://api.example.com/{{missing}}".into();
+                editor.refresh_validation();
+                assert!(editor.url_error.is_none());
+                assert!(editor.body_error.is_none());
+                assert_matches_uncached(editor);
+
+                // A file body's length comes from the cached metadata.
+                editor.workspace = Some(WorkspaceStore::at(dir.path()));
+                editor.file_path = upload.to_string_lossy().into_owned();
+                editor.body_mode = BodyMode::File;
+                editor.read_file_facts();
+                editor.refresh_validation();
+                let length = editor
+                    .generated
+                    .iter()
+                    .find(|header| header.name == "Content-Length")
+                    .expect("the file body shows its size");
+                assert_eq!(length.value, "10");
+                assert_matches_uncached(editor);
+
+                // Multipart shows its fixed type but never a length.
+                editor.body_mode = BodyMode::Multipart;
+                editor.refresh_validation();
+                assert!(
+                    editor
+                        .generated
+                        .iter()
+                        .all(|header| header.name != "Content-Length")
+                );
+                assert_matches_uncached(editor);
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn a_variable_overlay_builds_the_field_list_once(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, _| editor.template_builds.set(0));
+            // Runs every precedence pass; all of them read one field list.
+            assert!(editor.read(app).variable_overlay(window, app).is_none());
+            assert_eq!(
+                editor.read(app).template_builds.get(),
+                1,
+                "one overlay pass builds the template-input list once"
+            );
+        });
     }
 
     #[gpui::test]

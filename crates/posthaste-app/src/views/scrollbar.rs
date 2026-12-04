@@ -241,7 +241,7 @@ impl ScrollSource {
             Self::List(state) => axis.along_size(state.max_offset_for_scrollbar()),
             _ => self
                 .base()
-                .map(|base| -axis.along_size(base.max_offset()))
+                .map(|base| axis.along_size(base.max_offset()))
                 .unwrap_or(px(0.)),
         };
         max.max(px(0.))

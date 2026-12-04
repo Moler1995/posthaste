@@ -35,6 +35,9 @@ pub mod text_input;
 mod text_layout;
 mod text_selection;
 mod text_width;
+// The scan implementation remains the equivalence oracle for the navigation
+// cache's tests; production resolves the same rows from cached keys.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod tree;
 pub(crate) mod ui;
 pub(crate) mod websocket_panel;
@@ -59,7 +62,7 @@ use posthaste_core::model::{FolderId, RequestId, RequestProtocol};
 use posthaste_core::preferences::WindowFrame;
 
 use crate::Quit;
-use crate::app::{AppState, ContentView, TabId};
+use crate::app::{AppState, ContentView, LoadedStartupPreferences, TabId};
 use crate::i18n::{self, Key, MessageKey};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
 use crate::overlay::{Layer, OverlayKind};
@@ -175,12 +178,16 @@ pub struct AppShell {
 
 impl AppShell {
     /// Boots on the `--workspace` path when the command line named one.
+    ///
+    /// `preferences` is the document `main` already read to prepare the first
+    /// frame, so boot reuses that one parse instead of loading the file again.
     pub fn new_with_workspace(
         window: &mut Window,
         cx: &mut Context<Self>,
         workspace: Option<std::path::PathBuf>,
+        preferences: LoadedStartupPreferences,
     ) -> Self {
-        let state = cx.new(|cx| AppState::new_with_workspace(cx, workspace));
+        let state = cx.new(|cx| AppState::new_with_workspace(cx, workspace, preferences));
         Self::from_state(window, cx, state)
     }
 
@@ -1183,6 +1190,7 @@ impl Render for AppShell {
 
         let shell = app.shell();
         let history_entry = app.selected_history_entry();
+        let history_load = app.selected_history_load();
         // The live response lives in the viewer, so its streaming status and
         // received count are read from there rather than duplicated in state.
         let response_viewer = app.response_viewer().clone();
@@ -1420,6 +1428,7 @@ impl Render for AppShell {
                                                     shell,
                                                     response_viewer,
                                                     history_entry,
+                                                    history_load.clone(),
                                                     streaming.as_ref(),
                                                     has_response,
                                                 )
@@ -1812,8 +1821,9 @@ fn dialog_text_field_menus(widgets: &ShellWidgets, cx: &gpui::App) -> Vec<gpui::
 /// The bottom-right notice column.
 ///
 /// Storage reports stay until the user acts on them; the import/export result
-/// clears itself. Both sit outside the layout, so they never shrink the panes,
-/// and sharing one column keeps them from covering each other.
+/// and the rejected-Send message clear themselves. They all sit outside the
+/// layout, so they never shrink the panes, and sharing one column keeps them
+/// from covering each other.
 fn floating_notices(
     state: Entity<AppState>,
     app: &AppState,
@@ -1822,8 +1832,14 @@ fn floating_notices(
     let storage = storage_alert(state.clone(), app, window);
     let history = history_alert(state.clone(), app, window);
     let workspace = workspace_notice(state.clone(), app);
-    let transfer = transfer_notice(state, app);
-    if storage.is_none() && history.is_none() && workspace.is_none() && transfer.is_none() {
+    let transfer = transfer_notice(state.clone(), app);
+    let variable = variable_error_notice(state, app);
+    if storage.is_none()
+        && history.is_none()
+        && workspace.is_none()
+        && transfer.is_none()
+        && variable.is_none()
+    {
         return None;
     }
     Some(
@@ -1845,6 +1861,7 @@ fn floating_notices(
             .children(history)
             .children(workspace)
             .children(transfer)
+            .children(variable)
             .into_any_element(),
     )
 }
@@ -1891,6 +1908,55 @@ fn workspace_notice(state: Entity<AppState>, app: &AppState) -> Option<gpui::Any
                     cx.stop_propagation();
                     dismiss_state.update(cx, |state, cx| {
                         state.dismiss_workspace_notice(cx);
+                    });
+                }),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Why Send was rejected, as a floating danger card.
+///
+/// The message names a request, so switching requests clears it. It also
+/// expires after [`crate::app::VARIABLE_ERROR_DURATION`] or when dismissed,
+/// while the response pane keeps the durable failure record.
+fn variable_error_notice(state: Entity<AppState>, app: &AppState) -> Option<gpui::AnyElement> {
+    let message = app.variable_error()?;
+    let dismiss_state = state;
+    Some(
+        div()
+            .debug_selector(|| "variable-error-notice".to_owned())
+            .id("variable-error-notice")
+            .w_full()
+            .p(space::S8)
+            .rounded(radius::ROW)
+            .bg(theme::status::danger_subtle())
+            .border_1()
+            .border_color(theme::status::danger())
+            .flex()
+            .items_start()
+            .gap(space::S8)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_role(type_role::META)
+                    .text_color(theme::status::danger())
+                    .child(message.to_owned()),
+            )
+            .child(
+                ui::ghost_button(
+                    SharedString::from("variable-error-notice-dismiss"),
+                    i18n::t(Key::SidebarDismiss),
+                )
+                .debug_selector(|| "variable-error-notice-dismiss".to_owned())
+                .h(px(20.))
+                .px(space::S6)
+                .text_role(type_role::MICRO)
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    dismiss_state.update(cx, |state, cx| {
+                        state.dismiss_variable_error(cx);
                     });
                 }),
             )
@@ -3805,6 +3871,77 @@ mod tests {
             assert_eq!(app.selected_history(), None);
         });
         assert!(cx.debug_bounds("history-empty").is_some());
+    }
+
+    #[gpui::test]
+    async fn hovering_a_history_row_prefetches_the_read_a_click_uses(cx: &mut TestAppContext) {
+        use bytes::Bytes;
+        use posthaste_core::history::{HistoryEntry, HistoryStore};
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        bind_editor_keys(cx);
+        let _dir = tempfile::tempdir().expect("temp workspace");
+        let _history_dir = tempfile::tempdir().expect("temp history");
+        let store = WorkspaceStore::at(_dir.path());
+        let history = HistoryStore::at(_history_dir.path());
+        let mut spec = RequestSpec::new("Ping");
+        spec.method = HttpMethod::Get;
+        spec.url = "http://example.test/hover".into();
+        let entry = HistoryEntry::completed(
+            1_700_000_000_000,
+            &spec,
+            &ResponseRecord {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::copy_from_slice(br#"{"ok":true}"#),
+                duration: Duration::from_millis(5),
+                truncated: false,
+                cookies: Vec::new(),
+            },
+        );
+        let entry_id = entry.id;
+        history.append(&entry).expect("seed the stored entry");
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            AppShell::new_with_store_and_history(window, cx, store, history)
+        });
+        let state = shell_state(&view, cx);
+        click(cx, "history-toggle");
+        redraw(cx);
+        cx.update(|_, app| {
+            assert!(
+                !state.read(app).history().is_cached(entry_id),
+                "startup keeps metadata only"
+            );
+            assert_eq!(state.read(app).history().reads_started(), 0);
+        });
+
+        let row = leaked(format!("history-row-{entry_id}"));
+        hover(cx, row);
+        wait_until(cx, |cx| {
+            cx.update(|_, app| state.read(app).history().is_cached(entry_id))
+        });
+        cx.update(|_, app| {
+            assert_eq!(
+                state.read(app).history().reads_started(),
+                1,
+                "hovering starts the one full-entry read"
+            );
+        });
+
+        click(cx, row);
+        redraw(cx);
+        cx.update(|_, app| {
+            let app = state.read(app);
+            assert_eq!(app.selected_history(), Some(entry_id));
+            assert!(app.history().is_cached(entry_id));
+            assert_eq!(
+                app.history().reads_started(),
+                1,
+                "the click reuses the prefetched entry instead of reading again"
+            );
+        });
+        assert!(cx.debug_bounds("response-history-banner").is_some());
+        assert!(cx.debug_bounds("response-pretty-body").is_some());
     }
 
     /// A single unbreakable line (a base64 data URI, for example) must not
@@ -6848,7 +6985,7 @@ mod tests {
         set_url(&state, cx, format!("http://{}/{{{{path}}}}", server.addr));
 
         click(cx, "send-button");
-        assert!(cx.debug_bounds("request-variable-error").is_some());
+        assert!(cx.debug_bounds("variable-error-notice").is_some());
         assert_eq!(server.request_count(), 0, "missing variables block Send");
         assert!(cx.update(|_, app| {
             let state = state.read(app);
@@ -6871,9 +7008,8 @@ mod tests {
             key.update(app, |input, cx| input.set_content("path", window, cx));
             value.update(app, |input, cx| input.set_content("test", window, cx));
         });
-        // Force a frame so the removed error is reflected in the rendered bounds.
-        redraw(cx);
-        assert!(cx.debug_bounds("request-variable-error").is_none());
+        // gpui never retires a registered debug selector, so the notice's
+        // absence is asserted through the state it renders from.
         assert!(cx.update(|_, app| state.read(app).variable_error().is_none()));
 
         click(cx, "send-button");
@@ -6884,6 +7020,51 @@ mod tests {
             "unexpected request line: {}",
             server.last_request()
         );
+    }
+
+    #[gpui::test]
+    async fn the_missing_variable_notice_expires_and_can_be_dismissed(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "http://127.0.0.1:1/{{path}}".to_owned());
+
+        click(cx, "send-button");
+        redraw(cx);
+        assert!(cx.debug_bounds("variable-error-notice").is_some());
+
+        // The notice is a report, not a task: it clears itself even if the
+        // user does nothing.
+        cx.executor()
+            .advance_clock(crate::app::VARIABLE_ERROR_DURATION);
+        cx.run_until_parked();
+        assert!(cx.update(|_, app| state.read(app).variable_error().is_none()));
+
+        // A second rejection shows it again, and Dismiss clears it at once.
+        click(cx, "send-button");
+        redraw(cx);
+        assert!(cx.debug_bounds("variable-error-notice-dismiss").is_some());
+        click(cx, "variable-error-notice-dismiss");
+        assert!(cx.update(|_, app| state.read(app).variable_error().is_none()));
+    }
+
+    #[gpui::test]
+    async fn switching_requests_clears_the_missing_variable_notice(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        set_url(&state, cx, "http://127.0.0.1:1/{{path}}".to_owned());
+
+        click(cx, "send-button");
+        redraw(cx);
+        assert!(cx.debug_bounds("variable-error-notice").is_some());
+
+        // The message named the request that was presented when Send was
+        // refused; another tab must not inherit it.
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.new_tab(cx, widgets));
+            });
+        });
+        assert!(cx.update(|_, app| state.read(app).variable_error().is_none()));
     }
 
     #[gpui::test]
@@ -11313,6 +11494,22 @@ mod tests {
         redraw(cx);
         let panel = cx.update(|_, app| state.read(app).ws_panel());
 
+        // The list opens pinned to the newest frame, so the first row of a
+        // 5,000-row transcript starts outside the built range. Wheel back to
+        // the top first.
+        let frame_area = cx
+            .debug_bounds("ws-frame-scroll")
+            .expect("the frame list is laid out");
+        cx.simulate_mouse_move(frame_area.center(), None, Modifiers::default());
+        cx.simulate_event(ScrollWheelEvent {
+            position: frame_area.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(1_000_000.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        redraw(cx);
+        redraw(cx);
+
         // The inline expansion still opens, and copying still yields the text
         // prepared when the frame arrived.
         click(cx, "ws-frame-0");
@@ -11466,6 +11663,22 @@ mod tests {
         redraw(cx);
         redraw(cx);
 
+        // The log opens pinned to its newest frame, where the thumb already
+        // rests at the track's end. Wheel back to the top so the drag has a
+        // full track to travel.
+        let frame_area = cx
+            .debug_bounds("ws-frame-scroll")
+            .expect("the frame list is laid out");
+        cx.simulate_mouse_move(frame_area.center(), None, Modifiers::default());
+        cx.simulate_event(ScrollWheelEvent {
+            position: frame_area.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(1_000_000.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        redraw(cx);
+        redraw(cx);
+
         let track = cx
             .debug_bounds("ws-frame-scrollbar")
             .expect("an overflowing log shows a bar");
@@ -11474,7 +11687,7 @@ mod tests {
             .expect("the bar has a thumb");
         assert!(
             cx.debug_bounds("ws-frame-399").is_none(),
-            "the last frame starts outside the built range"
+            "at the top, the last frame is outside the built range"
         );
 
         // Drag the thumb to the bottom. The first move crosses gpui's drag
@@ -11514,6 +11727,85 @@ mod tests {
         assert!(
             last.top() >= track.top() - px(1.) && last.bottom() <= track.bottom() + px(1.),
             "the log's last frame is inside the viewport at the end"
+        );
+    }
+
+    /// A live transcript stays on its newest frame until the user scrolls
+    /// away, and follows again once the end is back in view.
+    #[gpui::test]
+    async fn a_web_socket_log_follows_new_frames_until_scrolled_away(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        let generation = cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.make_test_websocket_draft("ws://socket.test/live");
+                let generation = state.begin_test_websocket();
+                state.push_test_websocket_frames(generation, 200, cx);
+                generation
+            })
+        });
+        redraw(cx);
+        redraw(cx);
+
+        assert!(
+            cx.debug_bounds("ws-frame-199").is_some(),
+            "the log opens on the newest frame"
+        );
+        assert!(
+            cx.debug_bounds("ws-frame-0").is_none(),
+            "the oldest frame starts outside the built range"
+        );
+
+        // Scroll away from the end. The log stops following: a frame that
+        // arrives afterwards stays out of the built range.
+        let frame_area = cx
+            .debug_bounds("ws-frame-scroll")
+            .expect("the frame list is laid out");
+        cx.simulate_mouse_move(frame_area.center(), None, Modifiers::default());
+        cx.simulate_event(ScrollWheelEvent {
+            position: frame_area.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(1_000_000.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        redraw(cx);
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("ws-frame-199").is_none(),
+            "wheel scrolling away leaves the end"
+        );
+
+        cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.push_test_websocket_frames(generation, 5, cx);
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("ws-frame-204").is_none(),
+            "an append does not yank a scrolled-away log to the end"
+        );
+
+        // Returning to the end resumes following.
+        cx.simulate_event(ScrollWheelEvent {
+            position: frame_area.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1_000_000.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        });
+        redraw(cx);
+        redraw(cx);
+        cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.push_test_websocket_frames(generation, 5, cx);
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("ws-frame-209").is_some(),
+            "returning to the end follows the newest frame again"
         );
     }
 
@@ -18268,6 +18560,68 @@ mod tests {
                 "no collection was created: {lines:?}"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn the_curl_panel_builds_targets_only_while_it_is_open(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Alpha", "One");
+        let state = shell_state(&view, cx);
+        redraw(cx);
+        let beta = cx
+            .update(|_, app| state.update(app, |state, cx| state.create_collection(cx, "Beta")))
+            .expect("second collection");
+
+        let built =
+            || crate::views::sidebar::CURL_IMPORT_TARGET_LISTS_BUILT.with(|built| built.get());
+
+        // A closed panel clones no collection ids or names, however many
+        // frames paint.
+        let closed = built();
+        redraw(cx);
+        redraw(cx);
+        assert_eq!(built(), closed, "a closed panel builds no target list");
+
+        // Opening builds one, and the picker lists every collection.
+        open_curl_panel(cx);
+        assert!(built() > closed, "the open panel builds its target list");
+        click(cx, "curl-import-target");
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("curl-import-target-menu").is_some(),
+            "the picker lists destinations"
+        );
+        for id in [collection.id.as_str(), beta.id.as_str()] {
+            assert!(
+                cx.debug_bounds(leaked(format!("curl-import-target-{id}")))
+                    .is_some(),
+                "the menu lists collection {id}"
+            );
+        }
+        click(cx, leaked(format!("curl-import-target-{}", beta.id)));
+        redraw(cx);
+        cx.update(|_, app| {
+            assert_eq!(
+                state.read(app).curl_import_target(),
+                Some(beta.id.as_str()),
+                "the chosen destination is the second collection"
+            );
+        });
+
+        // Closing stops the builds again.
+        click(cx, "sidebar-search");
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| !view.read(app).widgets().curl_import_open()),
+            "a click outside closes the panel"
+        );
+        let closed_again = built();
+        redraw(cx);
+        redraw(cx);
+        assert_eq!(
+            built(),
+            closed_again,
+            "a closed panel clones no target list"
+        );
     }
 
     #[gpui::test]

@@ -6,7 +6,6 @@
 
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
@@ -14,8 +13,8 @@ use gpui::{
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     GlobalElementId, InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, Rgba,
-    ShapedLine, SharedString, Style, Subscription, UTF16Selection, Window, actions, div, fill,
-    point, prelude::*, px, relative, size,
+    SharedString, Style, Subscription, UTF16Selection, Window, actions, div, fill, point,
+    prelude::*, px, relative, size,
 };
 use posthaste_core::variables::VariableCatalog;
 
@@ -26,7 +25,7 @@ use crate::views::context_menu::{self, ContextMenuItem, ContextMenuState};
 use crate::views::text_area::Syntax;
 use crate::views::text_engine::{TextEngine, TextMode};
 use crate::views::text_history::{EditKind, Selection};
-use crate::views::text_layout::{LayoutSpec, TextLayout};
+use crate::views::text_layout::{LayoutSpec, LineHandle, TextLayout};
 use crate::views::text_selection::{Drag, Granularity};
 use crate::views::ui::text_field_shell;
 
@@ -200,6 +199,12 @@ pub struct TextInput {
     /// focus handle acquired in [`TextInput::new`].
     blur_subscription: Option<Subscription>,
     pending_assignment_click: Option<PendingAssignmentClick>,
+    /// Whether the pointer has pressed in the field since it entered. A press
+    /// means the caret was placed deliberately for editing, so the value card
+    /// stays away from the span the caret touches until the pointer leaves.
+    /// Hovering without a press still shows values, including on a freshly
+    /// loaded field whose caret happens to rest at a placeholder's edge.
+    pressed_since_enter: bool,
     /// Whether the request editor mounts this field's assist card at the app
     /// root instead of the field painting it locally.
     root_hosted: bool,
@@ -245,6 +250,7 @@ impl TextInput {
             on_assign_variable: None,
             blur_subscription: None,
             pending_assignment_click: None,
+            pressed_since_enter: false,
             root_hosted: false,
             on_overlay_change: None,
             overlay_seen: Some(variable_assist::OverlaySignature::default()),
@@ -375,7 +381,15 @@ impl TextInput {
 
     /// Replaces the names completion offers and the spans marked as missing.
     pub fn set_variable_catalog(&mut self, catalog: VariableCatalog, cx: &mut Context<Self>) {
-        if self.engine.assist.set_catalog(catalog) {
+        if !self.engine.assist.set_catalog(catalog) {
+            return;
+        }
+        // The catalog reaches what this field paints only through a
+        // placeholder: completion names, missing marks, hover values. A field
+        // that carries none looks identical under every catalog, so the push
+        // must not schedule a repaint — on a long table that repaint used to
+        // run for every visible cell on an environment switch.
+        if self.engine.content.contains("{{") {
             cx.notify();
         }
     }
@@ -410,7 +424,9 @@ impl TextInput {
     /// Every complete placeholder whose name the merged catalog lacks.
     #[cfg(test)]
     pub fn missing_spans(&self) -> Vec<MissingSpan> {
-        self.engine.assist.missing_spans(&self.engine.content)
+        self.engine
+            .assist
+            .missing_spans(&self.engine.content, self.engine.generation)
     }
 
     #[cfg(test)]
@@ -1117,6 +1133,7 @@ impl TextInput {
         self.close_context_menu(cx);
         self.engine.history.end_group();
         self.engine.assist.clear_hover();
+        self.pressed_since_enter = true;
         self.pending_assignment_click = None;
         let offset = self.index_for_mouse_position(event.position);
         if event.modifiers.shift {
@@ -1127,15 +1144,15 @@ impl TextInput {
             return;
         }
         let before = self.engine.selection();
-        // A plain click on any placeholder opens its assignment card on release,
-        // whether or not a scope defines the name yet: the card prefills the
-        // current value, so clicking a placeholder always means "edit".
         if event.click_count <= 1 {
+            // Only a marked (undefined) placeholder owns a click. Clicking a
+            // resolved one is how the caret gets placed inside or beside it
+            // for ordinary editing, so it must not open the value card.
             self.pending_assignment_click =
                 self.engine
-                    .placeholder_at(offset)
-                    .map(|(name, range)| PendingAssignmentClick {
-                        span: MissingSpan { name, range },
+                    .marked_placeholder_at(offset)
+                    .map(|span| PendingAssignmentClick {
+                        span,
                         offset,
                         before,
                         dragged: false,
@@ -1213,6 +1230,20 @@ impl TextInput {
 
     /// Arms the show timer for a span the pointer is resting on.
     fn request_hover(&mut self, name: String, range: Range<usize>, cx: &mut Context<Self>) {
+        // A press places the caret for editing; a card over the span it
+        // touches would cover the text the user is working in, as when
+        // placing a quote just before or after a placeholder. Stay quiet for
+        // that span; a card left over from another span still closes.
+        if self.pressed_since_enter && self.caret_touches(&range) {
+            let canceled = self.engine.assist.cancel_hover_delay();
+            if self.engine.assist.has_hover() {
+                self.schedule_hover_clear(cx);
+            }
+            if canceled {
+                cx.notify();
+            }
+            return;
+        }
         if self.engine.assist.hover_matches(&name, &range) {
             // Still on the same span: a pending close must not fire while the
             // pointer rests here.
@@ -1232,6 +1263,13 @@ impl TextInput {
                 .timer(variable_assist::HOVER_SHOW_DELAY)
                 .await;
             let _ = this.update(cx, |input, cx| {
+                // The caret can reach the span while the pointer rests, as
+                // when the user clicks beside it and then waits. The card
+                // must not appear over text that is now being edited.
+                if input.pressed_since_enter && input.caret_touches(&range) {
+                    input.engine.assist.cancel_hover_delay();
+                    return;
+                }
                 if input
                     .engine
                     .assist
@@ -1244,8 +1282,18 @@ impl TextInput {
         .detach();
     }
 
+    /// Whether `range` touches the caret or selection, counting both edges as
+    /// touching. Inserting a character immediately before or after a
+    /// placeholder leaves the caret on an edge, and that is editing the span.
+    fn caret_touches(&self, range: &Range<usize>) -> bool {
+        let selection = &self.engine.selected_range;
+        selection.start <= range.end && range.start <= selection.end
+    }
+
     fn on_pointer_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
         if !*hovered {
+            // A new visit starts without a press, so it may hover again.
+            self.pressed_since_enter = false;
             self.schedule_hover_clear(cx);
         }
     }
@@ -1448,7 +1496,7 @@ impl EntityInputHandler for TextInput {
         let line_point = self.last_bounds?.localize(&point)?;
         let line = self.layout.line(0)?;
 
-        assert_eq!(line.text, self.engine.content);
+        assert_eq!(line.text().as_ref(), self.engine.content.as_str());
         let utf8_index = line.index_for_x(point.x - line_point.x + self.layout.scroll().x)?;
         Some(self.engine.offset_to_utf16(utf8_index))
     }
@@ -1459,7 +1507,7 @@ struct TextElement {
 }
 
 struct PrepaintState {
-    line: Option<Arc<ShapedLine>>,
+    line: Option<LineHandle>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
     scroll: Pixels,
@@ -1526,7 +1574,11 @@ impl Element for TextElement {
         let spans = if content_is_empty {
             PlaceholderSpans::default()
         } else {
-            input.engine.assist.placeholder_spans(&display_text)
+            input.engine.assist.placeholder_spans(
+                &display_text,
+                input.engine.generation,
+                input.engine.last_delta(),
+            )
         };
         let spec = LayoutSpec {
             text: display_text,
@@ -1567,7 +1619,8 @@ impl Element for TextElement {
                 input.layout.set_scroll(Point::new(px(0.), px(0.)));
                 input.layout.scroll()
             };
-            (input.layout.ensure_line(window, 0), scroll)
+            let visible_x = scroll.x..scroll.x + bounds.size.width;
+            (input.layout.ensure_line(window, 0, visible_x), scroll)
         });
         let line = line.expect("the field has a line");
         let scroll = scroll.x;
@@ -1604,7 +1657,7 @@ impl Element for TextElement {
 
         // Anchors are captured from the shaped line each prepaint, so the
         // overlay follows scrolling, resizing, and caret movement.
-        let text_len = line.text.len();
+        let text_len = line.text().len();
         let completion_anchor = completion_open.then(|| {
             Bounds::new(
                 point(bounds.left() + caret_pos - scroll, bounds.top()),
@@ -1708,9 +1761,11 @@ impl Element for TextElement {
             window.paint_quad(selection);
         }
         let line = prepaint.line.take().expect("prepainted line");
+        let visible_x = prepaint.scroll..prepaint.scroll + bounds.size.width;
         line.paint(
             point(bounds.left() - prepaint.scroll, bounds.top()),
             window.line_height(),
+            visible_x,
             window,
             cx,
         )
@@ -1739,6 +1794,7 @@ impl Render for TextInput {
                     this.engine.end_group();
                     this.engine.assist.dismiss_completion();
                     this.engine.assist.clear_hover();
+                    this.pressed_since_enter = false;
                     if let Some(handler) = this.on_blur.as_ref() {
                         handler(this.engine.content.to_string(), window, cx);
                     }
@@ -2761,6 +2817,27 @@ mod tests {
             assert_eq!(input.engine.selected_range, end..end);
             assert_eq!(input.missing_spans().len(), 1);
         });
+    }
+
+    #[gpui::test]
+    async fn a_repaint_reuses_the_placeholder_scan(cx: &mut gpui::TestAppContext) {
+        let (input, cx) =
+            cx.add_window_view(|_, cx| TextInput::new("{{host}} {{missing}}", "URL", cx));
+        cx.update(|window, app| {
+            input.update(app, |input, cx| {
+                input.set_variable_catalog(assist_catalog(), cx)
+            });
+            window.draw(app).clear();
+        });
+        let scans = cx.update(|_, app| input.read(app).engine.assist.span_scans());
+        assert!(scans >= 1, "the first paint scans the placeholders");
+
+        // Nothing changed between frames, so the second paint reuses the scan.
+        cx.update(|window, app| window.draw(app).clear());
+        assert_eq!(
+            cx.update(|_, app| input.read(app).engine.assist.span_scans()),
+            scans
+        );
     }
 
     #[gpui::test]

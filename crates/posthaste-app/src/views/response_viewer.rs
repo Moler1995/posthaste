@@ -7,6 +7,7 @@
 //! parsed view, while Raw stays available.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -34,8 +35,8 @@ use posthaste_core::model::{HttpMethod, ResponseCookie, ResponseRecord};
 use serde_json::Value;
 
 use super::code_lines::{
-    CodeInteraction, CodeLines, CodeRightPress, CodeSearch, MatchInstance, code_view, gutter_width,
-    offset_for_point,
+    CodeInteraction, CodeLines, CodeRightPress, CodeSearch, MatchInstance, MatchInstances,
+    code_view, offset_for_point, scan_matches,
 };
 use super::context_menu::{self, ContextMenuEntry, ContextMenuItem};
 use super::cookie_selection::CookieSelection;
@@ -206,42 +207,12 @@ fn cells_for_width(window: &mut Window, width: Pixels, role: TypeRole) -> usize 
 
 /// Columns a wrapped row may hold at `width`: the measured list width minus
 /// the line-number gutter, converted to cells.
-fn wrap_columns(window: &mut Window, width: Pixels, line_count: usize) -> usize {
-    let gutter = gutter_width(window, line_count);
+fn wrap_columns(window: &mut Window, width: Pixels, lines: &CodeLines) -> usize {
+    let gutter = lines.gutter_width(window);
     cells_for_width(
         window,
         px(f32::from(width) - f32::from(gutter)),
         type_role::CODE,
-    )
-}
-
-/// Wrapped rows for one source view, reused when the cache still matches its
-/// source, font size, and measured column budget.
-fn wrap_source(
-    source: Rc<CodeLines>,
-    previous: Option<WrappedView>,
-    width: Pixels,
-    font_size: u32,
-    window: &mut Window,
-) -> (WrappedView, bool) {
-    let source_address = Rc::as_ptr(&source) as usize;
-    let columns = wrap_columns(window, width, source.line_count());
-    if let Some(previous) = previous
-        && previous.source == source_address
-        && previous.font_size == font_size
-        && previous.columns == columns
-    {
-        return (previous, false);
-    }
-    let lines = Rc::new(CodeLines::new_wrapped(source.text(), columns));
-    (
-        WrappedView {
-            source: source_address,
-            font_size,
-            columns,
-            lines,
-        },
-        true,
     )
 }
 
@@ -328,15 +299,15 @@ pub enum JsonKind {
 pub struct JsonNode {
     pub id: usize,
     /// Member name or `[index]`; empty for the root.
-    pub label: String,
+    pub label: SharedString,
     /// JSONPath from the document root.
-    pub path: String,
+    pub path: SharedString,
     pub kind: JsonKind,
     /// Scalar text, or a summary such as `{3 keys}` for a container.
-    pub preview: String,
+    pub preview: SharedString,
     /// Full scalar text: strings unquoted, literals as written. Containers
     /// carry no value because copying a whole subtree is not supported.
-    pub value: Option<String>,
+    pub value: Option<SharedString>,
     pub children: Vec<JsonNode>,
 }
 
@@ -363,9 +334,21 @@ impl Tree {
     }
 
     /// Flattens the rows currently visible for `expanded`, in display order.
+    #[cfg(test)]
     pub fn visible_rows(&self, expanded: &BTreeSet<usize>) -> Vec<VisibleRow> {
+        let mut flattens = 0;
+        self.visible_rows_counted(expanded, &mut flattens)
+    }
+
+    /// [`Self::visible_rows`], also counting how many row structures were
+    /// built so tests can verify the view's row cache.
+    fn visible_rows_counted(
+        &self,
+        expanded: &BTreeSet<usize>,
+        flattens: &mut usize,
+    ) -> Vec<VisibleRow> {
         let mut rows = Vec::new();
-        push_visible(&self.root, 0, expanded, &mut rows);
+        push_visible(&self.root, 0, expanded, &mut rows, flattens);
         rows
     }
 
@@ -376,13 +359,24 @@ impl Tree {
     /// The expansion set is not consulted while a query is active; ancestors
     /// are expanded for the duration of the search. An empty query falls back
     /// to the stored expansion state.
+    #[cfg(test)]
     pub fn filtered_rows(&self, query: &str, expanded: &BTreeSet<usize>) -> Vec<VisibleRow> {
+        let mut flattens = 0;
+        self.filtered_rows_counted(query, expanded, &mut flattens)
+    }
+
+    fn filtered_rows_counted(
+        &self,
+        query: &str,
+        expanded: &BTreeSet<usize>,
+        flattens: &mut usize,
+    ) -> Vec<VisibleRow> {
         if query.is_empty() {
-            return self.visible_rows(expanded);
+            return self.visible_rows_counted(expanded, flattens);
         }
         let needle = query.to_lowercase();
         let mut rows = Vec::new();
-        push_filtered(&self.root, 0, &needle, &mut rows);
+        push_filtered(&self.root, 0, &needle, &mut rows, flattens);
         rows
     }
 
@@ -404,15 +398,17 @@ fn count_nodes(node: &JsonNode) -> usize {
     1 + node.children.iter().map(count_nodes).sum::<usize>()
 }
 
+/// One displayed tree row. Its text fields are shared handles, so flattening a
+/// node clones a handle instead of copying its text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibleRow {
     pub id: usize,
     pub depth: usize,
-    pub label: String,
-    pub path: String,
+    pub label: SharedString,
+    pub path: SharedString,
     pub kind: JsonKind,
-    pub preview: String,
-    pub value: Option<String>,
+    pub preview: SharedString,
+    pub value: Option<SharedString>,
     pub expandable: bool,
     pub expanded: bool,
 }
@@ -431,42 +427,61 @@ fn row_for(node: &JsonNode, depth: usize, expanded: bool) -> VisibleRow {
     }
 }
 
+/// Builds one tree row and counts the flatten, so tests can assert that a
+/// repaint reuses the cached row list.
+fn row_for_counted(
+    node: &JsonNode,
+    depth: usize,
+    expanded: bool,
+    flattens: &mut usize,
+) -> VisibleRow {
+    *flattens += 1;
+    row_for(node, depth, expanded)
+}
+
 fn push_visible(
     node: &JsonNode,
     depth: usize,
     expanded: &BTreeSet<usize>,
     rows: &mut Vec<VisibleRow>,
+    flattens: &mut usize,
 ) {
     let is_expanded = node.is_container() && expanded.contains(&node.id);
-    rows.push(row_for(node, depth, is_expanded));
+    rows.push(row_for_counted(node, depth, is_expanded, flattens));
     if is_expanded {
         for child in &node.children {
-            push_visible(child, depth + 1, expanded, rows);
+            push_visible(child, depth + 1, expanded, rows, flattens);
         }
     }
 }
 
-fn push_filtered(node: &JsonNode, depth: usize, needle: &str, rows: &mut Vec<VisibleRow>) -> bool {
+fn push_filtered(
+    node: &JsonNode,
+    depth: usize,
+    needle: &str,
+    rows: &mut Vec<VisibleRow>,
+    flattens: &mut usize,
+) -> bool {
     if node_matches(node, needle) {
-        push_subtree(node, depth, rows);
+        push_subtree(node, depth, rows, flattens);
         return true;
     }
     let mut descendants = Vec::new();
     for child in &node.children {
-        push_filtered(child, depth + 1, needle, &mut descendants);
+        push_filtered(child, depth + 1, needle, &mut descendants, flattens);
     }
     if descendants.is_empty() {
         return false;
     }
-    rows.push(row_for(node, depth, true));
+    rows.push(row_for_counted(node, depth, true, flattens));
     rows.extend(descendants);
     true
 }
 
-fn push_subtree(node: &JsonNode, depth: usize, rows: &mut Vec<VisibleRow>) {
-    rows.push(row_for(node, depth, true));
+fn push_subtree(node: &JsonNode, depth: usize, rows: &mut Vec<VisibleRow>, flattens: &mut usize) {
+    rows.push(row_for_counted(node, depth, true, flattens));
     for child in &node.children {
-        push_subtree(child, depth + 1, rows);
+        push_subtree(child, depth + 1, rows, flattens);
     }
 }
 
@@ -537,7 +552,7 @@ fn build_node(label: String, path: String, value: Value, budget: &mut Budget) ->
                 .collect();
             (
                 JsonKind::Object,
-                format!("{{{}}}", counted::keys(count)),
+                SharedString::from(format!("{{{}}}", counted::keys(count))),
                 None,
                 children,
             )
@@ -558,35 +573,38 @@ fn build_node(label: String, path: String, value: Value, budget: &mut Budget) ->
                 .collect();
             (
                 JsonKind::Array,
-                format!("{{{}}}", counted::items(count)),
+                SharedString::from(format!("{{{}}}", counted::items(count))),
                 None,
                 children,
             )
         }
         Value::String(text) => {
-            let preview = scalar_preview(Value::String(text.clone()));
-            (JsonKind::String, preview, Some(text), Vec::new())
+            let preview = SharedString::from(scalar_preview(Value::String(text.clone())));
+            (
+                JsonKind::String,
+                preview,
+                Some(SharedString::from(text)),
+                Vec::new(),
+            )
         }
         Value::Number(number) => {
-            let text = number.to_string();
+            let text = SharedString::from(number.to_string());
             (JsonKind::Number, text.clone(), Some(text), Vec::new())
         }
         Value::Bool(flag) => {
-            let text = flag.to_string();
+            let text = SharedString::from(flag.to_string());
             (JsonKind::Bool, text.clone(), Some(text), Vec::new())
         }
-        Value::Null => (
-            JsonKind::Null,
-            "null".to_owned(),
-            Some("null".to_owned()),
-            Vec::new(),
-        ),
+        Value::Null => {
+            let text = SharedString::from("null");
+            (JsonKind::Null, text.clone(), Some(text), Vec::new())
+        }
     };
 
     Some(JsonNode {
         id,
-        label,
-        path,
+        label: SharedString::from(label),
+        path: SharedString::from(path),
         kind,
         preview,
         value,
@@ -957,9 +975,81 @@ impl TableModel {
 /// budget so a resize splits them again.
 struct WrappedView {
     source: usize,
+    source_epoch: SourceEpoch,
     font_size: u32,
     columns: usize,
     lines: Rc<CodeLines>,
+}
+
+/// Identifies one version of a source's text. A wrap cache built from an older
+/// version is stale even when the source allocation address is unchanged, as
+/// happens when a streaming append reuses the same `Vec`.
+type SourceEpoch = u64;
+
+/// What a wrapped cache holds rows for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapKind {
+    Raw,
+    Pretty,
+    BinaryText,
+}
+
+/// The exact reflow a view wants: source identity, column budget, and font.
+/// A background job installs only when its key still matches the latest one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WrapKey {
+    kind: WrapKind,
+    source: usize,
+    source_epoch: SourceEpoch,
+    columns: usize,
+    font_size: u32,
+}
+
+/// Flattened tree rows. The visible and filtered row lists are cached
+/// separately, keyed by tree generation, expansion epoch, and search text, so
+/// clearing a search returns to the still-valid visible rows.
+#[derive(Default)]
+struct TreeRowsCache {
+    generation: u64,
+    epoch: u64,
+    visible: Option<Rc<Vec<VisibleRow>>>,
+    filtered: Option<(String, Rc<Vec<VisibleRow>>)>,
+}
+
+/// Builds the per-row display data for a header list. The strings are shared,
+/// so a repaint clones handles rather than formatting selectors again.
+fn build_header_rows(headers: &[(String, String)]) -> Vec<HeaderRowPaint> {
+    headers
+        .iter()
+        .enumerate()
+        .map(|(index, (name, value))| HeaderRowPaint {
+            row_selector: format!("response-header-row-{index}"),
+            name_selector: format!("response-header-name-{index}"),
+            value_selector: format!("response-header-value-{index}"),
+            copy_selector: format!("response-header-copy-{index}"),
+            name: SharedString::from(name.clone()),
+            value: SharedString::from(value.clone()),
+            full: SharedString::from(format!("{name}: {value}")),
+        })
+        .collect()
+}
+
+/// One header row's cached display data: selectors, the cells as they are
+/// painted, and the full text a copy control carries.
+struct HeaderRowPaint {
+    row_selector: String,
+    name_selector: String,
+    value_selector: String,
+    copy_selector: String,
+    name: SharedString,
+    value: SharedString,
+    full: SharedString,
+}
+
+/// Header rows built once per response, for a repaint to reuse.
+struct HeaderRowsCache {
+    generation: u64,
+    rows: Rc<Vec<HeaderRowPaint>>,
 }
 
 /// Entity that presents one completed response. A new response replaces the
@@ -1023,17 +1113,32 @@ pub struct ResponseViewer {
     /// Tree search field. Its text lives here so rows can filter on render.
     tree_search: Entity<TextInput>,
     search: String,
+    /// Flattened tree rows shared by every repaint until the tree, the
+    /// expansion state, or the search changes.
+    tree_rows: RefCell<Option<TreeRowsCache>>,
+    tree_generation: u64,
+    expansion_epoch: u64,
+    #[cfg(debug_assertions)]
+    tree_flattens: Cell<usize>,
     /// Search field shared by the Pretty and Raw views.
     body_search: Entity<TextInput>,
     /// Whether the active view's find widget is showing. Ctrl+F summons it as
     /// a floating bar over the body, so it never takes a row of its own.
     find_open: bool,
     body_query: String,
-    /// Occurrences of `body_query` in the active code view, in display order.
-    body_matches: Vec<MatchInstance>,
+    /// Occurrences of `body_query` in the active code view's source, in
+    /// display order.
+    body_matches: Arc<Vec<MatchInstance>>,
     body_matches_truncated: bool,
     /// Index into `body_matches`, not a display-row index.
     body_current: Option<usize>,
+    /// Identifies the latest query and source; a background scan installs only
+    /// when both still match.
+    body_query_generation: u64,
+    body_generation: u64,
+    body_scan_task: Option<Task<()>>,
+    #[cfg(debug_assertions)]
+    body_scans_started: usize,
     pretty_scroll: UniformListScrollHandle,
     raw_scroll: UniformListScrollHandle,
     table_scroll: UniformListScrollHandle,
@@ -1080,6 +1185,16 @@ pub struct ResponseViewer {
     /// source rows, the measured width, or the editor font size change.
     wrapped_raw: Option<WrappedView>,
     wrapped_pretty: Option<WrappedView>,
+    /// The latest reflow target the active view wants, and the one background
+    /// job currently building it. At most one job runs; a newer target waits
+    /// for its result to be discarded.
+    wrap_desired: Option<WrapKey>,
+    wrap_in_flight: Option<WrapKey>,
+    wrap_task: Option<Task<()>>,
+    wrap_generation: u64,
+    wrap_source_epoch: SourceEpoch,
+    #[cfg(debug_assertions)]
+    wrap_jobs_started: usize,
     /// Set when the user asked for a parsed view of a body that does not parse.
     invalid_json: bool,
     /// Set when that parse failed because the preview is a truncated prefix.
@@ -1102,6 +1217,10 @@ pub struct ResponseViewer {
     /// Identifies the current frames preparation; older results are discarded.
     frames_generation: u64,
     frames_task: Option<Task<()>>,
+    /// Header rows built once per response generation.
+    header_rows: RefCell<Option<HeaderRowsCache>>,
+    #[cfg(debug_assertions)]
+    header_rows_built: Cell<usize>,
 }
 
 impl ResponseViewer {
@@ -1198,12 +1317,22 @@ impl ResponseViewer {
             copy_generation: 0,
             tree_search,
             search: String::new(),
+            tree_rows: RefCell::new(None),
+            tree_generation: 0,
+            expansion_epoch: 0,
+            #[cfg(debug_assertions)]
+            tree_flattens: Cell::new(0),
             body_search,
             find_open: false,
             body_query: String::new(),
-            body_matches: Vec::new(),
+            body_matches: Arc::new(Vec::new()),
             body_matches_truncated: false,
             body_current: None,
+            body_query_generation: 0,
+            body_generation: 0,
+            body_scan_task: None,
+            #[cfg(debug_assertions)]
+            body_scans_started: 0,
             pretty_scroll: UniformListScrollHandle::new(),
             raw_scroll: UniformListScrollHandle::new(),
             table_scroll: UniformListScrollHandle::new(),
@@ -1225,6 +1354,13 @@ impl ResponseViewer {
             wrap_width: None,
             wrapped_raw: None,
             wrapped_pretty: None,
+            wrap_desired: None,
+            wrap_in_flight: None,
+            wrap_task: None,
+            wrap_generation: 0,
+            wrap_source_epoch: 0,
+            #[cfg(debug_assertions)]
+            wrap_jobs_started: 0,
             invalid_json: false,
             preview_limited: false,
             table_unavailable: false,
@@ -1236,6 +1372,9 @@ impl ResponseViewer {
             frames_expanded: HashSet::new(),
             frames_generation: 0,
             frames_task: None,
+            header_rows: RefCell::new(None),
+            #[cfg(debug_assertions)]
+            header_rows_built: Cell::new(0),
         }
     }
 
@@ -1259,6 +1398,7 @@ impl ResponseViewer {
             return;
         }
         self.wrap_long_lines = enabled;
+        self.cancel_wrap_reflow();
         self.wrapped_raw = None;
         self.wrapped_pretty = None;
         self.wrapped_binary_text = None;
@@ -1266,76 +1406,159 @@ impl ResponseViewer {
         cx.notify();
     }
 
-    /// Rebuilds the wrapped rows when wrapping is on and the source, measured
-    /// width, or editor font size changed. Called at the top of render, before
-    /// search and selection consult the active rows.
-    fn refresh_wrap(&mut self, window: &mut Window) -> bool {
+    /// Drops any pending reflow result and its target. The source epoch is
+    /// untouched, so cached rows from the same text remain valid.
+    fn cancel_wrap_reflow(&mut self) {
+        self.wrap_generation = self.wrap_generation.wrapping_add(1);
+        self.wrap_task = None;
+        self.wrap_in_flight = None;
+        self.wrap_desired = None;
+    }
+
+    /// The source the wrapping view currently shows, if it is a code view.
+    fn active_wrap_source(&self) -> Option<(WrapKind, Rc<CodeLines>)> {
+        if self
+            .completed
+            .as_ref()
+            .is_some_and(|completed| completed.preview.binary.is_some())
+        {
+            return self
+                .binary_as_text
+                .then(|| (WrapKind::BinaryText, self.binary_text_lines.clone()));
+        }
+        match self.mode {
+            ViewMode::Pretty => self
+                .parsed_body()
+                .map(|parsed| (WrapKind::Pretty, parsed.pretty.clone())),
+            ViewMode::Raw => Some((WrapKind::Raw, self.raw_lines.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether a wrapped cache already holds the exact rows a key asks for.
+    fn wrap_cache_matches(&self, kind: WrapKind, key: &WrapKey) -> bool {
+        let cache = match kind {
+            WrapKind::Raw => &self.wrapped_raw,
+            WrapKind::Pretty => &self.wrapped_pretty,
+            WrapKind::BinaryText => &self.wrapped_binary_text,
+        };
+        cache.as_ref().is_some_and(|wrapped| {
+            wrapped.source == key.source
+                && wrapped.source_epoch == key.source_epoch
+                && wrapped.columns == key.columns
+                && wrapped.font_size == key.font_size
+        })
+    }
+
+    /// Starts at most one background reflow for the latest target. The rows
+    /// already painted stay in place until the current target installs; a
+    /// newer target waits for the running job to finish and discard.
+    ///
+    /// Returns whether wrapping was turned off and its caches dropped, so the
+    /// caller can clear horizontal overflow to match.
+    fn refresh_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.wrap_long_lines {
+            let changed = self.wrapped_raw.is_some()
+                || self.wrapped_pretty.is_some()
+                || self.wrapped_binary_text.is_some()
+                || self.wrap_in_flight.is_some();
+            self.cancel_wrap_reflow();
             self.wrapped_raw = None;
             self.wrapped_pretty = None;
             self.wrapped_binary_text = None;
-            return false;
+            return changed;
         }
         let Some(width) = self.wrap_width else {
             return false;
         };
+        let Some((kind, source)) = self.active_wrap_source() else {
+            self.wrap_desired = None;
+            return false;
+        };
         let font_size = editor_font_size();
-        let raw = self.raw_lines.clone();
-        let (wrapped_raw, raw_changed) = wrap_source(
-            raw.clone(),
-            self.wrapped_raw.take(),
-            width,
+        let key = WrapKey {
+            kind,
+            source: Rc::as_ptr(&source) as usize,
+            source_epoch: self.wrap_source_epoch,
+            columns: wrap_columns(window, width, &source),
             font_size,
-            window,
-        );
-        self.wrapped_raw = Some(wrapped_raw);
-        // The fallback is wrapped like Raw, so a wide lossy line stays legible
-        // without a horizontal scrollbar.
-        let binary_changed = if self.binary_as_text {
-            let text = self.binary_text_lines.clone();
-            let (wrapped, changed) = wrap_source(
-                text.clone(),
-                self.wrapped_binary_text.take(),
-                width,
-                font_size,
-                window,
-            );
-            self.wrapped_binary_text = Some(wrapped);
-            changed
-        } else {
-            self.wrapped_binary_text = None;
-            false
         };
-        let pretty_changed = match self.parsed_body() {
-            Some(parsed) => {
-                let pretty = parsed.pretty.clone();
-                let (wrapped_pretty, changed) = wrap_source(
-                    pretty.clone(),
-                    self.wrapped_pretty.take(),
-                    width,
-                    font_size,
-                    window,
-                );
-                self.wrapped_pretty = Some(wrapped_pretty);
-                changed
-            }
-            None => {
-                self.wrapped_pretty = None;
-                false
-            }
-        };
-        raw_changed || pretty_changed || binary_changed
+        self.wrap_desired = Some(key);
+        if self.wrap_cache_matches(kind, &key) || self.wrap_in_flight == Some(key) {
+            return false;
+        }
+        // One reflow at a time. When it finishes, the newest target starts on
+        // the next frame, so a resize never builds a full body per event.
+        if self.wrap_in_flight.is_some() {
+            return false;
+        }
+        let text = source.shared_text();
+        let columns = key.columns;
+        let generation = self.wrap_generation;
+        #[cfg(debug_assertions)]
+        {
+            self.wrap_jobs_started += 1;
+        }
+        self.wrap_in_flight = Some(key);
+        self.wrap_task = Some(cx.spawn(async move |this, cx| {
+            let lines = cx
+                .background_spawn(async move { CodeLines::from_shared_wrapped(text, columns) })
+                .await;
+            let _ = this.update(cx, |viewer, cx| {
+                viewer.install_wrap(generation, key, lines, cx);
+            });
+        }));
+        false
     }
 
-    /// The wrapped rows for `source` when the cache matches it, otherwise the
-    /// source's own rows. Wrapping disabled means the caches are empty.
+    /// Installs a background reflow only when it is still the current target
+    /// and generation; a stale result is dropped and the latest target starts
+    /// on the next frame.
+    fn install_wrap(
+        &mut self,
+        generation: u64,
+        key: WrapKey,
+        lines: CodeLines,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.wrap_generation {
+            return;
+        }
+        self.wrap_task = None;
+        self.wrap_in_flight = None;
+        if self.wrap_desired != Some(key) {
+            cx.notify();
+            return;
+        }
+        let wrapped = WrappedView {
+            source: key.source,
+            source_epoch: key.source_epoch,
+            font_size: key.font_size,
+            columns: key.columns,
+            lines: Rc::new(lines),
+        };
+        match key.kind {
+            WrapKind::Raw => self.wrapped_raw = Some(wrapped),
+            WrapKind::Pretty => self.wrapped_pretty = Some(wrapped),
+            WrapKind::BinaryText => self.wrapped_binary_text = Some(wrapped),
+        }
+        self.hscroll = None;
+        self.scroll_to_body_match();
+        cx.notify();
+    }
+
+    /// The wrapped rows for `source` when the cache was built from the current
+    /// text version, otherwise the source's own rows. The font size is
+    /// deliberately not part of the check: rows from the previous face stay
+    /// painted until the reflow for the new face installs.
     fn wrapped_lines(
         &self,
         cache: &Option<WrappedView>,
         source: &Rc<CodeLines>,
     ) -> Option<Rc<CodeLines>> {
         let wrapped = cache.as_ref()?;
-        (wrapped.source == Rc::as_ptr(source) as usize && wrapped.font_size == editor_font_size())
+        (wrapped.source == Rc::as_ptr(source) as usize
+            && wrapped.source_epoch == self.wrap_source_epoch)
             .then(|| wrapped.lines.clone())
     }
 
@@ -1352,6 +1575,79 @@ impl ResponseViewer {
     fn binary_display_lines(&self) -> Rc<CodeLines> {
         self.wrapped_lines(&self.wrapped_binary_text, &self.binary_text_lines)
             .unwrap_or_else(|| self.binary_text_lines.clone())
+    }
+
+    /// The flattened rows the active tree view paints. The row list is built
+    /// once per tree generation, expansion epoch, and search text; clearing a
+    /// search reuses the visible-row cache instead of flattening again.
+    fn tree_rows(&self) -> Option<Rc<Vec<VisibleRow>>> {
+        let ParsedState::Ready(parsed) = &self.parsed else {
+            return None;
+        };
+        {
+            let cache = self.tree_rows.borrow();
+            if let Some(cache) = cache.as_ref()
+                && cache.generation == self.tree_generation
+                && cache.epoch == self.expansion_epoch
+            {
+                if self.search.is_empty() {
+                    if let Some(rows) = &cache.visible {
+                        return Some(rows.clone());
+                    }
+                } else if let Some((query, rows)) = &cache.filtered
+                    && query == &self.search
+                {
+                    return Some(rows.clone());
+                }
+            }
+        }
+
+        #[cfg(debug_assertions)]
+        self.tree_flattens.set(self.tree_flattens.get() + 1);
+        let mut flattens = 0;
+        let rows = Rc::new(parsed.tree.filtered_rows_counted(
+            &self.search,
+            &self.expanded,
+            &mut flattens,
+        ));
+        let mut cache = self.tree_rows.borrow_mut();
+        let cache = cache.get_or_insert_with(TreeRowsCache::default);
+        if cache.generation != self.tree_generation || cache.epoch != self.expansion_epoch {
+            *cache = TreeRowsCache {
+                generation: self.tree_generation,
+                epoch: self.expansion_epoch,
+                ..TreeRowsCache::default()
+            };
+        }
+        if self.search.is_empty() {
+            cache.visible = Some(rows.clone());
+        } else {
+            cache.filtered = Some((self.search.clone(), rows.clone()));
+        }
+        Some(rows)
+    }
+
+    /// The header rows for the current response, built once and reused across
+    /// repaints. Selectors and copy text are part of the cached data.
+    fn header_rows(&self) -> Rc<Vec<HeaderRowPaint>> {
+        if let Some(cache) = self.header_rows.borrow().as_ref()
+            && cache.generation == self.response_generation
+        {
+            return cache.rows.clone();
+        }
+        #[cfg(debug_assertions)]
+        self.header_rows_built.set(self.header_rows_built.get() + 1);
+        let headers = self
+            .completed
+            .as_ref()
+            .map(|completed| completed.headers.as_slice())
+            .unwrap_or(&[]);
+        let rows = Rc::new(build_header_rows(headers));
+        *self.header_rows.borrow_mut() = Some(HeaderRowsCache {
+            generation: self.response_generation,
+            rows: rows.clone(),
+        });
+        rows
     }
 
     /// Presents a response assembled from parts whose preview is already
@@ -1514,6 +1810,7 @@ impl ResponseViewer {
         self.frames_task = None;
         if self.mode == ViewMode::Frames {
             self.scroll_frames_tail();
+            self.body_source_changed(cx);
         }
         cx.notify();
     }
@@ -1621,6 +1918,17 @@ impl ResponseViewer {
         self.wrapped_binary_text = None;
         self.find_open = false;
         self.expanded.clear();
+        self.tree_generation = self.tree_generation.wrapping_add(1);
+        self.expansion_epoch = self.expansion_epoch.wrapping_add(1);
+        *self.tree_rows.borrow_mut() = None;
+        self.cancel_wrap_reflow();
+        self.wrap_source_epoch = self.wrap_source_epoch.wrapping_add(1);
+        self.wrapped_raw = None;
+        self.wrapped_pretty = None;
+        self.body_generation = self.body_generation.wrapping_add(1);
+        self.body_query_generation = self.body_query_generation.wrapping_add(1);
+        self.body_scan_task = None;
+        *self.header_rows.borrow_mut() = None;
         self.cancel_parse();
         self.parsed = ParsedState::Unparsed;
         self.cancel_frames();
@@ -1645,7 +1953,7 @@ impl ResponseViewer {
             input.set_accent(accent, cx);
         });
         self.body_query.clear();
-        self.body_matches.clear();
+        self.body_matches = Arc::new(Vec::new());
         self.body_matches_truncated = false;
         self.body_current = None;
         self.body_search.update(cx, |input, cx| {
@@ -1874,7 +2182,15 @@ impl ResponseViewer {
                     formatted_limited: product.formatted_limited,
                     table: product.table.map(Rc::new),
                 }));
+                // A new tree instance and formatted text invalidate the rows
+                // and wrapped rows built from the previous parse.
+                self.tree_generation = self.tree_generation.wrapping_add(1);
+                self.expansion_epoch = self.expansion_epoch.wrapping_add(1);
+                *self.tree_rows.borrow_mut() = None;
+                self.cancel_wrap_reflow();
+                self.wrap_source_epoch = self.wrap_source_epoch.wrapping_add(1);
                 self.wrapped_pretty = None;
+                self.body_generation = self.body_generation.wrapping_add(1);
                 true
             }
             ParseOutcome::Failed => {
@@ -1937,6 +2253,11 @@ impl ResponseViewer {
             // to be a table. Raw is the neutral fallback; the notice explains.
             self.table_unavailable = true;
             self.mode = ViewMode::Raw;
+        }
+        if self.parsed_body().is_some() && self.mode == ViewMode::Pretty {
+            // The query survived the parse; scan the formatted text that is
+            // now the active source.
+            self.body_source_changed(cx);
         }
         cx.notify();
     }
@@ -2041,9 +2362,14 @@ impl ResponseViewer {
             return;
         }
         self.table_unavailable = false;
-        self.find_open = false;
         self.clear_body_selection();
-        self.clear_body_search(cx);
+        // Raw, Pretty, and Tree keep the body query: the same body is shown in
+        // another form, so its occurrences remain meaningful. A Table has no
+        // text to match, so it closes Find and drops the query as before.
+        if mode == ViewMode::Table {
+            self.find_open = false;
+            self.clear_body_search(cx);
+        }
         if self.mode == ViewMode::Tree && mode != ViewMode::Tree {
             self.clear_tree_search(cx);
         }
@@ -2056,13 +2382,13 @@ impl ResponseViewer {
             }
             self.mode = ViewMode::Raw;
             self.invalid_json = false;
-            cx.notify();
+            self.body_source_changed(cx);
             return;
         }
         if self.parsed_body().is_some() {
             self.mode = mode;
             self.invalid_json = false;
-            cx.notify();
+            self.body_source_changed(cx);
             return;
         }
         let large = self
@@ -2071,6 +2397,7 @@ impl ResponseViewer {
             .is_some_and(|completed| completed.preview.text.len() > FORMAT_DEFAULT_LIMIT);
         if large {
             self.start_parse(mode, cx);
+            self.schedule_body_scan(cx);
             return;
         }
         if !self.ensure_parsed() {
@@ -2078,12 +2405,20 @@ impl ResponseViewer {
             // why the requested view did not open.
             self.invalid_json = true;
             self.mode = ViewMode::Raw;
-            cx.notify();
+            self.body_source_changed(cx);
             return;
         }
         self.mode = mode;
         self.invalid_json = false;
-        cx.notify();
+        self.body_source_changed(cx);
+    }
+
+    /// Marks the active body source as changed and rescans it for the current
+    /// query. A view with no source (Tree, Table) keeps the query but presents
+    /// no matches until a text view returns.
+    fn body_source_changed(&mut self, cx: &mut Context<Self>) {
+        self.body_generation = self.body_generation.wrapping_add(1);
+        self.schedule_body_scan(cx);
     }
 
     fn set_search(&mut self, text: String, cx: &mut Context<Self>) {
@@ -2093,7 +2428,8 @@ impl ResponseViewer {
         }
     }
 
-    /// The display rows the active text view is showing.
+    /// The display rows the active text view is showing. Test-only.
+    #[cfg(test)]
     fn active_code_lines(&self) -> Option<Rc<CodeLines>> {
         match self.mode {
             ViewMode::Pretty => self
@@ -2138,12 +2474,7 @@ impl ResponseViewer {
                 .map(|_| (ScrollTarget::Frames, self.frames_scroll.clone())),
             // A filtered tree with no matches renders no list, so the handle's
             // stale metrics must not leave a bar floating over the notice.
-            (ViewMode::Tree, Some(parsed))
-                if !parsed
-                    .tree
-                    .filtered_rows(&self.search, &self.expanded)
-                    .is_empty() =>
-            {
+            (ViewMode::Tree, Some(_)) if self.tree_rows().is_some_and(|rows| !rows.is_empty()) => {
                 Some((ScrollTarget::Tree, self.tree_scroll.clone()))
             }
             (ViewMode::Tree, _) => None,
@@ -2736,14 +3067,14 @@ impl ResponseViewer {
         };
         if changed {
             self.clear_body_selection();
-            // Opening a frame rewrites its rows and moves every row after it,
-            // so the search has to find its matches again; the position stays
-            // on the same ordinal match rather than on a row that moved.
-            self.refresh_body_matches();
-            self.body_current = self.body_current.and_then(|current| {
-                (!self.body_matches.is_empty()).then(|| current.min(self.body_matches.len() - 1))
-            });
-            cx.notify();
+            // Opening a frame rewrites the completed rows and moves every row
+            // after it, so the search scans the new text; the install keeps the
+            // position on the same ordinal match rather than on a moved row.
+            if target == ScrollTarget::Frames {
+                self.body_source_changed(cx);
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -3020,19 +3351,99 @@ impl ResponseViewer {
             return;
         }
         self.body_query = text;
-        self.refresh_body_matches();
-        self.body_current = (!self.body_matches.is_empty()).then_some(0);
-        self.scroll_to_body_match();
+        self.body_current = None;
+        self.schedule_body_scan(cx);
+    }
+
+    /// The unwrapped source of the active body view. Search scans this so its
+    /// count does not depend on wrapping.
+    fn active_source_lines(&self) -> Option<Rc<CodeLines>> {
+        match self.mode {
+            ViewMode::Pretty => self.parsed_body().map(|parsed| parsed.pretty.clone()),
+            ViewMode::Raw => Some(self.raw_lines.clone()),
+            ViewMode::Frames => self.frames_lines(),
+            ViewMode::Tree | ViewMode::Table => None,
+        }
+    }
+
+    /// Starts a background scan of the active source for the current query.
+    /// The previous matches are dropped immediately: they described a source
+    /// or query the view no longer shows. Results from superseded scans are
+    /// discarded by the query and body generations.
+    fn schedule_body_scan(&mut self, cx: &mut Context<Self>) {
+        self.body_query_generation = self.body_query_generation.wrapping_add(1);
+        self.body_scan_task = None;
+        self.body_matches = Arc::new(Vec::new());
+        self.body_matches_truncated = false;
+        if self.body_query.is_empty() {
+            self.body_current = None;
+            cx.notify();
+            return;
+        }
+        // A binary body has no text to search, and Find is not offered.
+        if self
+            .completed
+            .as_ref()
+            .is_some_and(|completed| completed.preview.binary.is_some())
+        {
+            self.body_current = None;
+            cx.notify();
+            return;
+        }
+        let Some(lines) = self.active_source_lines() else {
+            // A view with no text (Tree, Table) keeps the query but presents no
+            // matches from another view.
+            cx.notify();
+            return;
+        };
+        let text = lines.shared_text();
+        let physical_lines = lines.physical_line_ranges();
+        let query = self.body_query.clone();
+        let query_generation = self.body_query_generation;
+        let body_generation = self.body_generation;
+        #[cfg(debug_assertions)]
+        {
+            self.body_scans_started = self.body_scans_started.wrapping_add(1);
+        }
+        self.body_scan_task = Some(cx.spawn(async move |this, cx| {
+            let matches = cx
+                .background_spawn(async move {
+                    scan_matches(&text, &physical_lines, &query, BODY_MATCH_LIMIT)
+                })
+                .await;
+            let _ = this.update(cx, |viewer, cx| {
+                viewer.install_body_matches(query_generation, body_generation, matches, cx);
+            });
+        }));
         cx.notify();
     }
 
-    fn refresh_body_matches(&mut self) {
-        let matches = self
-            .active_code_lines()
-            .map(|lines| lines.matching_instances(&self.body_query, BODY_MATCH_LIMIT))
-            .unwrap_or_default();
-        self.body_matches = matches.matches;
+    /// Installs a scan only while its query and source are still current.
+    fn install_body_matches(
+        &mut self,
+        query_generation: u64,
+        body_generation: u64,
+        matches: MatchInstances,
+        cx: &mut Context<Self>,
+    ) {
+        if query_generation != self.body_query_generation || body_generation != self.body_generation
+        {
+            return;
+        }
+        self.body_scan_task = None;
+        self.body_matches = Arc::new(matches.matches);
         self.body_matches_truncated = matches.truncated;
+        if self.body_matches.is_empty() {
+            self.body_current = None;
+        } else {
+            let current = self
+                .body_current
+                .unwrap_or(0)
+                .min(self.body_matches.len() - 1);
+            self.body_current = Some(current);
+            self.scroll_to_body_match();
+        }
+        cx.notify();
     }
 
     /// Moves the current match by `delta`, wrapping at both ends.
@@ -3052,8 +3463,20 @@ impl ResponseViewer {
             .and_then(|current| self.body_matches.get(current).copied())
     }
 
+    /// The display row currently showing the current match. The match is a
+    /// source offset, so it maps onto whichever rows the active view paints,
+    /// wrapped or not.
     fn current_body_row(&self) -> Option<usize> {
-        self.current_body_match().map(|current| current.row)
+        let matched = self.current_body_match()?;
+        let lines = match self.mode {
+            ViewMode::Pretty => self
+                .parsed_body()
+                .map(|parsed| self.pretty_display_lines(parsed)),
+            ViewMode::Raw => Some(self.raw_display_lines()),
+            ViewMode::Frames => self.frames_lines(),
+            ViewMode::Tree | ViewMode::Table => None,
+        }?;
+        lines.row_for_offset(matched.offset)
     }
 
     fn scroll_to_body_match(&self) {
@@ -3160,7 +3583,9 @@ impl ResponseViewer {
             return;
         }
         self.body_query.clear();
-        self.body_matches.clear();
+        self.body_query_generation = self.body_query_generation.wrapping_add(1);
+        self.body_scan_task = None;
+        self.body_matches = Arc::new(Vec::new());
         self.body_matches_truncated = false;
         self.body_current = None;
         self.body_search.update(cx, |input, cx| {
@@ -3175,8 +3600,8 @@ impl ResponseViewer {
             return None;
         }
         Some(CodeSearch {
-            query: Rc::from(self.body_query.as_str()),
-            current: self.current_body_match(),
+            matches: self.body_matches.clone(),
+            current: self.body_current,
             accent: theme::http_method(self.method),
         })
     }
@@ -3185,12 +3610,14 @@ impl ResponseViewer {
         if !self.expanded.remove(&id) {
             self.expanded.insert(id);
         }
+        self.expansion_epoch = self.expansion_epoch.wrapping_add(1);
     }
 
     fn expand_all(&mut self, cx: &mut Context<Self>) {
         if let Some(parsed) = self.parsed_body() {
             let ids = parsed.tree.container_ids();
             self.expanded.extend(ids);
+            self.expansion_epoch = self.expansion_epoch.wrapping_add(1);
             cx.notify();
         }
     }
@@ -3198,6 +3625,7 @@ impl ResponseViewer {
     fn collapse_all(&mut self, cx: &mut Context<Self>) {
         if !self.expanded.is_empty() {
             self.expanded.clear();
+            self.expansion_epoch = self.expansion_epoch.wrapping_add(1);
             cx.notify();
         }
     }
@@ -3386,6 +3814,9 @@ impl ResponseViewer {
         self.binary_as_text = true;
         self.binary_text_lines = Rc::new(CodeLines::new(text.as_str()));
         self.wrapped_binary_text = None;
+        self.cancel_wrap_reflow();
+        self.wrap_source_epoch = self.wrap_source_epoch.wrapping_add(1);
+        self.body_generation = self.body_generation.wrapping_add(1);
         self.hscroll = None;
         self.clear_body_selection();
         self.binary_text_scroll
@@ -3406,6 +3837,9 @@ impl ResponseViewer {
         self.binary_as_text = false;
         self.binary_text_lines = Rc::new(CodeLines::new(""));
         self.wrapped_binary_text = None;
+        self.cancel_wrap_reflow();
+        self.wrap_source_epoch = self.wrap_source_epoch.wrapping_add(1);
+        self.body_generation = self.body_generation.wrapping_add(1);
         self.hscroll = None;
         self.clear_body_selection();
         cx.notify();
@@ -4135,7 +4569,7 @@ fn copy_button(
     selector: String,
     element_id: (&'static str, usize),
     label: &'static str,
-    contents: String,
+    contents: SharedString,
     roles: theme::AccentRoles,
 ) -> AnyElement {
     let id_label: SharedString = label.into();
@@ -4155,7 +4589,7 @@ fn copy_button(
         .text_role(type_role::MICRO)
         .on_click(move |_, _, cx| {
             viewer.update(cx, |viewer, cx| {
-                viewer.copy(target, contents.clone(), cx);
+                viewer.copy(target, contents.to_string(), cx);
             });
         })
         .into_any_element()
@@ -4425,7 +4859,7 @@ fn tree_copy_control(
     selector: String,
     element_id: (&'static str, usize),
     glyph: &'static str,
-    contents: String,
+    contents: SharedString,
     copied: bool,
 ) -> AnyElement {
     let tooltip: &'static str = if matches!(target, CopyTarget::TreePath(_)) {
@@ -4442,7 +4876,9 @@ fn tree_copy_control(
         })
         .tooltip(move |_, cx| cx.new(|_| super::ui::TextTooltip::new(tooltip)).into())
         .on_click(move |_, _, cx| {
-            viewer.update(cx, |viewer, cx| viewer.copy(target, contents.clone(), cx));
+            viewer.update(cx, |viewer, cx| {
+                viewer.copy(target, contents.to_string(), cx)
+            });
         })
         .into_any_element()
 }
@@ -4563,13 +4999,12 @@ fn tree_row(
 /// The tree rows presented through one virtualized list. Only the rows near
 /// the viewport are built, so a fully expanded tree stays bounded.
 fn tree_view(
-    rows: Vec<VisibleRow>,
+    rows: Rc<Vec<VisibleRow>>,
     viewer: Entity<ResponseViewer>,
     copied: Option<CopyTarget>,
     scroll: UniformListScrollHandle,
     roles: theme::AccentRoles,
 ) -> AnyElement {
-    let rows = Rc::new(rows);
     let count = rows.len();
     let list = uniform_list("response-tree-list", count, move |range, _, _| {
         range
@@ -4723,7 +5158,7 @@ fn header_column_labels() -> AnyElement {
 /// clipped, which is safe.
 fn headers_view(
     window: &mut Window,
-    headers: &[(String, String)],
+    rows: &[HeaderRowPaint],
     wrap_width: Option<Pixels>,
     roles: theme::AccentRoles,
     copied: Option<CopyTarget>,
@@ -4755,7 +5190,7 @@ fn headers_view(
         )
     });
 
-    let body: AnyElement = if headers.is_empty() {
+    let body: AnyElement = if rows.is_empty() {
         scroller
             .child(
                 empty_state("response-headers-empty", EmptyStateScale::Table)
@@ -4779,14 +5214,13 @@ fn headers_view(
                     .rounded(radius::CONTROL)
                     .overflow_hidden()
                     .child(header_column_labels())
-                    .children(headers.iter().enumerate().map(|(index, (name, value))| {
-                        let row_selector = format!("response-header-row-{index}");
-                        let name_selector = format!("response-header-name-{index}");
-                        let value_selector = format!("response-header-value-{index}");
-                        let copy_selector = format!("response-header-copy-{index}");
+                    .children(rows.iter().enumerate().map(|(index, row)| {
+                        let row_selector = row.row_selector.clone();
+                        let name_selector = row.name_selector.clone();
+                        let value_selector = row.value_selector.clone();
+                        let copy_selector = row.copy_selector.clone();
                         let copied = copied == Some(CopyTarget::Header(index));
-                        let full = format!("{name}: {value}");
-                        let tooltip = full.clone();
+                        let tooltip = row.full.clone();
                         div()
                             .id(("response-header-row", index))
                             .debug_selector(move || row_selector.clone())
@@ -4797,7 +5231,7 @@ fn headers_view(
                             .px(space::S8)
                             .hover(move |style| style.bg(roles.hover_wash()))
                             .tooltip(move |_, cx| {
-                                let text = tooltip.clone();
+                                let text = tooltip.to_string();
                                 cx.new(|_| super::ui::TextTooltip::new(text)).into()
                             })
                             .child(
@@ -4812,7 +5246,7 @@ fn headers_view(
                                     .overflow_hidden()
                                     .text_role(type_role::CODE_COMPACT)
                                     .text_color(roles.ink_primary())
-                                    .child(ellipsize_cells(name, name_cells)),
+                                    .child(ellipsize_cells(&row.name, name_cells)),
                             )
                             .child(
                                 div()
@@ -4824,8 +5258,8 @@ fn headers_view(
                                     .text_role(type_role::CODE_COMPACT)
                                     .text_color(theme::text::secondary())
                                     .child(value_cells.map_or_else(
-                                        || value.clone(),
-                                        |cells| ellipsize_cells(value, cells),
+                                        || row.value.to_string(),
+                                        |cells| ellipsize_cells(&row.value, cells),
                                     )),
                             )
                             .child(copy_button(
@@ -4838,7 +5272,7 @@ fn headers_view(
                                 } else {
                                     i18n::t(Key::CommonCopy)
                                 },
-                                full,
+                                row.full.clone(),
                                 roles,
                             ))
                             .into_any_element()
@@ -5709,15 +6143,18 @@ impl ResponseViewer {
                     )
                     .into_any_element()
             }
-            ResponseSection::Headers => headers_view(
-                window,
-                &stream.headers,
-                self.wrap_width,
-                roles,
-                self.copied,
-                viewer.clone(),
-                &self.headers_scroll,
-            ),
+            ResponseSection::Headers => {
+                let rows = build_header_rows(&stream.headers);
+                headers_view(
+                    window,
+                    &rows,
+                    self.wrap_width,
+                    roles,
+                    self.copied,
+                    viewer.clone(),
+                    &self.headers_scroll,
+                )
+            }
             // The headers may set cookies, but the jar only reports them once
             // the response ends, so the tab explains the wait.
             ResponseSection::Cookies => cookies_waiting_view(),
@@ -5736,18 +6173,12 @@ impl Render for ResponseViewer {
                 .render_streaming(window, focused, cx)
                 .into_any_element();
         }
-        // Wrapped rows depend on the width measured by the previous frame. A
-        // re-split changes every display row, so the find matches are rebuilt
-        // against the new rows before anything is painted.
-        if self.refresh_wrap(window) {
+        // Wrapped rows depend on the width measured by the previous frame. The
+        // reflow runs in the background; the rows already painted stay until
+        // the latest target installs. Find matches are source offsets, so a
+        // wrap never changes their count or requires a rescan here.
+        if self.refresh_wrap(window, cx) {
             self.hscroll = None;
-            if !self.body_query.is_empty() {
-                self.refresh_body_matches();
-                self.body_current = self.body_current.and_then(|current| {
-                    (!self.body_matches.is_empty())
-                        .then(|| current.min(self.body_matches.len() - 1))
-                });
-            }
         }
         if self.completed.is_none() {
             return div().into_any_element();
@@ -6222,15 +6653,18 @@ impl ResponseViewer {
     ) -> AnyElement {
         match view.section {
             ResponseSection::Body => self.render_body_content(view, viewer, focused, cx),
-            ResponseSection::Headers => headers_view(
-                window,
-                &view.completed.headers,
-                self.wrap_width,
-                self.roles(),
-                self.copied,
-                viewer.clone(),
-                &self.headers_scroll,
-            ),
+            ResponseSection::Headers => {
+                let rows = self.header_rows();
+                headers_view(
+                    window,
+                    &rows,
+                    self.wrap_width,
+                    self.roles(),
+                    self.copied,
+                    viewer.clone(),
+                    &self.headers_scroll,
+                )
+            }
             ResponseSection::Cookies => cookies_view(
                 &view.completed.cookies,
                 &self.cookies,
@@ -6455,8 +6889,8 @@ impl ResponseViewer {
                 self.roles().ink_primary(),
                 Some(self.code_interaction(ScrollTarget::Pretty, viewer.clone(), focused)),
             ),
-            (ViewMode::Tree, Some(parsed)) => {
-                let rows = parsed.tree.filtered_rows(&self.search, &self.expanded);
+            (ViewMode::Tree, Some(_)) => {
+                let rows = self.tree_rows().expect("a ready tree has flattened rows");
                 if rows.is_empty() {
                     div()
                         .id("response-tree-no-matches")
@@ -6812,7 +7246,7 @@ mod tests {
                         .tree
                         .filtered_rows(&viewer.search, &viewer.expanded)
                         .into_iter()
-                        .map(|row| row.label)
+                        .map(|row| row.label.to_string())
                         .collect()
                 })
                 .unwrap_or_default()
@@ -6915,6 +7349,66 @@ mod tests {
             ResponseSection::Body
         );
         assert!(cx.debug_bounds("response-body").is_some());
+    }
+
+    /// Header rows, selectors, and copy text are built once per response and
+    /// shared across repaints; a new response builds its own.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn header_rows_are_built_once_per_response(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show_with_headers(
+            &viewer,
+            cx,
+            vec![("x-one".into(), "1".into()), ("x-two".into(), "2".into())],
+            b"ok",
+            false,
+        );
+        settle(cx);
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).header_rows_built.get()),
+            0,
+            "the body section does not build header rows"
+        );
+
+        click(cx, "response-tab-headers");
+        let built = cx.update(|_, app| viewer.read(app).header_rows_built.get());
+        assert!(built >= 1);
+        let first = cx.update(|_, app| viewer.read(app).header_rows());
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].name.as_ref(), "x-one");
+        assert_eq!(first[1].value.as_ref(), "2");
+
+        redraw(cx);
+        redraw(cx);
+        let again = cx.update(|_, app| viewer.read(app).header_rows());
+        assert!(
+            Rc::ptr_eq(&first, &again),
+            "a repaint reuses the built header rows"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).header_rows_built.get()),
+            built,
+            "a repaint builds no header rows"
+        );
+
+        show_with_headers(
+            &viewer,
+            cx,
+            vec![("x-three".into(), "3".into())],
+            b"ok",
+            false,
+        );
+        settle(cx);
+        let rebuilt = cx.update(|_, app| viewer.read(app).header_rows_built.get());
+        assert!(rebuilt > built, "a new response builds its header rows");
+        let fresh = cx.update(|_, app| viewer.read(app).header_rows());
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].name.as_ref(), "x-three");
+        assert!(
+            !Rc::ptr_eq(&first, &fresh),
+            "the previous response's rows are not reused"
+        );
     }
 
     #[gpui::test]
@@ -7873,6 +8367,138 @@ mod tests {
         assert!(cx.debug_bounds("response-expand-all").is_some());
     }
 
+    /// The flattened tree rows are built once per tree, expansion, and query
+    /// state and shared across repaints. Each input change rebuilds them, while
+    /// clearing a search reuses the visible rows it replaced.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn tree_rows_are_flattened_once_and_invalidated_by_their_inputs(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        // Exactly 2000 nodes: the root array plus its 1999 scalar items, the
+        // tree budget's full size.
+        let items: Vec<String> = (0..1_999).map(|index| index.to_string()).collect();
+        let body = format!("[{}]", items.join(","));
+        show(&viewer, cx, body.as_bytes(), false);
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).parsed_body().unwrap().tree.node_count()),
+            NODE_BUDGET
+        );
+        click(cx, "response-view-tree");
+        settle(cx);
+
+        let flattens = cx.update(|_, app| viewer.read(app).tree_flattens.get());
+        let visible = cx
+            .update(|_, app| viewer.read(app).tree_rows())
+            .expect("a ready tree has rows");
+        assert!(flattens > 0);
+        assert!(!visible.is_empty());
+
+        // A repaint shares the cached rows: no second flatten and no row text
+        // is rebuilt (the row strings are handles cloned from the nodes).
+        redraw(cx);
+        redraw(cx);
+        let again = cx
+            .update(|_, app| viewer.read(app).tree_rows())
+            .expect("a ready tree has rows");
+        assert!(
+            Rc::ptr_eq(&visible, &again),
+            "a repaint reuses the flattened row list"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).tree_flattens.get()),
+            flattens,
+            "a repaint performs no flatten"
+        );
+
+        // A new query rebuilds the filtered list exactly once.
+        cx.update(|_, app| {
+            viewer.update(app, |viewer, cx| {
+                viewer.set_search("1".to_owned(), cx);
+            });
+        });
+        redraw(cx);
+        let filtered = cx
+            .update(|_, app| viewer.read(app).tree_rows())
+            .expect("a ready tree has rows");
+        let after_search = cx.update(|_, app| viewer.read(app).tree_flattens.get());
+        assert_eq!(after_search, flattens + 1, "a new query flattens once");
+        assert!(
+            !Rc::ptr_eq(&visible, &filtered),
+            "the filtered rows are a different list"
+        );
+        assert!(
+            !filtered.is_empty() && filtered.len() < visible.len(),
+            "the search shows only the matching rows and their ancestors"
+        );
+
+        // Clearing the query returns the cached visible rows without a fresh
+        // flatten.
+        cx.update(|_, app| {
+            viewer.update(app, |viewer, cx| viewer.set_search(String::new(), cx));
+        });
+        redraw(cx);
+        let restored = cx
+            .update(|_, app| viewer.read(app).tree_rows())
+            .expect("a ready tree has rows");
+        assert!(
+            Rc::ptr_eq(&visible, &restored),
+            "clearing the search reuses the visible-row cache"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).tree_flattens.get()),
+            after_search,
+            "clearing the search performs no flatten"
+        );
+
+        // An expansion change invalidates the cached rows.
+        let root = cx.update(|_, app| {
+            let viewer = viewer.read(app);
+            viewer
+                .parsed_body()
+                .expect("the tree is ready")
+                .tree
+                .container_ids()[0]
+        });
+        cx.update(|_, app| {
+            viewer.update(app, |viewer, cx| {
+                viewer.toggle_node(root);
+                cx.notify();
+            });
+        });
+        redraw(cx);
+        let collapsed = cx
+            .update(|_, app| viewer.read(app).tree_rows())
+            .expect("a ready tree has rows");
+        let after_toggle = cx.update(|_, app| viewer.read(app).tree_flattens.get());
+        assert_eq!(
+            after_toggle,
+            after_search + 1,
+            "an expansion change flattens once"
+        );
+        assert!(collapsed.len() < visible.len());
+
+        // A freshly installed parse replaces the rows the old tree produced.
+        let outcome = parse_preview(Arc::from(r#"{"fresh":[1,2,3]}"#));
+        cx.update(|_, app| {
+            viewer.update(app, |viewer, _| {
+                viewer.store_outcome(outcome);
+            });
+        });
+        redraw(cx);
+        let reparsed = cx
+            .update(|_, app| viewer.read(app).tree_rows())
+            .expect("the new tree has rows");
+        assert!(
+            !Rc::ptr_eq(&collapsed, &reparsed),
+            "a new parse discards rows flattened from the old tree"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).tree_flattens.get()),
+            after_toggle + 1,
+            "a new parse flattens once"
+        );
+    }
+
     #[gpui::test]
     async fn tree_rows_copy_values_and_paths(cx: &mut TestAppContext) {
         let (viewer, cx) = viewer_window(cx);
@@ -7943,6 +8569,9 @@ mod tests {
                 viewer.set_body_query(query.to_owned(), cx)
             });
         });
+        // The scan runs on the background executor; let its result install
+        // before the test reads the label or paints the count.
+        cx.run_until_parked();
         redraw(cx);
     }
 
@@ -8147,7 +8776,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn body_search_finds_formatted_rows_and_clears_on_a_view_switch(cx: &mut TestAppContext) {
+    async fn body_search_keeps_its_query_across_a_tree_visit(cx: &mut TestAppContext) {
         let (viewer, cx) = viewer_window(cx);
         show(&viewer, cx, br#"{"name":"posthaste"}"#, false);
         assert_eq!(
@@ -8160,22 +8789,111 @@ mod tests {
         set_body_query(&viewer, cx, "posthaste");
         assert_eq!(body_label(&viewer, cx), "1 of 1");
 
-        // Tree has its own find field, so switching clears the body query and
-        // closes the body find.
+        // Tree shows its own find field, while the body query survives for the
+        // text views. Matches from the text view are never presented there.
         click(cx, "response-view-tree");
         assert_eq!(
             cx.update(|_, app| viewer.read(app).body_query_text().to_owned()),
-            ""
+            "posthaste",
+            "the query outlives the view switch"
         );
         assert!(
-            !cx.update(|_, app| viewer.read(app).find_open),
-            "the body find closes with the view"
+            cx.update(|_, app| viewer.read(app).find_open),
+            "find stays open across Raw, Pretty, and Tree"
         );
-        assert!(cx.debug_bounds("response-tree-search").is_none());
+        assert!(
+            cx.debug_bounds("response-tree-search").is_some(),
+            "the tree field takes the bar"
+        );
+        assert_eq!(body_label(&viewer, cx), "No matches");
 
-        // The same Ctrl+F summons the tree's own field.
+        // Returning re-runs the scan against the same formatted source.
+        click(cx, "response-view-pretty");
+        assert_eq!(body_label(&viewer, cx), "1 of 1");
+        assert!(cx.debug_bounds("response-body-search").is_some());
+    }
+
+    /// Body find never scans on the frame path: each query starts one
+    /// background scan, a frame paints before any result arrives, and only the
+    /// latest query installs.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn body_find_scans_in_background_and_only_the_final_query_installs(
+        cx: &mut TestAppContext,
+    ) {
+        let (viewer, cx) = viewer_window(cx);
+        show(&viewer, cx, b"alpha\nbeta\nALPHA\ngamma", false);
         open_find(&viewer, cx);
-        assert!(cx.debug_bounds("response-tree-search").is_some());
+        let before = cx.update(|_, app| viewer.read(app).body_scans_started);
+        assert_eq!(before, 0, "an empty query starts no scan");
+
+        cx.update(|_, app| {
+            viewer.update(app, |viewer, cx| {
+                viewer.set_body_query("alpha".to_owned(), cx);
+                viewer.set_body_query("beta".to_owned(), cx);
+            });
+        });
+        // The frame paints immediately with the previous matches dropped and
+        // no new result yet.
+        redraw(cx);
+        assert_eq!(body_label(&viewer, cx), "No matches");
+        assert_eq!(body_current(&viewer, cx), None);
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).body_scans_started),
+            before + 2,
+            "each query starts exactly one scan"
+        );
+
+        cx.run_until_parked();
+        redraw(cx);
+        assert_eq!(
+            body_label(&viewer, cx),
+            "1 of 1",
+            "only the final query's matches install"
+        );
+        assert_eq!(body_current(&viewer, cx), Some(0));
+
+        redraw(cx);
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).body_scans_started),
+            before + 2,
+            "a repaint starts no scan"
+        );
+    }
+
+    /// A binary body has no text to search, so Find stays hidden and no scan
+    /// starts even when the shortcut arrives.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn a_binary_body_offers_no_find_and_starts_no_scan(cx: &mut TestAppContext) {
+        let (viewer, cx) = viewer_window(cx);
+        show_with_headers(
+            &viewer,
+            cx,
+            png_headers(),
+            &[0x89, b'P', b'N', b'G', 0, 1, 2, 3],
+            false,
+        );
+        settle(cx);
+        let before = cx.update(|_, app| viewer.read(app).body_scans_started);
+
+        open_find(&viewer, cx);
+        assert!(
+            !cx.update(|_, app| viewer.read(app).find_open),
+            "a binary body ignores Ctrl+F"
+        );
+        assert!(cx.debug_bounds("response-body-search").is_none());
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).body_scans_started),
+            before,
+            "opening Find on a binary body starts no scan"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).body_query_text().to_owned()),
+            "",
+            "no query is recorded for a body that cannot be searched"
+        );
     }
 
     #[gpui::test]
@@ -8406,7 +9124,13 @@ mod tests {
     /// caches them in a deferred update. The scrollbar therefore needs one
     /// follow-up frame; the second draw is that frame.
     fn settle(cx: &mut VisualTestContext) {
+        // Let any spawned work (parse, frames, wrap reflow, find scan) install,
+        // then draw twice so the second frame paints the result and its scroll
+        // metrics.
         redraw(cx);
+        cx.run_until_parked();
+        redraw(cx);
+        cx.run_until_parked();
         redraw(cx);
     }
 
@@ -9271,7 +9995,10 @@ mod tests {
 
         let name = row("name", &rows);
         assert_eq!(name.path, "$.name");
-        assert_eq!(name.value.as_deref(), Some("posthaste"));
+        assert_eq!(
+            name.value.as_ref().map(ToString::to_string).as_deref(),
+            Some("posthaste")
+        );
 
         assert_eq!(row("content-type", &rows).path, r#"$["content-type"]"#);
         assert_eq!(row("say \"hi\"", &rows).path, r#"$["say \"hi\""]"#);
@@ -9287,7 +10014,10 @@ mod tests {
         let rows = tree.visible_rows(&expanded);
         let id = row("id", &rows);
         assert_eq!(id.path, "$.list[0].id");
-        assert_eq!(id.value.as_deref(), Some("7"));
+        assert_eq!(
+            id.value.as_ref().map(ToString::to_string).as_deref(),
+            Some("7")
+        );
     }
 
     #[test]
@@ -10646,15 +11376,152 @@ mod tests {
 
         let previous = editor_font_size();
         crate::metrics::set_editor_font_size(13);
-        redraw(cx);
+        settle(cx);
         let small = display_rows(&viewer, cx).row_count();
         crate::metrics::set_editor_font_size(16);
-        redraw(cx);
+        settle(cx);
         let larger = display_rows(&viewer, cx).row_count();
         crate::metrics::set_editor_font_size(previous);
         assert!(
             larger > small,
             "a larger code font fits fewer columns and reflows the wrapped rows"
+        );
+    }
+
+    /// Repeated resize targets coalesce into one reflow for the target that
+    /// was current when the job started plus one for the latest target that
+    /// arrived meanwhile. The rows already installed stay painted until the
+    /// latest target replaces them, and source positions are untouched.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn resizing_coalesces_reflows_and_keeps_the_previous_rows_painted(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::test_globals::InterfaceGuard::take();
+        let (viewer, cx) = viewer_window(cx);
+        cx.simulate_resize(Size::new(px(900.), px(700.)));
+        settle(cx);
+        let body = format!("alpha\n{}\nomega", "x".repeat(3_000));
+        show(&viewer, cx, body.as_bytes(), false);
+        settle(cx);
+        set_wrap(&viewer, cx, true);
+        settle(cx);
+
+        let installed = cx.update(|_, app| viewer.read(app).raw_display_lines());
+        let jobs = cx.update(|_, app| viewer.read(app).wrap_jobs_started);
+        assert!(jobs >= 1, "turning wrap on reflows the body");
+        assert!(
+            cx.update(|_, app| viewer.read(app).wrap_in_flight.is_none()),
+            "the initial reflow settled"
+        );
+
+        // A selection and its caret anchor are source offsets: a reflow must
+        // not move them.
+        let selection = BodySelection {
+            target: ScrollTarget::Raw,
+            range: 3..9,
+        };
+        cx.update(|_, app| {
+            viewer.update(app, |viewer, _| {
+                viewer.selection = Some(selection.clone());
+                viewer.selection_anchor = Some((ScrollTarget::Raw, 3));
+            });
+        });
+
+        // Three resize targets arrive before the executor runs. The first
+        // starts one job; the newer ones wait and replace the desired target.
+        let expected_latest = cx.update(|window, app| {
+            viewer.update(app, |viewer, cx| {
+                viewer.wrap_width = Some(px(840.));
+                viewer.refresh_wrap(window, cx);
+                viewer.wrap_width = Some(px(760.));
+                viewer.refresh_wrap(window, cx);
+                viewer.wrap_width = Some(px(680.));
+                viewer.refresh_wrap(window, cx);
+                let source = viewer.raw_lines.clone();
+                wrap_columns(window, px(680.), &source)
+            })
+        });
+        let (current_jobs, in_flight, desired) = cx.update(|_, app| {
+            let viewer = viewer.read(app);
+            (
+                viewer.wrap_jobs_started,
+                viewer.wrap_in_flight.map(|key| key.columns),
+                viewer.wrap_desired.map(|key| key.columns),
+            )
+        });
+        assert_eq!(
+            current_jobs,
+            jobs + 1,
+            "the queued resize targets start no extra full-body reflow"
+        );
+        assert!(in_flight.is_some(), "one reflow is in flight");
+        assert_eq!(desired, Some(expected_latest), "the latest target wins");
+        assert_ne!(in_flight, desired, "the running job targets another width");
+        assert!(
+            Rc::ptr_eq(
+                &installed,
+                &cx.update(|_, app| viewer.read(app).raw_display_lines())
+            ),
+            "the previous wrapped rows stay painted while the latest prepares"
+        );
+
+        // The in-flight result is stale: it is discarded, and the latest
+        // target starts on the next frame.
+        cx.run_until_parked();
+        assert!(
+            Rc::ptr_eq(
+                &installed,
+                &cx.update(|_, app| viewer.read(app).raw_display_lines())
+            ),
+            "a stale result never replaces the painted rows"
+        );
+        cx.update(|window, app| {
+            viewer.update(app, |viewer, cx| {
+                viewer.wrap_width = Some(px(680.));
+                viewer.refresh_wrap(window, cx);
+            });
+        });
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).wrap_jobs_started),
+            jobs + 2,
+            "the latest target starts exactly one more reflow"
+        );
+        cx.run_until_parked();
+
+        let settled = cx.update(|_, app| viewer.read(app).raw_display_lines());
+        assert!(
+            !Rc::ptr_eq(&installed, &settled),
+            "the latest reflow installs new rows"
+        );
+        assert_eq!(settled.text(), body, "the content is unchanged");
+        assert!(
+            settled.row_count() > installed.row_count(),
+            "the narrower target splits the long line further"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).wrapped_raw.as_ref().unwrap().columns),
+            expected_latest,
+            "the installed rows were split for the latest target"
+        );
+        for index in 0..settled.row_count() {
+            let width =
+                super::super::text_width::display_width(&settled.text()[settled.row_range(index)]);
+            assert!(
+                width <= expected_latest,
+                "row {index} fits the target width: {width} > {expected_latest}"
+            );
+        }
+
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).selection.clone()),
+            Some(selection),
+            "the selection keeps its source bytes"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).selection_anchor),
+            Some((ScrollTarget::Raw, 3)),
+            "the caret anchor keeps its source byte"
         );
     }
 
@@ -10685,6 +11552,130 @@ mod tests {
         assert!(
             cx.update(|_, app| viewer.read(app).hscroll.is_none()),
             "the Pretty view shows no horizontal overflow"
+        );
+    }
+
+    /// Find matches are source offsets, so wrapping changes which display row
+    /// paints a match but not the count, and navigation keeps scrolling to the
+    /// row that now holds it.
+    #[gpui::test]
+    async fn wrap_keeps_match_counts_and_maps_them_onto_the_new_rows(cx: &mut TestAppContext) {
+        let _guard = crate::test_globals::InterfaceGuard::take();
+        let (viewer, cx) = viewer_window(cx);
+        cx.simulate_resize(Size::new(px(720.), px(650.)));
+        settle(cx);
+        let long = format!("{}needle{}", "x".repeat(700), "y".repeat(50));
+        let body = format!("needle first\n{long}\nomega");
+        show(&viewer, cx, body.as_bytes(), false);
+        settle(cx);
+        open_find(&viewer, cx);
+
+        set_body_query(&viewer, cx, "needle");
+        assert_eq!(body_label(&viewer, cx), "1 of 2");
+        let unwrapped = display_rows(&viewer, cx);
+        let first_offset = cx
+            .update(|_, app| viewer.read(app).current_body_match().unwrap())
+            .offset;
+        assert_eq!(first_offset, 0);
+        let second_offset = cx.update(|_, app| {
+            let viewer = viewer.read(app);
+            viewer.body_matches.get(1).copied()
+        });
+        let second_offset = second_offset
+            .expect("the long line holds the second match")
+            .offset;
+        assert_eq!(
+            current_row(&viewer, cx),
+            unwrapped.row_for_offset(first_offset)
+        );
+        advance_body(&viewer, cx, 1);
+        assert_eq!(body_label(&viewer, cx), "2 of 2");
+        let unwrapped_second_row = current_row(&viewer, cx).expect("the second match has a row");
+        assert_eq!(
+            Some(unwrapped_second_row),
+            unwrapped.row_for_offset(second_offset)
+        );
+
+        set_wrap(&viewer, cx, true);
+        assert_eq!(
+            body_label(&viewer, cx),
+            "2 of 2",
+            "wrapping changes no match count"
+        );
+        let wrapped = display_rows(&viewer, cx);
+        assert!(wrapped.row_count() > unwrapped.row_count());
+        let wrapped_second_row = current_row(&viewer, cx).expect("the second match has a row");
+        assert_eq!(
+            Some(wrapped_second_row),
+            wrapped.row_for_offset(second_offset),
+            "the match maps onto the wrapped display row"
+        );
+        assert!(
+            wrapped_second_row > unwrapped_second_row,
+            "the narrower rows push the match down"
+        );
+
+        // Enter wraps to the first match; Shift+Enter returns to the second.
+        advance_body(&viewer, cx, 1);
+        assert_eq!(body_label(&viewer, cx), "1 of 2");
+        assert_eq!(
+            current_row(&viewer, cx),
+            wrapped.row_for_offset(first_offset)
+        );
+        advance_body(&viewer, cx, -1);
+        assert_eq!(body_label(&viewer, cx), "2 of 2");
+        assert_eq!(
+            current_row(&viewer, cx),
+            Some(wrapped_second_row),
+            "navigating back scrolls to the same mapped row"
+        );
+    }
+
+    /// Wrap mode changes only where rows break: the text, every physical
+    /// line's number, and the gutter geometry match the unwrapped view.
+    #[gpui::test]
+    async fn wrap_mode_paints_the_same_text_numbers_and_gutter(cx: &mut TestAppContext) {
+        let _guard = crate::test_globals::InterfaceGuard::take();
+        let (viewer, cx) = viewer_window(cx);
+        cx.simulate_resize(Size::new(px(640.), px(600.)));
+        settle(cx);
+        let body = format!("alpha\n{}\nomega\n{}", "x".repeat(900), "y".repeat(300));
+        show(&viewer, cx, body.as_bytes(), false);
+        settle(cx);
+        let raw = display_rows(&viewer, cx);
+        assert_eq!(raw.text(), body);
+        let numbered = |lines: &CodeLines| -> Vec<usize> {
+            (0..lines.row_count())
+                .filter_map(|row| lines.row_line(row))
+                .collect()
+        };
+        let raw_numbers = numbered(&raw);
+
+        set_wrap(&viewer, cx, true);
+        let wrapped = display_rows(&viewer, cx);
+        assert_eq!(
+            wrapped.text(),
+            body,
+            "wrapping copies no text and changes no content"
+        );
+        assert_eq!(
+            numbered(&wrapped),
+            raw_numbers,
+            "every physical line keeps its number in the wrapped view"
+        );
+        assert!(wrapped.row_count() > raw.row_count());
+
+        let (raw_gutter, wrapped_gutter) = cx.update(|window, app| {
+            viewer.update(app, |viewer, _| {
+                (
+                    viewer.raw_lines.gutter_width(window),
+                    wrapped.gutter_width(window),
+                )
+            })
+        });
+        assert_eq!(
+            raw_gutter, wrapped_gutter,
+            "the same physical lines reserve the same gutter"
         );
     }
 
@@ -11588,6 +12579,171 @@ mod tests {
             after_append,
             "clearing the stream advances the generation"
         );
+    }
+
+    /// The gutter width is measured once per line count and code font, then
+    /// reused by every repaint and every row in the list.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn gutter_geometry_is_measured_once_and_reused(cx: &mut TestAppContext) {
+        let _guard = crate::test_globals::InterfaceGuard::take();
+        let (viewer, cx) = viewer_window(cx);
+        cx.simulate_resize(Size::new(px(700.), px(600.)));
+        settle(cx);
+        show(&viewer, cx, b"alpha\nbeta\ngamma", false);
+        settle(cx);
+
+        let measures = cx.update(|_, app| viewer.read(app).raw_lines.gutter_measures());
+        assert_eq!(measures, 1, "one paint measures the gutter once");
+        let painted = cx.update(|window, app| {
+            viewer.update(app, |viewer, _| viewer.raw_lines.gutter_width(window))
+        });
+        let direct = cx.update(|window, app| {
+            viewer.update(app, |_viewer, _| {
+                super::super::code_lines::gutter_width(window, 3)
+            })
+        });
+        assert_eq!(painted, direct, "the painted gutter matches its geometry");
+
+        redraw(cx);
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).raw_lines.gutter_measures()),
+            measures,
+            "a repaint reuses the measured gutter"
+        );
+
+        // A font change remeasures exactly once for the new face.
+        let previous = editor_font_size();
+        crate::metrics::set_editor_font_size(if previous == 13 { 16 } else { 13 });
+        settle(cx);
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).raw_lines.gutter_measures()),
+            measures + 1,
+            "a font change measures the gutter once"
+        );
+        crate::metrics::set_editor_font_size(previous);
+        settle(cx);
+    }
+
+    /// The token kinds are cached independently of the palette, so switching
+    /// theme repaints with new colors without re-tokenizing or rebuilding rows.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn a_theme_change_repaints_without_retokenizing(cx: &mut TestAppContext) {
+        let _guard = crate::test_globals::InterfaceGuard::take();
+        let previous_mode = theme::mode();
+        let (viewer, cx) = viewer_window(cx);
+        show(
+            &viewer,
+            cx,
+            br#"{"name":"posthaste","list":[1,2,3],"ok":true}"#,
+            false,
+        );
+        settle(cx);
+        let (views, tokenizations) = cx.update(|_, app| {
+            let viewer = viewer.read(app);
+            let pretty = &viewer.parsed_body().expect("small JSON is parsed").pretty;
+            (pretty.row_views_built(), pretty.row_tokenizations())
+        });
+        assert!(
+            views > 0 && tokenizations > 0,
+            "the Pretty rows are painted"
+        );
+
+        redraw(cx);
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| {
+                let viewer = viewer.read(app);
+                let pretty = &viewer.parsed_body().unwrap().pretty;
+                (pretty.row_views_built(), pretty.row_tokenizations())
+            }),
+            (views, tokenizations),
+            "a repaint reuses the row views and token kinds"
+        );
+
+        let next_mode = match previous_mode {
+            theme::Mode::Dark => theme::Mode::Light,
+            _ => theme::Mode::Dark,
+        };
+        let before = theme::json_string();
+        theme::set_mode(next_mode);
+        assert_ne!(
+            before,
+            theme::json_string(),
+            "the switch changes the syntax palette"
+        );
+        settle(cx);
+        assert_eq!(
+            cx.update(|_, app| {
+                let viewer = viewer.read(app);
+                let pretty = &viewer.parsed_body().unwrap().pretty;
+                (pretty.row_views_built(), pretty.row_tokenizations())
+            }),
+            (views, tokenizations),
+            "a theme change recolors at paint without re-tokenizing"
+        );
+        theme::set_mode(previous_mode);
+        settle(cx);
+    }
+
+    /// Language changes only the labels painted from `i18n`; the cached data
+    /// rows (tree rows and header cells) stay exactly as they were.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn a_language_change_repaints_labels_without_rebuilding_cached_data(
+        cx: &mut TestAppContext,
+    ) {
+        let _guard = crate::test_globals::InterfaceGuard::take();
+        let (viewer, cx) = viewer_window(cx);
+        show_with_headers(
+            &viewer,
+            cx,
+            vec![("x-one".into(), "1".into())],
+            br#"{"outer":{"inner":1}}"#,
+            false,
+        );
+        settle(cx);
+        click(cx, "response-view-tree");
+        settle(cx);
+        let tree = cx
+            .update(|_, app| viewer.read(app).tree_rows())
+            .expect("tree rows");
+        let flattens = cx.update(|_, app| viewer.read(app).tree_flattens.get());
+        click(cx, "response-tab-headers");
+        settle(cx);
+        let headers = cx.update(|_, app| viewer.read(app).header_rows());
+        let built = cx.update(|_, app| viewer.read(app).header_rows_built.get());
+        let english = i18n::t(Key::TabResponseHeaders).to_owned();
+
+        i18n::set_language(crate::i18n::Lang::Chinese);
+        redraw(cx);
+        redraw(cx);
+        assert_ne!(
+            english,
+            i18n::t(Key::TabResponseHeaders),
+            "the painted labels follow the language"
+        );
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).tree_flattens.get()),
+            flattens,
+            "the tree rows are not rebuilt for a language change"
+        );
+        assert!(Rc::ptr_eq(
+            &tree,
+            &cx.update(|_, app| viewer.read(app).tree_rows())
+                .expect("tree rows")
+        ));
+        assert_eq!(
+            cx.update(|_, app| viewer.read(app).header_rows_built.get()),
+            built,
+            "the header cells are not rebuilt for a language change"
+        );
+        assert!(Rc::ptr_eq(
+            &headers,
+            &cx.update(|_, app| viewer.read(app).header_rows())
+        ));
     }
 
     /// Right-presses a window point and paints the result.

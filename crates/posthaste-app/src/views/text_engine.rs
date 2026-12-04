@@ -20,7 +20,7 @@ use gpui::SharedString;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::views::text_history::{self, EditEntry, EditKind, Replay, Selection, TextHistory};
-use crate::views::text_input::variable_assist::VariableAssist;
+use crate::views::text_input::variable_assist::{MissingSpan, VariableAssist};
 
 /// How long after an IME commit a following Enter still belongs to the
 /// composition that committed it.
@@ -193,20 +193,44 @@ impl TextEngine {
 
     /// The complete placeholder covering `offset`, resolved or unresolved.
     pub(crate) fn placeholder_at(&self, offset: usize) -> Option<(String, Range<usize>)> {
-        let spans = self.assist.placeholder_spans(&self.content);
-        if let Some(range) = spans.resolved.iter().find(|range| range.contains(&offset)) {
-            let name = self
-                .content
-                .get(range.start + 2..range.end.saturating_sub(2))?
-                .trim()
-                .to_owned();
-            return Some((name, range.clone()));
-        }
-        spans
-            .missing
-            .into_iter()
-            .find(|span| span.range.contains(&offset))
-            .map(|span| (span.name, span.range))
+        self.assist.with_placeholder_spans(
+            &self.content,
+            self.generation,
+            self.last_delta(),
+            |spans| {
+                if let Some(range) = spans.resolved.iter().find(|range| range.contains(&offset)) {
+                    let name = self
+                        .content
+                        .get(range.start + 2..range.end.saturating_sub(2))?
+                        .trim()
+                        .to_owned();
+                    return Some((name, range.clone()));
+                }
+                spans
+                    .missing
+                    .iter()
+                    .find(|span| span.range.contains(&offset))
+                    .map(|span| (span.name.clone(), span.range.clone()))
+            },
+        )
+    }
+
+    /// The *marked* placeholder covering `offset`. Only a marked span opens the
+    /// assignment card on click; a resolved placeholder is ordinary text, so a
+    /// press inside it places the caret like any other.
+    pub(crate) fn marked_placeholder_at(&self, offset: usize) -> Option<MissingSpan> {
+        self.assist.with_placeholder_spans(
+            &self.content,
+            self.generation,
+            self.last_delta(),
+            |spans| {
+                spans
+                    .missing
+                    .iter()
+                    .find(|span| span.range.contains(&offset))
+                    .cloned()
+            },
+        )
     }
 
     /// Commits the open composition text as one step.
@@ -1198,5 +1222,35 @@ mod tests {
         assert_eq!(engine.generation(), generation);
         engine.replace_text_in_range(Some(0..4), "diff", EditKind::Insert, now());
         assert_ne!(engine.generation(), generation);
+    }
+
+    #[test]
+    fn placeholder_at_reuses_one_span_scan_and_reports_the_same_span() {
+        use posthaste_core::variables::VariableCatalog;
+
+        let mut engine = engine("{{host}} and {{missing}}", TextMode::SingleLine);
+        engine.assist.set_catalog(VariableCatalog::from_scopes(
+            &[("host".to_owned(), "dev".to_owned())].into(),
+            None,
+        ));
+
+        // The first pointer lookup scans once...
+        assert_eq!(engine.placeholder_at(3), Some(("host".to_owned(), 0..8)));
+        assert_eq!(engine.assist.span_scans(), 1);
+        // ...and moves within the same unchanged content reuse it, reporting
+        // the same resolved name and the same range for a missing one.
+        assert_eq!(engine.placeholder_at(6), Some(("host".to_owned(), 0..8)));
+        assert_eq!(
+            engine.placeholder_at(17),
+            Some(("missing".to_owned(), 13..24))
+        );
+        assert_eq!(engine.assist.span_scans(), 1);
+
+        // Editing the text advances the revision; the edit's delta splices the
+        // cached spans, so the lookup still reuses the one scan.
+        engine.move_to(engine.content().len());
+        engine.insert("!", EditKind::Insert, now());
+        assert_eq!(engine.placeholder_at(3), Some(("host".to_owned(), 0..8)));
+        assert_eq!(engine.assist.span_scans(), 1);
     }
 }

@@ -115,20 +115,6 @@ pub fn render_head(
             .child(message)
     });
 
-    let variable_error = app.variable_error().map(|message| {
-        div()
-            .debug_selector(|| "request-variable-error".to_owned())
-            .p_2()
-            .rounded(radius::CONTROL)
-            .bg(theme::status::danger_subtle())
-            .border_1()
-            .border_color(theme::status::danger())
-            .text_role(type_role::META)
-            .text_color(theme::status::danger())
-            .child(message.to_owned())
-            .into_any_element()
-    });
-
     div()
         .key_context("RequestPane")
         .on_action(move |_: &SendRequest, _, cx| {
@@ -168,8 +154,7 @@ pub fn render_head(
                     state_for_click,
                     shell,
                 ))
-                .children(url_error)
-                .children(variable_error),
+                .children(url_error),
         )
 }
 

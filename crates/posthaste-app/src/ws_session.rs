@@ -10,6 +10,11 @@
 //! socket stays open. Frame totals keep counting after the cap so the history
 //! entry still describes the whole session.
 
+#[cfg(test)]
+use std::cell::Ref;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -40,11 +45,13 @@ pub struct FrameRow {
     /// when it appends the row.
     pub at_ms: u64,
     /// The bounded display text, prepared once when the frame is recorded so a
-    /// repaint never converts the payload again.
-    pub text: String,
-    /// The collapsed row's one-line summary, also prepared once. Empty when
-    /// the payload is empty; the pane supplies its localized placeholder.
-    pub preview: String,
+    /// repaint never converts the payload again. Shared so a repaint hands the
+    /// same text to the pane instead of copying it.
+    pub text: Arc<str>,
+    /// The collapsed row's one-line summary, also prepared once and shared.
+    /// Empty when the payload is empty; the pane supplies its localized
+    /// placeholder.
+    pub preview: Arc<str>,
 }
 
 impl FrameRow {
@@ -66,8 +73,8 @@ impl FrameRow {
             size,
             truncated,
             at_ms,
-            text,
-            preview,
+            text: Arc::from(text),
+            preview: Arc::from(preview),
         }
     }
 }
@@ -113,17 +120,65 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
+/// A shared handle to the transcript's append-only row buffer.
+///
+/// The session appends rows through it and the pane reads them by index, so
+/// neither side copies the buffer or the rows already in it. The buffer lives
+/// on the UI thread; a row itself stays `Send` for the transport task.
+#[derive(Debug, Clone, Default)]
+pub struct WsRows {
+    rows: Rc<RefCell<Vec<Rc<FrameRow>>>>,
+}
+
+impl WsRows {
+    pub fn len(&self) -> usize {
+        self.rows.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.borrow().is_empty()
+    }
+
+    /// The row at `index` as a shared handle, so a render borrows the buffer
+    /// only long enough to clone the handle.
+    pub fn get(&self, index: usize) -> Option<Rc<FrameRow>> {
+        self.rows.borrow().get(index).cloned()
+    }
+
+    #[cfg(test)]
+    fn slice(&self) -> Ref<'_, [Rc<FrameRow>]> {
+        Ref::map(self.rows.borrow(), Vec::as_slice)
+    }
+
+    fn push(&self, row: FrameRow) {
+        self.rows.borrow_mut().push(Rc::new(row));
+    }
+
+    fn clear(&self) {
+        self.rows.borrow_mut().clear();
+    }
+}
+
 /// The frame log. Rows stop being appended at either cap.
 #[derive(Debug, Default)]
 pub struct WsTranscript {
-    rows: Vec<FrameRow>,
+    rows: WsRows,
     retained_bytes: usize,
     truncated: bool,
 }
 
 impl WsTranscript {
-    pub fn rows(&self) -> &[FrameRow] {
-        &self.rows
+    /// Borrows the retained rows. The pane reads single rows through the
+    /// shared handle instead; this is for callers that need the whole slice.
+    #[cfg(test)]
+    pub fn rows(&self) -> Ref<'_, [Rc<FrameRow>]> {
+        self.rows.slice()
+    }
+
+    /// The shared buffer handle the pane keeps, so appending never rebuilds a
+    /// snapshot.
+    pub fn row_buffer(&self) -> WsRows {
+        self.rows.clone()
     }
 
     pub fn is_truncated(&self) -> bool {
@@ -224,7 +279,9 @@ struct WsAttempt {
     started: Instant,
     started_ms: u64,
     connected_at: Option<Instant>,
-    handshake: Option<WsHandshake>,
+    /// The accepted handshake, shared so a repaint hands the pane the same
+    /// snapshot instead of cloning its headers and cookies.
+    handshake: Option<Arc<WsHandshake>>,
 }
 
 /// A tab's WebSocket session: its phase, transcript, composer, and the channel
@@ -255,6 +312,12 @@ impl WsSessionState {
 
     pub fn transcript_mut(&mut self) -> &mut WsTranscript {
         &mut self.transcript
+    }
+
+    /// The transcript's shared row buffer, which the pane holds across
+    /// appends instead of copying the rows out on every repaint.
+    pub fn row_buffer(&self) -> WsRows {
+        self.transcript.row_buffer()
     }
 
     pub fn counts(&self) -> WsCounts {
@@ -297,7 +360,12 @@ impl WsSessionState {
 
     /// The handshake the server accepted, once one arrived.
     pub fn handshake(&self) -> Option<&WsHandshake> {
-        self.attempt.as_ref()?.handshake.as_ref()
+        self.attempt.as_ref()?.handshake.as_deref()
+    }
+
+    /// The accepted handshake as the shared snapshot the pane presents.
+    pub fn handshake_snapshot(&self) -> Option<Arc<WsHandshake>> {
+        self.attempt.as_ref()?.handshake.clone()
     }
 
     /// The running session's command channel, used by the composer's send
@@ -353,7 +421,9 @@ impl WsSessionState {
     ) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.phase = WsPhase::Connecting;
-        self.transcript.clear();
+        // A new attempt starts a new buffer. The pane notices the generation
+        // change and swaps its handle before presenting any frame.
+        self.transcript = WsTranscript::default();
         self.counts = WsCounts::default();
         self.attempt = Some(WsAttempt {
             draft,
@@ -376,7 +446,7 @@ impl WsSessionState {
         }
         if let Some(attempt) = self.attempt.as_mut() {
             attempt.connected_at = Some(now);
-            attempt.handshake = Some(handshake);
+            attempt.handshake = Some(Arc::new(handshake));
         }
         self.phase = WsPhase::Connected;
         true
@@ -469,7 +539,7 @@ impl WsSessionState {
         self.commands = None;
         self.cancel = None;
         self.counts = WsCounts::default();
-        self.transcript.clear();
+        self.transcript = WsTranscript::default();
     }
 }
 

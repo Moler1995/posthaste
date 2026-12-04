@@ -4,12 +4,13 @@
 //! rename editors, delete confirmations, and storage status.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Div, Entity, FocusHandle, InteractiveElement,
-    IntoElement, KeyBinding, ListSizingBehavior, MouseButton, ParentElement, Pixels,
-    ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Styled, TextAlign, Window,
-    actions, div, img, list, px, svg, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Div, Entity, FocusHandle,
+    InteractiveElement, IntoElement, KeyBinding, ListSizingBehavior, MouseButton, ParentElement,
+    Pixels, Point, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    TextAlign, UniformListDecoration, Window, actions, div, img, list, px, svg, uniform_list,
 };
 
 use posthaste_core::history::{HistoryEntry, HistoryId};
@@ -23,7 +24,7 @@ use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
 use crate::theme;
 use crate::views::context_menu::{self, ContextMenuEntry, ContextMenuItem};
 use crate::views::environment_panel::EnvironmentPanel;
-use crate::views::navigation::{NavFolder, NavRequest, NavigationModel, SidebarItem};
+use crate::views::navigation::{NavFolder, NavRequest, NavigationModel, SidebarItem, SidebarRows};
 use crate::views::response_pane::{format_duration, format_duration_exact};
 use crate::views::scrollbar::{ScrollSource, Scrollbars, scroll_frame};
 use crate::views::text_area::TextArea;
@@ -35,6 +36,15 @@ use crate::views::workspace_menu;
 use crate::workspace::{
     DeleteTarget, MoveDestination, MoveTarget, RenameTarget, RowMenuTarget, WorkspaceState,
 };
+
+#[cfg(test)]
+thread_local! {
+    /// Curl-import target lists built. Test-only, so a closed panel can prove
+    /// it cloned no collection ids or names. Thread-local because the tests of
+    /// one binary run in parallel and each window renders on its test's thread.
+    pub(crate) static CURL_IMPORT_TARGET_LISTS_BUILT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
 
 actions!(
     posthaste_sidebar,
@@ -72,18 +82,15 @@ pub fn render(
     // The brand row names the open workspace and opens its menu; the footer's
     // settings control carries the standing write failure.
     let settings_failed = app.prefs_error().is_some();
-    let curl_import_collections: Vec<(String, String)> = workspace
-        .collections
-        .iter()
-        .map(|entry| (entry.collection.id.clone(), entry.collection.name.clone()))
-        .collect();
     // Without a store every write would fail, so the control is absent rather
     // than opening a dialog that cannot finish.
     let workspace_ready = workspace.store.is_some();
 
-    let filter = app.sidebar_filter().trim().to_lowercase();
-    let show_collections = section_expanded(app.collections_collapsed(), &filter);
-    let show_history = section_expanded(app.history_collapsed(), &filter);
+    // The cached value is already trimmed and lowercased; a repaint reuses it
+    // instead of allocating a new search string.
+    let filter = app.sidebar_filter_lower();
+    let show_collections = section_expanded(app.collections_collapsed(), filter);
+    let show_history = section_expanded(app.history_collapsed(), filter);
 
     let active_environment = app.active_environment().map(str::to_owned);
 
@@ -269,6 +276,11 @@ pub fn render(
         let list_rows = tree_rows.clone();
         let row_state = state.clone();
         let list_shell = shell.clone();
+        let sticky = StickyCollectionHeader {
+            state: row_state.clone(),
+            shell: list_shell.clone(),
+            rows: list_rows.clone(),
+        };
         let list = uniform_list(
             "sidebar-tree-list",
             list_rows.len(),
@@ -290,9 +302,23 @@ pub fn render(
                 let move_picker_focus =
                     widgets.and_then(|widgets| widgets.move_picker_focus.as_ref());
                 let delete_tab_note = app.pending_delete_tab_note();
+                let first = range.start;
                 range
                     .filter_map(|index| {
                         let item = list_rows.item(index)?;
+                        // The first visible collection or folder row is
+                        // painted by the sticky-header decoration at its
+                        // pinned slot instead of at its scrolled position; its
+                        // slot stays empty so a header never appears twice in
+                        // one frame.
+                        if index == first
+                            && matches!(
+                                item,
+                                SidebarItem::Collection { .. } | SidebarItem::Folder { .. }
+                            )
+                        {
+                            return Some(div().h(layout::TREE_ROW).w_full().into_any_element());
+                        }
                         built.set(built.get() + 1);
                         let row = sidebar_tree_row(
                             list_shell.clone(),
@@ -325,7 +351,8 @@ pub fn render(
         )
         .debug_selector(|| "sidebar-tree-list".to_owned())
         .size_full()
-        .track_scroll(list_state.clone());
+        .track_scroll(list_state.clone())
+        .with_decoration(sticky);
         scroll_frame(
             state.clone(),
             "sidebar-tree-scrollbar",
@@ -403,7 +430,13 @@ pub fn render(
                     has_text: curl_import_has_text,
                     target: curl_import_target,
                     target_menu_open: curl_import_target_menu_open,
-                    collections: curl_import_collections,
+                    // Built only while the panel is open: a closed panel
+                    // clones no collection ids or names.
+                    collections: {
+                        #[cfg(test)]
+                        CURL_IMPORT_TARGET_LISTS_BUILT.with(|built| built.set(built.get() + 1));
+                        curl_import_targets(workspace)
+                    },
                 }),
             )),
         ))
@@ -583,8 +616,8 @@ pub(crate) fn variables_popover(
     let row_menu = widgets.row_menu();
     let row_menu_focus = widgets.row_menu_focus.clone();
     let active_environment = app.active_environment();
-    let filter = app.sidebar_filter().trim().to_lowercase();
-    let matches = |values: &[&str]| matches_filter(&filter, values);
+    let filter = app.sidebar_filter_lower();
+    let matches = |values: &[&str]| matches_filter(filter, values);
     // Every accent inside the manager follows the open request's hue.
     let accent = theme::protocol_accent(app.draft_protocol(), app.draft_method());
     let active_entry = active_environment.and_then(|slug| workspace.environment(slug));
@@ -1225,6 +1258,7 @@ fn history_row(
     let group = SharedString::from(id.clone());
     let press_shell = shell.clone();
     let row_shell = shell;
+    let prefetch_state = state.clone();
     let delete_state = state;
     let row_id = entry.id;
     let (label, color) = match &entry.outcome {
@@ -1291,6 +1325,13 @@ fn history_row(
         .bg(rest)
         .cursor_pointer()
         .hover(move |style| style.bg(hovered))
+        // Hovering warms the one full-entry read; a click that follows joins
+        // it or finds the cached body instead of reading again.
+        .on_hover(move |hovered, _, cx| {
+            if *hovered {
+                prefetch_state.update(cx, |state, cx| state.prefetch_history(row_id, cx));
+            }
+        })
         .on_click(move |_, _, cx| {
             if let Some(shell) = row_shell.upgrade() {
                 shell.update(cx, |shell, cx| shell.select_history(row_id, cx));
@@ -1952,6 +1993,16 @@ fn curl_import_panel(
     gpui::deferred(panel).with_priority(10).into_any_element()
 }
 
+/// Every loaded collection as a curl-import destination: its id and display
+/// name, in workspace order.
+fn curl_import_targets(workspace: &WorkspaceState) -> Vec<(String, String)> {
+    workspace
+        .collections
+        .iter()
+        .map(|entry| (entry.collection.id.clone(), entry.collection.name.clone()))
+        .collect()
+}
+
 /// The cURL panel's destination list: a new collection or one that exists.
 fn curl_target_menu(
     shell: gpui::WeakEntity<super::AppShell>,
@@ -2526,6 +2577,203 @@ fn rename_error_panel(message: String) -> AnyElement {
     )
 }
 
+/// The pinned header's top in the decoration's local coordinates. The
+/// decoration's origin is the viewport origin shifted by `scroll_offset`, so
+/// the viewport top sits at `-scroll_offset.y` locally, where items sit at
+/// `item_height * index` regardless of scrolling. The header stays at the
+/// viewport top until its group's last row reaches the top; from there it
+/// slides up with that row, clearing the way for the next collection.
+fn sticky_header_top(scroll_y: Pixels, item_height: Pixels, next: Option<usize>) -> Pixels {
+    let pinned = -scroll_y;
+    next.map(|ix| pinned.min(item_height * (ix - 1) as f32))
+        .unwrap_or(pinned)
+}
+
+/// The sticky stack owning the first visible row: the collection at `0`, then
+/// the folder rows from the outermost to the innermost. A first-visible folder
+/// row is itself part of the stack, so its slot can be handed to the pinned
+/// copy. `None` when no collection sits above the row.
+///
+/// The rows are in pre-order, so the ancestors of a row are the folders seen
+/// before it with strictly increasing depth; a folder at the row's own depth
+/// (or above) ends its subtree and is dropped.
+fn sticky_chain(items: &[SidebarItem], start: usize) -> Option<Vec<usize>> {
+    let owner_ix = items[..=start]
+        .iter()
+        .rposition(|item| matches!(item, SidebarItem::Collection { .. }))?;
+    let mut folders: Vec<usize> = Vec::new();
+    for ix in owner_ix + 1..start {
+        let SidebarItem::Folder { folder, .. } = &items[ix] else {
+            continue;
+        };
+        while folders
+            .last()
+            .is_some_and(|&last| row_depth(&items[last]) >= folder.depth)
+        {
+            folders.pop();
+        }
+        folders.push(ix);
+    }
+    let anchor_depth = row_depth(&items[start]);
+    while folders
+        .last()
+        .is_some_and(|&last| row_depth(&items[last]) >= anchor_depth)
+    {
+        folders.pop();
+    }
+    if matches!(items[start], SidebarItem::Folder { .. }) {
+        // The first visible folder is the group root at the viewport top, so
+        // it joins the stack even though nothing below it has been reached.
+        folders.push(start);
+    }
+    let mut chain = Vec::with_capacity(1 + folders.len());
+    chain.push(owner_ix);
+    chain.extend(folders);
+    Some(chain)
+}
+
+/// The indentation depth of one tree row; a collection row is the root (`0`).
+fn row_depth(item: &SidebarItem) -> usize {
+    match item {
+        SidebarItem::Collection { .. } => 0,
+        SidebarItem::Folder { folder, .. } => folder.depth,
+        SidebarItem::Request { request, .. } => request.depth,
+        SidebarItem::EmptyFolder { depth, .. } => *depth,
+        SidebarItem::EmptyRequests { .. } => 1,
+    }
+}
+
+/// The index of the next collection after `after`, which bounds how long the
+/// rows before it stay pinned.
+fn next_collection(items: &[SidebarItem], after: usize) -> Option<usize> {
+    items[after + 1..]
+        .iter()
+        .position(|item| matches!(item, SidebarItem::Collection { .. }))
+        .map(|offset| after + 1 + offset)
+}
+
+/// One past the last row of the folder subtree that contains the first visible
+/// row `start`. Every row between the folder and `start` is inside that
+/// subtree, so the search can begin at the anchor; the first row at or above
+/// the folder's depth ends it.
+fn folder_group_end(items: &[SidebarItem], start: usize, depth: usize) -> usize {
+    items[start + 1..]
+        .iter()
+        .position(|item| row_depth(item) <= depth)
+        .map(|offset| start + 1 + offset)
+        .unwrap_or(items.len())
+}
+
+/// The pinned top of each row in the stack, in the decoration's local
+/// coordinates. The collection sticks to the viewport top and slides up with
+/// the last row before the next collection. Each folder rides directly under
+/// the header above it and slides up with the last row of its own subtree, so
+/// an outer header never leaves a gap behind it.
+fn sticky_tops(
+    items: &[SidebarItem],
+    chain: &[usize],
+    start: usize,
+    scroll_y: Pixels,
+    item_height: Pixels,
+) -> Vec<Pixels> {
+    let mut tops = Vec::with_capacity(chain.len());
+    let mut top = sticky_header_top(scroll_y, item_height, next_collection(items, chain[0]));
+    tops.push(top);
+    for &ix in &chain[1..] {
+        let end = folder_group_end(items, start, row_depth(&items[ix]));
+        top = (top + item_height).min(item_height * (end.saturating_sub(1) as f32));
+        tops.push(top);
+    }
+    tops
+}
+
+/// Pins the hierarchy that owns the first visible tree row to the top of the
+/// tree: the collection row, then each expanded folder row down to the one the
+/// visible rows sit in. Their roots stay reachable while their rows scroll
+/// underneath. The tree list leaves the first visible collection or folder
+/// slot empty (see its range closure), which keeps a single painted copy per
+/// frame; the decoration then draws the stack at the viewport top and slides
+/// each header up when its group ends.
+struct StickyCollectionHeader {
+    state: Entity<AppState>,
+    shell: gpui::WeakEntity<super::AppShell>,
+    rows: Rc<SidebarRows>,
+}
+
+impl UniformListDecoration for StickyCollectionHeader {
+    fn compute(
+        &self,
+        visible_range: std::ops::Range<usize>,
+        _bounds: Bounds<Pixels>,
+        scroll_offset: Point<Pixels>,
+        item_height: Pixels,
+        _item_count: usize,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let items = &self.rows.items;
+        if items.is_empty() {
+            return div().into_any_element();
+        }
+        let start = visible_range.start.min(items.len() - 1);
+        // The list paints nothing for a first-visible collection or folder, so
+        // this decoration always finds the stack that owns the visible rows.
+        let Some(chain) = sticky_chain(items, start) else {
+            return div().into_any_element();
+        };
+        let tops = sticky_tops(items, &chain, start, scroll_offset.y, item_height);
+
+        let app = self.state.read(cx);
+        let workspace = app.workspace();
+        let selected_slug = app.shell().selected_collection();
+        let selected_request = app.opened_request();
+        let save_state = app.save_state();
+        let shell_view = self.shell.upgrade();
+        let widgets = shell_view.as_ref().map(|shell| shell.read(cx).widgets());
+        let rename_input = widgets.and_then(|widgets| widgets.rename_input());
+        let row_menu = widgets.and_then(|widgets| widgets.row_menu());
+        let move_picker = widgets.and_then(|widgets| widgets.move_picker());
+        let row_menu_focus = widgets.and_then(|widgets| widgets.row_menu_focus.as_ref());
+        let move_picker_focus = widgets.and_then(|widgets| widgets.move_picker_focus.as_ref());
+        let delete_tab_note = app.pending_delete_tab_note();
+
+        // Paint the deepest header first so an outer header covers it as it
+        // slides away underneath.
+        let mut stack = div().relative();
+        for (&ix, &top) in chain.iter().zip(&tops).rev() {
+            let row = sidebar_tree_row(
+                self.shell.clone(),
+                &items[ix],
+                selected_slug,
+                selected_request,
+                save_state,
+                workspace,
+                rename_input,
+                row_menu,
+                move_picker,
+                row_menu_focus,
+                move_picker_focus,
+                delete_tab_note.as_deref(),
+            );
+            let mut pinned = div()
+                .absolute()
+                .top(top)
+                .left_0()
+                .w_full()
+                .h(item_height)
+                .bg(theme::surface::sidebar());
+            // Only a header that has left its natural slot needs a separating
+            // edge; at the rest position the copy is the row itself and the
+            // edge would read as a stray line.
+            if top > item_height * (ix as f32) {
+                pinned = pinned.border_b_1().border_color(theme::border::subtle());
+            }
+            stack = stack.child(pinned.child(row));
+        }
+        stack.into_any_element()
+    }
+}
+
 /// Builds one indexed collection-tree row.
 ///
 /// The index carries every display field; only selection, rename, menu, move,
@@ -2646,7 +2894,9 @@ fn collection_row(
         scope_input(rename_input, &name)
     } else {
         // The count trails the name as quiet metadata; the name truncates
-        // first so a long name never pushes the count out of view.
+        // first so a long name never pushes the count out of view. The hover
+        // tooltip states the whole name the ellipsis hides.
+        let tooltip_name = name.clone();
         div()
             .flex_1()
             .min_w(px(0.))
@@ -2655,10 +2905,15 @@ fn collection_row(
             .gap(space::S6)
             .child(
                 div()
+                    .id(SharedString::from(format!("collection-name-{slug}")))
                     .min_w(px(0.))
                     .text_ellipsis()
                     .text_role(type_role::BODY)
                     .text_color(theme::text::primary())
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| super::ui::TextTooltip::new(tooltip_name.clone()))
+                            .into()
+                    })
                     .child(name.clone()),
             )
             .child(super::ui::meta_count(request_count))
@@ -2896,6 +3151,7 @@ fn folder_row(
     let label: AnyElement = if renaming {
         scope_input(rename_input, &name)
     } else {
+        let tooltip_name = name.clone();
         div()
             .flex_1()
             .min_w(px(0.))
@@ -2904,10 +3160,15 @@ fn folder_row(
             .gap(space::S6)
             .child(
                 div()
+                    .id(SharedString::from(format!("folder-name-{id}")))
                     .min_w(px(0.))
                     .text_ellipsis()
                     .text_role(type_role::BODY)
                     .text_color(theme::text::primary())
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| super::ui::TextTooltip::new(tooltip_name.clone()))
+                            .into()
+                    })
                     .child(name.clone()),
             )
             .children(folder.request_count.map(super::ui::meta_count))
@@ -3542,13 +3803,19 @@ fn request_row(
     let label: AnyElement = if renaming {
         scope_input(rename_input, &name)
     } else {
+        let tooltip_name = name.clone();
         div()
+            .id(SharedString::from(format!("request-name-tooltip-{id}")))
             .debug_selector(move || name_selector.clone())
             .flex_1()
             .min_w(px(0.))
             .text_ellipsis()
             .text_role(type_role::BODY)
             .text_color(theme::text::primary())
+            .tooltip(move |_, cx| {
+                cx.new(|_| super::ui::TextTooltip::new(tooltip_name.clone()))
+                    .into()
+            })
             .child(name.clone())
             .into_any_element()
     };
@@ -3943,7 +4210,159 @@ fn delete_confirmation(
 
 #[cfg(test)]
 mod tests {
-    use super::{split_url, tail_chars};
+    use super::{
+        curl_import_targets, split_url, sticky_chain, sticky_header_top, sticky_tops, tail_chars,
+    };
+    use crate::metrics::layout;
+    use crate::views::navigation::{NavFolder, SidebarItem};
+    use crate::workspace::WorkspaceState;
+    use gpui::px;
+    use posthaste_core::model::FolderId;
+    use posthaste_core::storage::WorkspaceStore;
+
+    fn collection(slug: &str) -> SidebarItem {
+        SidebarItem::Collection {
+            slug: slug.to_owned(),
+            name: slug.to_owned(),
+            request_count: 0,
+            expanded: true,
+        }
+    }
+
+    fn folder(depth: usize) -> SidebarItem {
+        SidebarItem::Folder {
+            slug: "s".to_owned(),
+            folder: NavFolder {
+                id: FolderId::new(),
+                name: "folder".to_owned(),
+                depth,
+                expanded: true,
+                has_children: true,
+                request_count: None,
+            },
+        }
+    }
+
+    fn child(depth: usize) -> SidebarItem {
+        SidebarItem::EmptyFolder {
+            slug: "s".to_owned(),
+            id: FolderId::new(),
+            depth,
+        }
+    }
+
+    #[test]
+    fn the_sticky_stack_pins_the_folder_ancestors_of_the_first_visible_row() {
+        let items = vec![
+            collection("a"),
+            folder(1),
+            child(2),
+            folder(2),
+            child(3),
+            folder(1),
+            child(1),
+        ];
+        assert_eq!(
+            sticky_chain(&items, 0),
+            Some(vec![0]),
+            "the collection alone"
+        );
+        assert_eq!(
+            sticky_chain(&items, 1),
+            Some(vec![0, 1]),
+            "a first-visible folder joins the stack so it can be pinned"
+        );
+        assert_eq!(
+            sticky_chain(&items, 2),
+            Some(vec![0, 1]),
+            "a child pins the folders around it"
+        );
+        assert_eq!(
+            sticky_chain(&items, 3),
+            Some(vec![0, 1, 3]),
+            "a nested folder joins below its ancestor"
+        );
+        assert_eq!(
+            sticky_chain(&items, 4),
+            Some(vec![0, 1, 3]),
+            "a deeper child pins the full ancestor chain"
+        );
+        assert_eq!(
+            sticky_chain(&items, 5),
+            Some(vec![0, 5]),
+            "a sibling folder replaces the earlier folder chain"
+        );
+        assert_eq!(
+            sticky_chain(&items, 6),
+            Some(vec![0]),
+            "a direct child of the collection pins no folder"
+        );
+    }
+
+    #[test]
+    fn folder_headers_ride_below_their_parent_and_hand_off() {
+        let row = layout::TREE_ROW;
+        // The folder at row 1 owns rows 1..3 (its row and the child at row 2);
+        // the sibling folder at row 3 ends that group.
+        let items = vec![collection("a"), folder(1), child(2), folder(1)];
+        // Mid-group: the collection sits at the viewport top and the folder one
+        // row below it.
+        assert_eq!(
+            sticky_tops(&items, &[0, 1], 2, px(-20.), row),
+            vec![px(20.), px(52.)]
+        );
+        // The folder's last row reaches the parent's lower edge: the folder
+        // header slides up with it while the collection stays pinned.
+        assert_eq!(
+            sticky_tops(&items, &[0, 1], 2, px(-40.), row),
+            vec![px(40.), px(64.)]
+        );
+    }
+
+    #[test]
+    fn the_sticky_header_pins_until_its_group_ends() {
+        let row = layout::TREE_ROW;
+        // Scrolled into the middle of a collection (the next collection is
+        // row 10): the header stays at the viewport top, `-scroll_offset.y`.
+        assert_eq!(
+            sticky_header_top(px(-105.), row, Some(10)),
+            px(105.),
+            "mid-group the header is pinned to the viewport top"
+        );
+        // The group's last row (index next - 1) reaches the viewport top: the
+        // header starts moving up with it instead of staying glued there.
+        assert_eq!(
+            sticky_header_top(row * -9., row, Some(10)),
+            row * 9.,
+            "the last row pushes the header up"
+        );
+        assert_eq!(
+            sticky_header_top(row * -9.5, row, Some(10)),
+            row * 9.,
+            "the header slides with its group's last row"
+        );
+        // The last collection has no successor; its header simply stays put.
+        assert_eq!(sticky_header_top(px(-105.), row, None), px(105.));
+    }
+
+    #[test]
+    fn curl_import_targets_list_every_collection_id_and_name() {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let alpha = store.create_collection("Alpha", 0).expect("alpha");
+        let beta = store.create_collection("Beta", 1).expect("beta");
+        let workspace = WorkspaceState::load(store);
+
+        assert_eq!(
+            curl_import_targets(&workspace),
+            vec![
+                (alpha.id.clone(), alpha.name.clone()),
+                (beta.id.clone(), beta.name.clone()),
+            ],
+            "the picker offers every collection by identifier and name"
+        );
+    }
 
     #[test]
     fn urls_split_into_origin_and_path() {

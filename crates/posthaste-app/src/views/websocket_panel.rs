@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
@@ -46,7 +47,7 @@ use crate::metrics::{
     TypeRole, TypeStyle as _, layout, radius, resolve_type_role, space, type_role,
 };
 use crate::theme;
-use crate::ws_session::{FrameRow, WsCounts, WsEnd, WsPhase};
+use crate::ws_session::{WsCounts, WsEnd, WsPhase, WsRows};
 
 /// How long a header's copy control shows `Copied` before returning to its
 /// label. It matches the response pane's own feedback.
@@ -140,19 +141,22 @@ pub struct WebSocketPanel {
     mode: ComposerMode,
     /// The composer's last validation error. The field keeps its content.
     error: Option<String>,
-    /// Expanded frame rows, by transcript index.
-    expanded: HashSet<usize>,
-    /// The retained frames, snapshotted when the transcript changes so a
-    /// repaint does not clone it.
-    rows: Rc<[FrameRow]>,
-    /// How many rows the snapshot and the list state describe.
+    /// Expanded frame rows, by transcript index. Shared so a render closure
+    /// clones the set's handle, and rebuilt only when a row is toggled or the
+    /// view is reset.
+    expanded: Rc<HashSet<usize>>,
+    /// The transcript's shared row buffer. The list reads rows by index, so a
+    /// repaint never copies the slice or clones the retained rows.
+    rows: WsRows,
+    /// How many rows the buffer and the list state describe.
     row_count: usize,
     /// Whether the list has been initialized from a transcript.
     synced: bool,
     /// The variable-height list that presents the rows.
     list: ListState,
-    /// Display lines for expanded rows, built once per row and generation.
-    payload_lines: HashMap<usize, Rc<CodeLines>>,
+    /// Display lines for expanded rows, built once per expansion. Shared so a
+    /// render closure clones the map's handle, not its entries.
+    payload_lines: Rc<HashMap<usize, Rc<CodeLines>>>,
     /// Rows the list constructed, for the render-budget test. Shared with the
     /// item closure, which cannot borrow the pane.
     rows_built: Rc<Cell<u64>>,
@@ -162,13 +166,21 @@ pub struct WebSocketPanel {
     /// The payload holding a selection, if any.
     payload_selection: Option<PayloadSelection>,
     /// One scroll handle per expanded payload, so it keeps its scroll position
-    /// across renders and a drag can map the pointer back to a byte.
-    payload_scrolls: HashMap<usize, UniformListScrollHandle>,
+    /// across renders and a drag can map the pointer back to a byte. Shared so
+    /// a render closure clones the map's handle, not its entries.
+    payload_scrolls: Rc<HashMap<usize, UniformListScrollHandle>>,
     /// Focused by a payload press, so its selection chords reach the pane.
     focus: FocusHandle,
     /// The section the pane shows. It follows the user's tab choice until a
     /// new session starts, which returns to the messages.
     section: WsSection,
+    /// The accepted handshake for [`Self::handshake_generation`], kept as the
+    /// one shared snapshot the section presents; a repaint copies no header or
+    /// cookie list.
+    handshake: Option<Arc<WsHandshake>>,
+    /// The generation [`Self::handshake`] describes. The snapshot is replaced
+    /// when a new session starts or its first handshake arrives.
+    handshake_generation: u64,
     /// The handshake header table's scroll position, kept so its bar reads and
     /// writes the same region the wheel moves.
     handshake_scroll: ScrollHandle,
@@ -185,7 +197,7 @@ impl WebSocketPanel {
         let composer = cx.new(|cx| {
             TextArea::new("", i18n::t(Key::WsComposerPlaceholder), cx)
                 .with_accent(accent)
-                .on_change(move |text, _window, cx| {
+                .on_change(move |text, _spans, _window, cx| {
                     if let Some(state) = write_state.upgrade() {
                         state.update(cx, |state, _| state.set_ws_composer(text));
                     }
@@ -196,18 +208,24 @@ impl WebSocketPanel {
             composer,
             mode: ComposerMode::Text,
             error: None,
-            expanded: HashSet::new(),
-            rows: Rc::from(Vec::new()),
+            expanded: Rc::new(HashSet::new()),
+            rows: WsRows::default(),
             row_count: 0,
             synced: false,
-            list: ListState::new(0, ListAlignment::Top, FRAME_LIST_OVERDRAW),
-            payload_lines: HashMap::new(),
+            // The transcript follows the newest frame: `Bottom` keeps the list
+            // pinned to its end while rows are spliced in, unpins once the user
+            // scrolls away, and re-pins when the end is reached again — the
+            // exact follow/stop/resume behavior a live log needs.
+            list: ListState::new(0, ListAlignment::Bottom, FRAME_LIST_OVERDRAW),
+            payload_lines: Rc::new(HashMap::new()),
             rows_built: Rc::new(Cell::new(0)),
             generation: 0,
             payload_selection: None,
-            payload_scrolls: HashMap::new(),
+            payload_scrolls: Rc::new(HashMap::new()),
             focus: cx.focus_handle(),
             section: WsSection::Frames,
+            handshake: None,
+            handshake_generation: 0,
             handshake_scroll: ScrollHandle::new(),
             copied_header: None,
             copy_generation: 0,
@@ -315,19 +333,28 @@ impl WebSocketPanel {
         if index >= self.row_count {
             return;
         }
-        if !self.expanded.remove(&index) {
-            self.expanded.insert(index);
-            // The row's lines are built on the next render, and the list
-            // remeasures just this item so the taller block fits.
-            self.payload_lines.remove(&index);
+        if !self.expanded.contains(&index) {
+            let Some(row) = self.rows.get(index) else {
+                return;
+            };
+            // The lines are built with the expansion, so a repaint presents
+            // the block without walking or copying the transcript.
+            Rc::make_mut(&mut self.expanded).insert(index);
+            Rc::make_mut(&mut self.payload_lines)
+                .insert(index, Rc::new(CodeLines::new(&*row.text)));
+            Rc::make_mut(&mut self.payload_scrolls)
+                .entry(index)
+                .or_default();
+            // The list remeasures just this item so the taller block fits.
             self.list.splice(index..index + 1, 1);
             cx.notify();
             return;
         }
+        Rc::make_mut(&mut self.expanded).remove(&index);
         // A collapsed payload takes its view state with it: the scroll handle
         // and any selection it held no longer name anything on screen.
-        self.payload_scrolls.remove(&index);
-        self.payload_lines.remove(&index);
+        Rc::make_mut(&mut self.payload_scrolls).remove(&index);
+        Rc::make_mut(&mut self.payload_lines).remove(&index);
         if self
             .payload_selection
             .as_ref()
@@ -343,21 +370,22 @@ impl WebSocketPanel {
         if let Some(state) = self.state.upgrade() {
             state.update(cx, |state, _| state.clear_ws_transcript());
         }
-        self.expanded.clear();
+        self.expanded = Rc::new(HashSet::new());
         self.payload_selection = None;
-        self.payload_scrolls.clear();
-        self.payload_lines.clear();
-        self.rows = Rc::from(Vec::new());
+        self.payload_scrolls = Rc::new(HashMap::new());
+        self.payload_lines = Rc::new(HashMap::new());
+        self.rows = WsRows::default();
         self.row_count = 0;
         self.list.reset(0);
         cx.notify();
     }
 
-    /// Refreshes the row snapshot and the list's item count when the
-    /// transcript changed. Rows are append-only within a session, so equal
-    /// counts under the same generation mean the same rows.
-    fn sync_rows(&mut self, rows: &[FrameRow], generation: u64) {
-        if self.synced && generation == self.generation && rows.len() == self.row_count {
+    /// Takes the transcript's current buffer and updates the list's item count
+    /// when it changed. Rows are append-only within a session, so equal counts
+    /// under the same generation mean the same rows.
+    fn sync_rows(&mut self, rows: WsRows, generation: u64) {
+        let count = rows.len();
+        if self.synced && generation == self.generation && count == self.row_count {
             return;
         }
         if !self.synced || generation != self.generation {
@@ -365,30 +393,44 @@ impl WebSocketPanel {
             // A new handshake is a new table; it opens at its top instead of
             // wherever the previous session's headers were left.
             self.handshake_scroll.set_offset(point(px(0.), px(0.)));
-            self.expanded.clear();
-            self.payload_selection = None;
-            self.payload_scrolls.clear();
-            self.payload_lines.clear();
+            self.reset_view_state();
             self.section = WsSection::Frames;
-            self.rows = Rc::from(rows);
-            self.row_count = rows.len();
-            self.list.reset(rows.len());
+            self.rows = rows;
+            self.row_count = count;
+            self.list.reset(count);
             self.synced = true;
             return;
         }
         let previous = self.row_count;
-        self.rows = Rc::from(rows);
-        self.row_count = rows.len();
-        if rows.len() > previous {
-            self.list.splice(previous..previous, rows.len() - previous);
+        self.rows = rows;
+        self.row_count = count;
+        if count > previous {
+            self.list.splice(previous..previous, count - previous);
         } else {
             // The log was cleared; the set of expanded indices no longer
             // describes any row.
-            self.expanded.clear();
-            self.payload_selection = None;
-            self.payload_scrolls.clear();
-            self.payload_lines.clear();
-            self.list.reset(rows.len());
+            self.reset_view_state();
+            self.list.reset(count);
+        }
+    }
+
+    /// Clears the view state keyed by row index: expansion, payload lines,
+    /// payload scroll positions, and the payload selection.
+    fn reset_view_state(&mut self) {
+        self.expanded = Rc::new(HashSet::new());
+        self.payload_selection = None;
+        self.payload_scrolls = Rc::new(HashMap::new());
+        self.payload_lines = Rc::new(HashMap::new());
+    }
+
+    /// Replaces the presented handshake only when the session changed or its
+    /// first handshake arrived. Repaints reuse the shared snapshot.
+    fn sync_handshake(&mut self, handshake: Option<Arc<WsHandshake>>, generation: u64) {
+        if generation != self.handshake_generation {
+            self.handshake_generation = generation;
+            self.handshake = handshake;
+        } else if self.handshake.is_none() && handshake.is_some() {
+            self.handshake = handshake;
         }
     }
 
@@ -539,7 +581,6 @@ impl Render for WebSocketPanel {
         let phase = app.ws_phase();
         let generation = app.ws_generation();
         let accent = theme::protocol_accent(app.draft_protocol(), app.draft_method());
-        let handshake = app.ws_handshake().cloned();
         let truncated = app.ws_truncated();
         let counts = app.ws_counts();
 
@@ -548,6 +589,7 @@ impl Render for WebSocketPanel {
         // reopens on the messages: the traffic is what a session is watched
         // for, and the handshake it began with is the exception.
         self.sync_rows(app.ws_rows(), generation);
+        self.sync_handshake(app.ws_handshake(), generation);
 
         let panel = cx.entity();
         let body: AnyElement = match phase {
@@ -587,7 +629,7 @@ impl Render for WebSocketPanel {
                             .child(self.composer_row(accent, panel.clone(), closed))
                             .into_any_element()
                     }
-                    WsSection::Headers => match &handshake {
+                    WsSection::Headers => match &self.handshake {
                         Some(handshake) => self.handshake_headers(handshake, panel.clone(), accent),
                         // A session that never completed its handshake has no
                         // header answer to show.
@@ -595,7 +637,7 @@ impl Render for WebSocketPanel {
                             .title(i18n::t(Key::ResponseHeadersEmpty))
                             .into_any_element(),
                     },
-                    WsSection::Cookies => match &handshake {
+                    WsSection::Cookies => match &self.handshake {
                         Some(handshake) => {
                             self.handshake_cookies(&handshake.cookies, theme::accent_roles(accent))
                         }
@@ -728,12 +770,7 @@ impl WebSocketPanel {
         strip.into_any_element()
     }
 
-    fn frame_log(
-        &mut self,
-        rows: Rc<[FrameRow]>,
-        truncated: bool,
-        panel: Entity<Self>,
-    ) -> AnyElement {
+    fn frame_log(&mut self, rows: WsRows, truncated: bool, panel: Entity<Self>) -> AnyElement {
         let frame_list: AnyElement = if rows.is_empty() {
             div()
                 .text_role(type_role::META)
@@ -742,23 +779,9 @@ impl WebSocketPanel {
                 .child(i18n::t(Key::WsFramesEmpty))
                 .into_any_element()
         } else {
-            // Build the display lines for expanded rows once per row and
-            // generation; collapsing or a new session drops them. The item
-            // closure only clones the small per-row preview and the already
-            // built line set.
-            self.payload_lines
-                .retain(|index, _| self.expanded.contains(index) && *index < rows.len());
-            for &index in &self.expanded {
-                if let Some(row) = rows.get(index) {
-                    self.payload_lines
-                        .entry(index)
-                        .or_insert_with(|| Rc::new(CodeLines::new(row.text.as_str())));
-                }
-                self.payload_scrolls.entry(index).or_default();
-            }
-            self.payload_scrolls
-                .retain(|index, _| self.expanded.contains(index));
-
+            // Expansion state and the already built line sets are shared
+            // handles; the item closure clones those handles, not the maps or
+            // the transcript.
             let expanded = self.expanded.clone();
             let lines = self.payload_lines.clone();
             let scrolls = self.payload_scrolls.clone();
@@ -838,7 +861,7 @@ impl WebSocketPanel {
     #[allow(clippy::too_many_arguments)]
     fn frame_row(
         index: usize,
-        rows: Rc<[FrameRow]>,
+        rows: WsRows,
         expanded: bool,
         lines: Option<Rc<CodeLines>>,
         scroll: Option<UniformListScrollHandle>,
@@ -846,7 +869,11 @@ impl WebSocketPanel {
         focus: FocusHandle,
         panel: Entity<Self>,
     ) -> AnyElement {
-        let row = &rows[index];
+        // The buffer is append-only, so a visible index is present; a vanished
+        // row (a cleared buffer mid-layout) paints nothing rather than panic.
+        let Some(row) = rows.get(index) else {
+            return div().into_any_element();
+        };
         let roles = theme::accent_roles(theme::protocol_accent(
             RequestProtocol::WebSocket,
             HttpMethod::Get,
@@ -865,10 +892,12 @@ impl WebSocketPanel {
             WsDirection::Incoming => "↓",
             WsDirection::Outgoing => "↑",
         };
-        let preview = if row.preview.is_empty() {
-            i18n::t(Key::WsEmptyPayload).to_owned()
+        let preview: SharedString = if row.preview.is_empty() {
+            SharedString::new_static(i18n::t(Key::WsEmptyPayload))
         } else {
-            row.preview.clone()
+            // The row's preview was prepared once; the element shares it
+            // instead of copying the text.
+            SharedString::new(row.preview.clone())
         };
         let copy_rows = rows.clone();
         let toggle_panel = panel.clone();
@@ -943,7 +972,7 @@ impl WebSocketPanel {
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     if let Some(row) = copy_rows.get(index) {
-                        cx.write_to_clipboard(ClipboardItem::new_string(row.text.clone()));
+                        cx.write_to_clipboard(ClipboardItem::new_string(row.text.to_string()));
                     }
                 }),
             )
@@ -1762,7 +1791,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::ws_session::PAYLOAD_DISPLAY_LIMIT;
+    use crate::ws_session::{FrameRow, PAYLOAD_DISPLAY_LIMIT};
 
     fn row(binary: bool, payload: &[u8], size: usize, truncated: bool) -> FrameRow {
         FrameRow::new(
@@ -1777,8 +1806,8 @@ mod tests {
 
     #[test]
     fn text_payloads_stay_readable_and_binary_payloads_render_as_hex() {
-        assert_eq!(row(false, b"hello", 5, false).text, "hello");
-        assert_eq!(row(true, &[0x00, 0xff, 0x10], 3, false).text, "00 ff 10");
+        assert_eq!(&*row(false, b"hello", 5, false).text, "hello");
+        assert_eq!(&*row(true, &[0x00, 0xff, 0x10], 3, false).text, "00 ff 10");
     }
 
     #[test]
@@ -1790,7 +1819,7 @@ mod tests {
 
     #[test]
     fn the_preview_names_the_first_line_only() {
-        assert_eq!(row(false, b"first\nsecond", 12, false).preview, "first…");
+        assert_eq!(&*row(false, b"first\nsecond", 12, false).preview, "first…");
     }
 
     #[test]

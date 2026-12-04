@@ -11,8 +11,10 @@
 //! Loading moves those entries to the machine-local directory once, leaving
 //! behind anything that cannot move and reporting it.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,8 +23,8 @@ use uuid::Uuid;
 
 use crate::binary::{SNIFF_LIMIT, classify};
 use crate::model::{
-    HttpMethod, KeyValue, RequestBody, RequestId, RequestProtocol, RequestSpec, ResponseCookie,
-    ResponseRecord, SCHEMA_VERSION,
+    FileFingerprint, HttpMethod, KeyValue, RequestBody, RequestId, RequestProtocol, RequestSpec,
+    ResponseCookie, ResponseRecord, SCHEMA_VERSION,
 };
 use crate::session::canonical_root;
 use crate::storage::{
@@ -43,6 +45,19 @@ pub const HISTORY_BODY_LIMIT: usize = 512 * 1024;
 pub const REDACTED_VALUE: &str = "***";
 
 const HISTORY_SCHEMA_VERSION: u32 = SCHEMA_VERSION;
+
+/// Version of the derived metadata index beside the entry files. It changes
+/// when the index record shape changes, independently of the entry schema.
+const HISTORY_INDEX_VERSION: u32 = 1;
+
+/// Name of the derived metadata index. It deliberately has no `.json`
+/// extension: the history scan treats every `.json` file in the directory as
+/// an entry.
+const HISTORY_INDEX_FILE: &str = "history-index";
+
+/// Counts metadata scans so a test can prove a valid index avoids them.
+#[cfg(test)]
+static METADATA_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 const fn default_schema_version() -> u32 {
     HISTORY_SCHEMA_VERSION
@@ -108,6 +123,27 @@ impl RequestSnapshot {
             headers: spec.headers.clone(),
             query: spec.query.clone(),
             body: spec.body.clone(),
+            timeout_ms: spec.timeout_ms,
+        }
+    }
+
+    /// Moves the request fields out of `spec`, excluding its identity.
+    ///
+    /// This is [`Self::from_spec`] for a draft Send already owns: a request
+    /// body held in memory moves into the snapshot instead of being cloned,
+    /// which matters for a large body recorded on every send. The URL is still
+    /// built by [`join_url_query`], because the snapshot stores the composed
+    /// target string rather than the rows alone.
+    pub fn from_spec_owned(spec: RequestSpec) -> Self {
+        let url = join_url_query(&spec.url, &spec.query);
+        Self {
+            method: spec.method,
+            url,
+            protocol: spec.protocol,
+            subprotocols: spec.subprotocols,
+            headers: spec.headers,
+            query: spec.query,
+            body: spec.body,
             timeout_ms: spec.timeout_ms,
         }
     }
@@ -293,6 +329,21 @@ impl StoredResponse {
             cookies: Vec::new(),
         }
     }
+
+    /// The same response without its stored body text. The metadata fields,
+    /// including the retained size, stay intact.
+    fn without_body(&self) -> Self {
+        Self {
+            status: self.status,
+            headers: self.headers.clone(),
+            body: String::new(),
+            body_bytes: self.body_bytes,
+            body_limited: self.body_limited,
+            truncated: self.truncated,
+            binary: self.binary.clone(),
+            cookies: self.cookies.clone(),
+        }
+    }
 }
 
 /// How a session ended, as stored in history.
@@ -422,14 +473,32 @@ impl HistoryEntry {
         spec: &RequestSpec,
         outcome: HistoryOutcome,
     ) -> Self {
-        let mut request = RequestSnapshot::from_spec(spec);
-        redact_request_headers(&mut request.headers);
+        Self::from_snapshot(
+            timestamp_ms,
+            duration_ms,
+            RequestSnapshot::from_spec(spec),
+            outcome,
+        )
+    }
+
+    /// Creates an entry from an owned snapshot, redacting sensitive headers.
+    ///
+    /// Send builds the snapshot by moving its unresolved draft, so recording a
+    /// large request body adds no copy of that body. Redaction runs here so
+    /// every constructor records sensitive values the same way.
+    pub fn from_snapshot(
+        timestamp_ms: u64,
+        duration_ms: u64,
+        mut snapshot: RequestSnapshot,
+        outcome: HistoryOutcome,
+    ) -> Self {
+        redact_request_headers(&mut snapshot.headers);
         Self {
             schema_version: HISTORY_SCHEMA_VERSION,
             id: HistoryId::new(),
             timestamp_ms,
             duration_ms,
-            request,
+            request: snapshot,
             source_request_id: None,
             outcome,
         }
@@ -440,6 +509,37 @@ impl HistoryEntry {
     pub fn with_source(mut self, source: Option<RequestId>) -> Self {
         self.source_request_id = source;
         self
+    }
+
+    /// The entry's row metadata without stored response bodies. The request
+    /// snapshot is kept in full because search and linking read it; only the
+    /// response and handshake body text is dropped.
+    pub fn metadata(&self) -> Self {
+        Self {
+            schema_version: self.schema_version,
+            id: self.id,
+            timestamp_ms: self.timestamp_ms,
+            duration_ms: self.duration_ms,
+            request: self.request.clone(),
+            source_request_id: self.source_request_id,
+            outcome: match &self.outcome {
+                HistoryOutcome::Response(response) => {
+                    HistoryOutcome::Response(response.without_body())
+                }
+                HistoryOutcome::Session(session) => HistoryOutcome::Session(StoredSession {
+                    handshake: session.handshake.as_ref().map(StoredResponse::without_body),
+                    end: session.end.clone(),
+                    frames_sent: session.frames_sent,
+                    frames_received: session.frames_received,
+                    bytes_sent: session.bytes_sent,
+                    bytes_received: session.bytes_received,
+                }),
+                HistoryOutcome::Failed { message } => HistoryOutcome::Failed {
+                    message: message.clone(),
+                },
+                HistoryOutcome::Cancelled => HistoryOutcome::Cancelled,
+            },
+        }
     }
 
     pub fn completed(timestamp_ms: u64, spec: &RequestSpec, response: &ResponseRecord) -> Self {
@@ -470,6 +570,53 @@ impl HistoryEntry {
         Self::new(timestamp_ms, duration_ms, spec, HistoryOutcome::Cancelled)
     }
 
+    /// [`Self::completed`] from an owned snapshot.
+    ///
+    /// `duration_ms` is the exchange duration the caller recorded, which Send
+    /// takes from the response exactly as [`Self::completed`] does.
+    pub fn completed_from_snapshot(
+        timestamp_ms: u64,
+        duration_ms: u64,
+        snapshot: RequestSnapshot,
+        response: &ResponseRecord,
+    ) -> Self {
+        Self::from_snapshot(
+            timestamp_ms,
+            duration_ms,
+            snapshot,
+            HistoryOutcome::Response(StoredResponse::from_record(response)),
+        )
+    }
+
+    /// [`Self::failed`] from an owned snapshot.
+    pub fn failed_from_snapshot(
+        timestamp_ms: u64,
+        duration_ms: u64,
+        snapshot: RequestSnapshot,
+        message: String,
+    ) -> Self {
+        Self::from_snapshot(
+            timestamp_ms,
+            duration_ms,
+            snapshot,
+            HistoryOutcome::Failed { message },
+        )
+    }
+
+    /// [`Self::cancelled`] from an owned snapshot.
+    pub fn cancelled_from_snapshot(
+        timestamp_ms: u64,
+        duration_ms: u64,
+        snapshot: RequestSnapshot,
+    ) -> Self {
+        Self::from_snapshot(
+            timestamp_ms,
+            duration_ms,
+            snapshot,
+            HistoryOutcome::Cancelled,
+        )
+    }
+
     /// Records a WebSocket session. The summary is built from events the
     /// transport reported, never from frame payloads.
     pub fn session(
@@ -493,10 +640,217 @@ impl Versioned for HistoryEntry {
     }
 }
 
+/// The metadata-only shape of a stored response.
+///
+/// The full entry's `body` field is deliberately absent. Serde skips unknown
+/// fields without retaining their value, so a metadata scan of an entry file
+/// never allocates the stored body bytes.
+#[derive(Debug, Deserialize)]
+struct StoredResponseMetadata {
+    status: u16,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    body_bytes: u64,
+    #[serde(default)]
+    body_limited: bool,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    binary: Option<StoredBinary>,
+    #[serde(default)]
+    cookies: Vec<ResponseCookie>,
+}
+
+impl From<StoredResponseMetadata> for StoredResponse {
+    fn from(metadata: StoredResponseMetadata) -> Self {
+        Self {
+            status: metadata.status,
+            headers: metadata.headers,
+            body: String::new(),
+            body_bytes: metadata.body_bytes,
+            body_limited: metadata.body_limited,
+            truncated: metadata.truncated,
+            binary: metadata.binary,
+            cookies: metadata.cookies,
+        }
+    }
+}
+
+/// The metadata-only shape of a stored session.
+#[derive(Debug, Deserialize)]
+struct StoredSessionMetadata {
+    #[serde(default)]
+    handshake: Option<StoredResponseMetadata>,
+    end: SessionEnd,
+    #[serde(default)]
+    frames_sent: u64,
+    #[serde(default)]
+    frames_received: u64,
+    #[serde(default)]
+    bytes_sent: u64,
+    #[serde(default)]
+    bytes_received: u64,
+}
+
+impl From<StoredSessionMetadata> for StoredSession {
+    fn from(metadata: StoredSessionMetadata) -> Self {
+        Self {
+            handshake: metadata.handshake.map(StoredResponse::from),
+            end: metadata.end,
+            frames_sent: metadata.frames_sent,
+            frames_received: metadata.frames_received,
+            bytes_sent: metadata.bytes_sent,
+            bytes_received: metadata.bytes_received,
+        }
+    }
+}
+
+/// The metadata-only shape of an entry outcome.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+enum HistoryOutcomeMetadata {
+    Response(StoredResponseMetadata),
+    Session(StoredSessionMetadata),
+    Failed { message: String },
+    Cancelled,
+}
+
+impl From<HistoryOutcomeMetadata> for HistoryOutcome {
+    fn from(metadata: HistoryOutcomeMetadata) -> Self {
+        match metadata {
+            HistoryOutcomeMetadata::Response(response) => Self::Response(response.into()),
+            HistoryOutcomeMetadata::Session(session) => Self::Session(session.into()),
+            HistoryOutcomeMetadata::Failed { message } => Self::Failed { message },
+            HistoryOutcomeMetadata::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// The metadata-only shape of one entry file.
+#[derive(Debug, Deserialize)]
+struct HistoryEntryMetadata {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+    id: HistoryId,
+    timestamp_ms: u64,
+    duration_ms: u64,
+    request: RequestSnapshot,
+    #[serde(default)]
+    source_request_id: Option<RequestId>,
+    outcome: HistoryOutcomeMetadata,
+}
+
+impl From<HistoryEntryMetadata> for HistoryEntry {
+    fn from(metadata: HistoryEntryMetadata) -> Self {
+        Self {
+            schema_version: metadata.schema_version,
+            id: metadata.id,
+            timestamp_ms: metadata.timestamp_ms,
+            duration_ms: metadata.duration_ms,
+            request: metadata.request,
+            source_request_id: metadata.source_request_id,
+            outcome: metadata.outcome.into(),
+        }
+    }
+}
+
+/// One entry's metadata plus the fingerprint that validates it against its
+/// file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HistoryIndexEntry {
+    fingerprint: FileFingerprint,
+    metadata: HistoryEntry,
+}
+
+/// The derived history index. It is rebuilt from entry files when missing,
+/// unparseable, of another version, or inconsistent with the directory.
+#[derive(Debug, Serialize, Deserialize)]
+struct HistoryIndexDocument {
+    index_version: u32,
+    entry_schema_version: u32,
+    entries: Vec<HistoryIndexEntry>,
+}
+
+/// The borrowed form written by a rebuild, so writing the index clones no
+/// entry metadata.
+#[derive(Serialize)]
+struct HistoryIndexDocumentRef<'a> {
+    index_version: u32,
+    entry_schema_version: u32,
+    entries: Vec<HistoryIndexEntryRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct HistoryIndexEntryRef<'a> {
+    fingerprint: &'a FileFingerprint,
+    metadata: &'a HistoryEntry,
+}
+
+/// One entry file found while loading.
+struct HistoryFile {
+    stem: String,
+    path: PathBuf,
+    fingerprint: Option<FileFingerprint>,
+}
+
+/// The metadata rebuilt from entry files, with what a valid index write needs.
+struct RebuiltHistory {
+    entries: Vec<HistoryEntry>,
+    fingerprints: HashMap<HistoryId, FileFingerprint>,
+    issues: Vec<StorageIssue>,
+    /// `false` when a file could not be read or fingerprinted, so no index can
+    /// represent the directory exactly.
+    complete: bool,
+}
+
+/// Reads one entry file through the metadata-only shape.
+///
+/// The file is parsed from a buffered reader so the stored body text is never
+/// materialized. A newer entry schema is rejected exactly as a full read
+/// rejects it.
+fn read_entry_metadata(path: &Path) -> Result<HistoryEntry, StorageError> {
+    #[cfg(test)]
+    METADATA_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = fs::File::open(path).map_err(|error| io_error(path, error))?;
+    let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
+    let metadata = HistoryEntryMetadata::deserialize(&mut deserializer).map_err(|error| {
+        StorageError::Parse {
+            path: path.to_path_buf(),
+            format: "JSON",
+            message: error.to_string(),
+        }
+    })?;
+    deserializer.end().map_err(|error| StorageError::Parse {
+        path: path.to_path_buf(),
+        format: "JSON",
+        message: error.to_string(),
+    })?;
+    if metadata.schema_version > HISTORY_SCHEMA_VERSION {
+        return Err(StorageError::UnsupportedSchema {
+            path: path.to_path_buf(),
+            found: metadata.schema_version,
+            supported: HISTORY_SCHEMA_VERSION,
+        });
+    }
+    Ok(metadata.into())
+}
+
+/// Sorts entries newest first, then by id descending.
+fn sort_entries(entries: &mut [HistoryEntry]) {
+    entries.sort_by(|a, b| {
+        b.timestamp_ms
+            .cmp(&a.timestamp_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+}
+
 /// The result of loading the history directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedHistory {
-    /// Entries sorted by timestamp descending, then id descending.
+    /// Entries sorted by timestamp descending, then id descending. Stored
+    /// response bodies are not loaded; use [`HistoryStore::read_entry`] for a
+    /// full entry.
     pub entries: Vec<HistoryEntry>,
     /// Per-file problems; affected entries are absent from `entries`.
     pub issues: Vec<StorageIssue>,
@@ -531,11 +885,25 @@ impl HistoryStore {
         Self::resolve_in(workspace_root, crate::paths::home())
     }
 
+    /// Resolves the machine-local directory from a canonical root the caller
+    /// already computed, avoiding a second canonicalization at startup.
+    pub fn resolve_keyed(workspace_root: &Path, key: &str) -> Option<Self> {
+        Self::resolve_keyed_in(workspace_root, key, crate::paths::home())
+    }
+
     /// The injectable form of [`Self::resolve`], taking the already-resolved
     /// product directory under the platform data directory.
     pub(crate) fn resolve_in(workspace_root: &Path, data_home: Option<PathBuf>) -> Option<Self> {
-        let data_home = data_home?;
         let key = canonical_root(workspace_root);
+        Self::resolve_keyed_in(workspace_root, &key, data_home)
+    }
+
+    fn resolve_keyed_in(
+        workspace_root: &Path,
+        key: &str,
+        data_home: Option<PathBuf>,
+    ) -> Option<Self> {
+        let data_home = data_home?;
         let name = Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes());
         Some(Self {
             root: data_home
@@ -584,10 +952,21 @@ impl HistoryStore {
         self.root.join(format!("{id}.{DOCUMENT_EXTENSION}"))
     }
 
-    /// Loads every valid entry, creating the directory when missing.
+    /// The derived metadata index beside the entry files.
+    fn index_file(&self) -> PathBuf {
+        self.root.join(HISTORY_INDEX_FILE)
+    }
+
+    /// Loads every valid entry's metadata, creating the directory when
+    /// missing.
     ///
+    /// A valid derived index supplies the metadata without opening entry
+    /// files. When it is missing or inconsistent, each entry file is read
+    /// through the metadata-only shape and the index is rewritten atomically.
     /// A legacy in-workspace directory is migrated first, so the entries it
     /// held are part of this load.
+    ///
+    /// The returned entries carry no stored response body text.
     pub fn load(&self) -> Result<LoadedHistory, StorageError> {
         ensure_dir(&self.root)?;
         cleanup_temporary_files(&self.root);
@@ -598,23 +977,165 @@ impl HistoryStore {
         }
 
         let read_dir = fs::read_dir(&self.root).map_err(|error| io_error(&self.root, error))?;
-        let mut entries = Vec::new();
-        for (_, path) in documents_by_stem(read_dir, &self.root, "history", &mut issues) {
-            match read_versioned::<HistoryEntry>(&path) {
-                Ok(entry) => entries.push(entry),
+        let files: Vec<HistoryFile> =
+            documents_by_stem(read_dir, &self.root, "history", &mut issues)
+                .into_iter()
+                .map(|(stem, path)| HistoryFile {
+                    fingerprint: FileFingerprint::from_path(&path),
+                    stem,
+                    path,
+                })
+                .collect();
+
+        // A listing problem means the directory cannot be trusted to match the
+        // index; report it and rebuild from the files that were listed.
+        if issues.is_empty()
+            && let Some(mut entries) = self.load_valid_index(&files)
+        {
+            sort_entries(&mut entries);
+            return Ok(LoadedHistory { entries, issues });
+        }
+
+        let rebuilt = self.rebuild_index(&files);
+        issues.extend(rebuilt.issues);
+        let mut entries = rebuilt.entries;
+        sort_entries(&mut entries);
+        // The index is derived: a write failure costs a rebuild next time and
+        // never fails the load or hides an entry.
+        if issues.is_empty() && rebuilt.complete {
+            let _ = self.write_index(&entries, &rebuilt.fingerprints);
+        }
+        Ok(LoadedHistory { entries, issues })
+    }
+
+    /// Returns the index's metadata when it describes the directory exactly.
+    ///
+    /// Every file must have a record whose fingerprint matches, and every
+    /// record must name a file. A mismatch, unparseable document, or another
+    /// version returns `None` so the caller rebuilds.
+    fn load_valid_index(&self, files: &[HistoryFile]) -> Option<Vec<HistoryEntry>> {
+        let contents = fs::read_to_string(self.index_file()).ok()?;
+        let document: HistoryIndexDocument = serde_json::from_str(&contents).ok()?;
+        if document.index_version != HISTORY_INDEX_VERSION
+            || document.entry_schema_version != HISTORY_SCHEMA_VERSION
+            || document.entries.len() != files.len()
+        {
+            return None;
+        }
+        let mut records: HashMap<String, &HistoryIndexEntry> =
+            HashMap::with_capacity(document.entries.len());
+        for record in &document.entries {
+            if record.metadata.schema_version > HISTORY_SCHEMA_VERSION {
+                return None;
+            }
+            let key = record.metadata.id.to_string();
+            if records.insert(key, record).is_some() {
+                return None;
+            }
+        }
+        for file in files {
+            let record = records.remove(&file.stem)?;
+            let fingerprint = file.fingerprint.as_ref()?;
+            if !record.fingerprint.matches(fingerprint) {
+                return None;
+            }
+        }
+        if !records.is_empty() {
+            return None;
+        }
+        Some(
+            document
+                .entries
+                .into_iter()
+                .map(|record| record.metadata)
+                .collect(),
+        )
+    }
+
+    /// Reads every listed entry file's metadata and pairs it with the file's
+    /// fingerprint for a later index write.
+    fn rebuild_index(&self, files: &[HistoryFile]) -> RebuiltHistory {
+        let mut entries = Vec::with_capacity(files.len());
+        let mut fingerprints = HashMap::with_capacity(files.len());
+        let mut issues = Vec::new();
+        let mut complete = true;
+        let mut ids = HashSet::with_capacity(files.len());
+        for file in files {
+            match read_entry_metadata(&file.path) {
+                Ok(entry) => {
+                    if !ids.insert(entry.id) {
+                        // Two files claim one id: the index cannot name both.
+                        complete = false;
+                    }
+                    match &file.fingerprint {
+                        Some(fingerprint) => {
+                            fingerprints.insert(entry.id, fingerprint.clone());
+                        }
+                        None => complete = false,
+                    }
+                    entries.push(entry);
+                }
                 Err(error) => {
+                    complete = false;
                     if let Some(issue) = StorageIssue::from_error(&error) {
                         issues.push(issue);
                     }
                 }
             }
         }
-        entries.sort_by(|a, b| {
-            b.timestamp_ms
-                .cmp(&a.timestamp_ms)
-                .then_with(|| b.id.cmp(&a.id))
-        });
-        Ok(LoadedHistory { entries, issues })
+        RebuiltHistory {
+            entries,
+            fingerprints,
+            issues,
+            complete,
+        }
+    }
+
+    /// Atomically replaces the index with `entries`' metadata.
+    fn write_index(
+        &self,
+        entries: &[HistoryEntry],
+        fingerprints: &HashMap<HistoryId, FileFingerprint>,
+    ) -> Result<(), StorageError> {
+        let records = entries
+            .iter()
+            .map(|entry| {
+                let fingerprint =
+                    fingerprints
+                        .get(&entry.id)
+                        .ok_or_else(|| StorageError::InvalidEntry {
+                            path: self.index_file(),
+                            reason: format!("no fingerprint for history entry {}", entry.id),
+                        })?;
+                Ok(HistoryIndexEntryRef {
+                    fingerprint,
+                    metadata: entry,
+                })
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let document = HistoryIndexDocumentRef {
+            index_version: HISTORY_INDEX_VERSION,
+            entry_schema_version: HISTORY_SCHEMA_VERSION,
+            entries: records,
+        };
+        write_document_atomic(&self.index_file(), &document)
+    }
+
+    /// Reads one full entry file, including its stored body, when a selected
+    /// entry is first presented.
+    ///
+    /// The file's internal id must name the requested entry so a renamed or
+    /// copied file can never present another entry's body.
+    pub fn read_entry(&self, id: HistoryId) -> Result<HistoryEntry, StorageError> {
+        let path = self.entry_file(id);
+        let entry: HistoryEntry = read_versioned(&path)?;
+        if entry.id != id {
+            return Err(StorageError::InvalidEntry {
+                path,
+                reason: "the entry id does not match its file name".to_owned(),
+            });
+        }
+        Ok(entry)
     }
 
     /// Moves the entries of a legacy in-workspace `history/` directory into
@@ -698,8 +1219,13 @@ impl HistoryStore {
     }
 
     /// Deletes one entry; a file that is already gone is treated as success.
+    ///
+    /// The derived index is dropped so it never describes a deleted entry;
+    /// the next load rebuilds it from the remaining files.
     pub fn remove(&self, id: HistoryId) -> Result<(), StorageError> {
-        remove_document(&self.entry_file(id))
+        let result = remove_document(&self.entry_file(id));
+        let _ = fs::remove_file(self.index_file());
+        result
     }
 
     /// Deletes every history entry. Other files in
@@ -729,6 +1255,8 @@ impl HistoryStore {
                 first_error.get_or_insert((path, error));
             }
         }
+        // The index holds entry metadata, so clearing history clears it too.
+        let _ = fs::remove_file(self.index_file());
         match first_error {
             Some((path, error)) => Err(io_error(&path, error)),
             None => Ok(()),
@@ -816,6 +1344,66 @@ mod tests {
             &BTreeMap::from([("host".to_owned(), "example.test".to_owned())]),
             None,
         )
+    }
+
+    #[test]
+    fn owned_snapshot_matches_the_borrowed_one() {
+        let borrowed = RequestSnapshot::from_spec(&spec());
+        let owned = RequestSnapshot::from_spec_owned(spec());
+        assert_eq!(owned, borrowed);
+        assert_eq!(owned.url, "https://example.test/users?page=2");
+    }
+
+    #[test]
+    fn snapshot_constructors_record_the_same_entries() {
+        let response = record(br#"{"ok":true}"#, false);
+
+        let expected_completed = HistoryEntry::completed(9, &spec(), &response);
+        let completed = HistoryEntry::completed_from_snapshot(
+            9,
+            expected_completed.duration_ms,
+            RequestSnapshot::from_spec(&spec()),
+            &response,
+        );
+        assert_eq!(completed.request, expected_completed.request);
+        assert_eq!(completed.duration_ms, 42);
+        assert_eq!(completed.outcome, expected_completed.outcome);
+
+        let expected_failed = HistoryEntry::failed(11, 7, &spec(), "boom".into());
+        let failed = HistoryEntry::failed_from_snapshot(
+            11,
+            7,
+            RequestSnapshot::from_spec(&spec()),
+            "boom".into(),
+        );
+        assert_eq!(failed.request, expected_failed.request);
+        assert_eq!(failed.duration_ms, expected_failed.duration_ms);
+        assert_eq!(failed.outcome, expected_failed.outcome);
+
+        let expected_cancelled = HistoryEntry::cancelled(12, 8, &spec());
+        let cancelled =
+            HistoryEntry::cancelled_from_snapshot(12, 8, RequestSnapshot::from_spec(&spec()));
+        assert_eq!(cancelled.request, expected_cancelled.request);
+        assert_eq!(cancelled.duration_ms, expected_cancelled.duration_ms);
+        assert_eq!(cancelled.outcome, expected_cancelled.outcome);
+    }
+
+    #[test]
+    fn from_snapshot_redacts_sensitive_headers() {
+        let entry = HistoryEntry::from_snapshot(
+            5,
+            6,
+            RequestSnapshot::from_spec(&spec()),
+            HistoryOutcome::Cancelled,
+        );
+        assert_eq!(entry.request.headers[1].value, REDACTED_VALUE);
+        assert_eq!(entry.request.headers[2].value, REDACTED_VALUE);
+        assert_eq!(entry.request.headers[3].value, "keep-me");
+        assert_eq!(
+            entry.request.body,
+            spec().body,
+            "the snapshot keeps the body as written"
+        );
     }
 
     #[test]
@@ -1357,10 +1945,14 @@ mod tests {
         let collections = dir.path().join("collections");
         fs::create_dir_all(&collections).expect("collections dir");
         fs::write(collections.join("keep.bin"), "workspace data").expect("collection file");
+        store.load().expect("build the index");
+        let index = store.index_file();
+        assert!(index.is_file());
 
         store.clear().expect("clear");
 
         assert!(!store.entry_file(entry.id).exists());
+        assert!(!index.exists(), "clearing history clears its derived index");
         assert!(store.root().join("keep.txt").is_file());
         assert!(collections.join("keep.bin").is_file());
         assert!(store.load().expect("load").entries.is_empty());
@@ -1420,6 +2012,210 @@ mod tests {
     /// The old layout kept `history/` inside the workspace. Loading a resolved
     /// store moves those entries out, once, and removes the directory.
     #[test]
+    fn load_returns_metadata_only_in_the_existing_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HistoryStore::at(dir.path().join("history"));
+        let mut recorded = Vec::new();
+        for timestamp in [10, 30, 20] {
+            let entry = entry(timestamp);
+            store.append(&entry).expect("append");
+            recorded.push(entry);
+        }
+
+        let loaded = store.load().expect("load");
+
+        assert_eq!(
+            loaded
+                .entries
+                .iter()
+                .map(|entry| entry.timestamp_ms)
+                .collect::<Vec<_>>(),
+            vec![30, 20, 10]
+        );
+        for entry in &loaded.entries {
+            let stored = entry.outcome.response().expect("a response");
+            assert!(
+                stored.body.is_empty(),
+                "the startup load retains no stored body"
+            );
+            assert_eq!(
+                stored.body_bytes,
+                recorded
+                    .iter()
+                    .find(|recorded| recorded.id == entry.id)
+                    .expect("the recorded entry")
+                    .outcome
+                    .response()
+                    .expect("a recorded response")
+                    .body_bytes,
+                "the retained size stays available as metadata"
+            );
+        }
+        assert!(store.index_file().is_file(), "the load writes the index");
+        assert_eq!(
+            store
+                .index_file()
+                .extension()
+                .and_then(|value| value.to_str()),
+            None,
+            "the index has a name the entry scan ignores"
+        );
+    }
+
+    #[test]
+    fn loading_five_hundred_entries_retains_no_bodies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HistoryStore::at(dir.path().join("history"));
+        for timestamp in 0..500 {
+            store.append(&entry(timestamp)).expect("append");
+        }
+
+        let loaded = store.load().expect("load");
+
+        assert_eq!(loaded.entries.len(), 500, "every entry is listed");
+        assert_eq!(loaded.entries[0].timestamp_ms, 499, "newest first");
+        assert_eq!(loaded.entries[499].timestamp_ms, 0, "oldest last");
+        assert!(
+            loaded.entries.iter().all(|entry| {
+                entry
+                    .outcome
+                    .response()
+                    .expect("a stored response")
+                    .body
+                    .is_empty()
+            }),
+            "no stored body is retained after startup"
+        );
+    }
+
+    #[test]
+    fn a_valid_index_is_loaded_without_reading_entry_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HistoryStore::at(dir.path().join("history"));
+        let entry = entry(10);
+        store.append(&entry).expect("append");
+        store.load().expect("the first load builds the index");
+
+        METADATA_READS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let loaded = store.load().expect("load through the index");
+
+        assert_eq!(
+            METADATA_READS.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a valid index never opens an entry file"
+        );
+        assert_eq!(loaded.entries, vec![entry.metadata()]);
+    }
+
+    #[test]
+    fn the_index_rebuilds_when_missing_corrupt_old_or_inconsistent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HistoryStore::at(dir.path().join("history"));
+        let first = entry(10);
+        store.append(&first).expect("append");
+        let entry_path = store.entry_file(first.id);
+        let entry_bytes = fs::read(&entry_path).expect("read the entry");
+        let index = store.index_file();
+
+        // Missing: the first load scans and writes it.
+        assert!(!index.exists());
+        let loaded = store.load().expect("load without an index");
+        assert_eq!(loaded.entries, vec![first.metadata()]);
+        assert!(index.is_file(), "the rebuild writes the index");
+
+        // Unparseable: the rebuild repairs it.
+        fs::write(&index, "not: [valid").expect("corrupt index");
+        METADATA_READS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let loaded = store.load().expect("load with a corrupt index");
+        assert_eq!(
+            METADATA_READS.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a corrupt index triggers one metadata scan"
+        );
+        assert_eq!(loaded.entries, vec![first.metadata()]);
+        let repaired = fs::read_to_string(&index).expect("the index was rewritten");
+        let parsed: HistoryIndexDocument =
+            serde_json::from_str(&repaired).expect("the repaired index parses");
+        assert_eq!(parsed.index_version, HISTORY_INDEX_VERSION);
+
+        // Older schema: another index version is ignored and rebuilt.
+        let mut document: serde_json::Value = serde_json::from_str(&repaired).expect("index JSON");
+        document["index_version"] = serde_json::json!(HISTORY_INDEX_VERSION - 1);
+        fs::write(
+            &index,
+            serde_json::to_vec(&document).expect("encode the old index"),
+        )
+        .expect("write an old index");
+        METADATA_READS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let loaded = store.load().expect("load with an old index");
+        assert_eq!(METADATA_READS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(loaded.entries, vec![first.metadata()]);
+
+        // Inconsistent: a new entry file is not in the index.
+        let second = entry(20);
+        store.append(&second).expect("append a second entry");
+        METADATA_READS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let loaded = store.load().expect("load with an inconsistent index");
+        assert_eq!(
+            METADATA_READS.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "every entry is rescanned when the directory changed"
+        );
+        assert_eq!(loaded.entries, vec![second.metadata(), first.metadata()]);
+
+        assert_eq!(
+            fs::read(&entry_path).expect("the entry is still readable"),
+            entry_bytes,
+            "a rebuild never modifies an entry file"
+        );
+    }
+
+    #[test]
+    fn read_entry_returns_the_full_body_once_selected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HistoryStore::at(dir.path().join("history"));
+        let entry = entry(10);
+        store.append(&entry).expect("append");
+
+        let full = store.read_entry(entry.id).expect("read the entry");
+
+        assert_eq!(full, entry);
+        assert_eq!(
+            full.outcome.response().expect("a response").body,
+            r#"{"ok":true}"#
+        );
+        let other = HistoryId::new();
+        assert!(matches!(
+            store.read_entry(other),
+            Err(StorageError::InvalidEntry { .. })
+        ));
+    }
+
+    #[test]
+    fn an_interrupted_index_write_leaves_no_partial_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HistoryStore::at(dir.path().join("history"));
+        let entry = entry(10);
+        store.append(&entry).expect("append");
+        store.load().expect("build the index");
+        let before = fs::read(store.index_file()).expect("read the index");
+        let residue = store
+            .root()
+            .join(format!("history-index{}", ".posthaste-tmp"));
+        fs::write(&residue, "partial").expect("write residue");
+
+        let loaded = store.load().expect("load");
+
+        assert_eq!(loaded.entries, vec![entry.metadata()]);
+        assert!(!residue.exists(), "the interrupted write is cleaned up");
+        assert_eq!(
+            fs::read(store.index_file()).expect("read the index"),
+            before,
+            "the previous complete index stays"
+        );
+    }
+
+    #[test]
     fn loading_removes_leftover_temporary_files_and_keeps_the_entries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = HistoryStore::at(dir.path().join("history"));
@@ -1433,7 +2229,7 @@ mod tests {
 
         let loaded = store.load().expect("load");
 
-        assert_eq!(loaded.entries, vec![kept]);
+        assert_eq!(loaded.entries, vec![kept.metadata()]);
         assert!(
             !residue.exists(),
             "residue from an interrupted write is removed"
@@ -1461,7 +2257,7 @@ mod tests {
         let loaded = store.load().expect("load");
 
         assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
-        assert_eq!(loaded.entries, vec![entry.clone()]);
+        assert_eq!(loaded.entries, vec![entry.metadata()]);
         assert!(store.entry_file(entry.id).is_file());
         assert!(!legacy.exists(), "a fully migrated directory is removed");
     }
@@ -1482,7 +2278,7 @@ mod tests {
 
         let loaded = store.load().expect("load");
 
-        assert_eq!(loaded.entries, vec![kept.clone()]);
+        assert_eq!(loaded.entries, vec![kept.metadata()]);
         assert!(
             source.is_file(),
             "the duplicate is not overwritten or deleted"

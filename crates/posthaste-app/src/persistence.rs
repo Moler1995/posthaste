@@ -2,9 +2,9 @@
 //!
 //! The UI thread hands the writer an owned, typed payload and a path; it never
 //! encodes JSON or touches the filesystem for a saved document. The writer owns
-//! a single FIFO worker, so documents written by one handler keep their order,
-//! while a document changed again before the worker reaches it keeps only its
-//! latest state.
+//! a single worker that writes jobs in the order of their latest schedule, so a
+//! document changed again before the worker reaches it keeps only its latest
+//! state and moves to its newest position.
 //!
 //! Writes report back through [`WriteReport`]s. A report names the document and
 //! the generation of the payload that was written, so a slow write that lands
@@ -15,7 +15,7 @@
 //! not part of it. Callers may put a deadline on the wait; a timed-out flush
 //! leaves the write running in the background.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -32,18 +32,23 @@ use posthaste_core::model::{Collection, Environment, RequestId, RequestSpec, Wor
 use posthaste_core::preferences::Preferences;
 use posthaste_core::recents::RecentWorkspaces;
 use posthaste_core::session::SessionDocument;
-use posthaste_core::storage::{JsonStore, StorageError};
+use posthaste_core::storage::{JsonStore, StorageError, WorkspaceStore};
 
 /// How many wake-ups may wait for the worker. A wake-up names a document with
 /// pending state, so the queue never needs more entries than there are
 /// documents.
 const COMMAND_QUEUE: usize = 64;
 
+/// How many cache-only jobs one wake-up may drain while no document is
+/// waiting. Metadata is derived, so a burst of index refreshes must never
+/// starve a user-visible save.
+const CACHE_ONLY_BATCH: usize = 4;
+
 /// Which persisted document a job belongs to.
 ///
 /// The identity is the coalescing key: two schedules for the same document
-/// replace one another, while schedules for different documents keep their
-/// order.
+/// replace one another, while different documents are written in the order
+/// they were last scheduled.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Document {
     Preferences,
@@ -51,10 +56,23 @@ pub enum Document {
     Session,
     Cookies,
     Workspace,
-    Collection { slug: String },
-    Environment { slug: String },
-    Request { slug: String, id: RequestId },
-    HistoryEntry { id: HistoryId },
+    Collection {
+        slug: String,
+    },
+    Environment {
+        slug: String,
+    },
+    Request {
+        slug: String,
+        id: RequestId,
+    },
+    /// The derived request index for one collection.
+    RequestIndex {
+        slug: String,
+    },
+    HistoryEntry {
+        id: HistoryId,
+    },
 }
 
 impl Document {
@@ -69,8 +87,17 @@ impl Document {
             Self::Collection { slug } => format!("collection:{slug}"),
             Self::Environment { slug } => format!("environment:{slug}"),
             Self::Request { slug, id } => format!("request:{slug}/{id}"),
+            Self::RequestIndex { slug } => format!("index:{slug}"),
             Self::HistoryEntry { id } => format!("history:{id}"),
         }
+    }
+
+    /// Whether losing or delaying this write can only cost a cache rebuild.
+    ///
+    /// The worker drains these jobs after every queued document write, so a
+    /// user-visible save never waits behind derived metadata.
+    pub fn is_cache_only(&self) -> bool {
+        matches!(self, Self::RequestIndex { .. })
     }
 }
 
@@ -85,8 +112,21 @@ pub enum DocumentPayload {
     Collection(Box<Collection>),
     Environment(Box<Environment>),
     Request(Box<RequestSpec>),
+    /// Derived metadata written by the store itself rather than encoded here.
+    RequestIndex(RequestIndexWrite),
     HistoryEntry(Box<HistoryEntry>),
     Cookies(CookieWrite),
+}
+
+/// A request-index snapshot the worker writes at drain time.
+///
+/// The fingerprint can only be read after the matching request save lands, so
+/// the payload names the collection and lets the worker take the snapshot
+/// then. Successful or failed, the job never reports into SaveStatus.
+#[derive(Debug)]
+pub struct RequestIndexWrite {
+    pub store: WorkspaceStore,
+    pub slug: String,
 }
 
 /// One unit of work: a document identity, the generation of this payload, the
@@ -179,7 +219,6 @@ enum Command {
 #[derive(Debug, Default)]
 struct Pending {
     jobs: HashMap<Document, WriteJob>,
-    order: VecDeque<Document>,
 }
 
 impl Pending {
@@ -187,31 +226,33 @@ impl Pending {
         pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Stores `job` as the latest state of its document.
+    ///
+    /// Returns `true` when the document was not queued, so the caller knows a
+    /// wake-up is needed. A replaced job keeps its document identity but takes
+    /// its new generation as its write position.
     fn insert(&mut self, job: WriteJob) -> bool {
-        let first = !self.jobs.contains_key(&job.document);
-        if first {
-            self.order.push_back(job.document.clone());
-        }
-        self.jobs.insert(job.document.clone(), job);
-        first
+        self.jobs.insert(job.document.clone(), job).is_none()
     }
 
-    fn take_next(&mut self) -> Option<WriteJob> {
-        while let Some(document) = self.order.pop_front() {
-            if let Some(job) = self.jobs.remove(&document) {
-                return Some(job);
-            }
-        }
-        None
+    /// Takes the earliest-scheduled job from one lane.
+    ///
+    /// `cache_only` selects the derived-metadata lane; the worker asks for a
+    /// document first so index writes never run ahead of a save.
+    fn take_next(&mut self, cache_only: bool) -> Option<WriteJob> {
+        let document = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.document.is_cache_only() == cache_only)
+            .min_by_key(|(_, job)| job.generation)
+            .map(|(document, _)| document.clone())?;
+        self.jobs.remove(&document)
     }
 
+    /// Takes every queued job, earliest schedule first.
     fn take_all(&mut self) -> Vec<WriteJob> {
-        let mut jobs = Vec::with_capacity(self.jobs.len());
-        while let Some(document) = self.order.pop_front() {
-            if let Some(job) = self.jobs.remove(&document) {
-                jobs.push(job);
-            }
-        }
+        let mut jobs: Vec<WriteJob> = self.jobs.drain().map(|(_, job)| job).collect();
+        jobs.sort_by_key(|job| job.generation);
         jobs
     }
 
@@ -533,11 +574,23 @@ async fn run_worker(
         };
         match next {
             Next::Command(Command::Work) => {
-                let Some(job) = Pending::lock(&shared.pending).take_next() else {
+                let document = Pending::lock(&shared.pending).take_next(false);
+                if let Some(job) = document {
+                    let report = perform_write(&shared, &job);
+                    deliver(&shared, &reports, report).await;
                     continue;
-                };
-                let report = perform_write(&shared, &job);
-                deliver(&shared, &reports, report).await;
+                }
+                // No document is waiting, so spend this wake-up on a bounded
+                // batch of derived index writes. One wake-up remains queued per
+                // cache-only document, so a batch that stops early resumes on
+                // the next turn without eating into a document's slot.
+                for _ in 0..CACHE_ONLY_BATCH {
+                    let Some(job) = Pending::lock(&shared.pending).take_next(true) else {
+                        break;
+                    };
+                    let report = perform_write(&shared, &job);
+                    deliver(&shared, &reports, report).await;
+                }
             }
             #[cfg(test)]
             Next::Barrier(Barrier::Flush { jobs, ack }) => {
@@ -625,6 +678,15 @@ fn perform_write(shared: &Shared, job: &WriteJob) -> WriteReport {
 }
 
 fn write_payload(path: &Path, payload: &DocumentPayload) -> Result<(), String> {
+    // The index is not encoded from a payload: the worker snapshots the store's
+    // in-memory state now, after the request job ahead of it has landed, and
+    // reads each stale fingerprint from the saved file.
+    if let DocumentPayload::RequestIndex(write) = payload {
+        return write
+            .store
+            .write_index_snapshot(&write.slug)
+            .map_err(|error| error.to_string());
+    }
     if let DocumentPayload::Cookies(CookieWrite::Remove { .. }) = payload {
         return match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -641,6 +703,7 @@ fn write_payload(path: &Path, payload: &DocumentPayload) -> Result<(), String> {
         DocumentPayload::Collection(value) => store.encode(value.as_ref()),
         DocumentPayload::Environment(value) => store.encode_environment(value.as_ref()),
         DocumentPayload::Request(value) => store.encode(value.as_ref()),
+        DocumentPayload::RequestIndex(_) => unreachable!("request index writes return above"),
         DocumentPayload::HistoryEntry(value) => store.encode(value.as_ref()),
         DocumentPayload::Cookies(write) => {
             write.encode().map_err(|message| StorageError::Serialize {
@@ -899,6 +962,187 @@ mod tests {
             DocumentState::Saved
         );
         assert!(persistence.flush().await.is_success());
+    }
+
+    #[gpui::test]
+    async fn rapid_index_schedules_for_one_collection_coalesce(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = WorkspaceStore::at(dir.path());
+        let path = dir.path().join("index.json");
+        let persistence = background(cx);
+
+        for _ in 0..3 {
+            persistence.schedule(
+                Document::RequestIndex {
+                    slug: "demo".to_owned(),
+                },
+                path.clone(),
+                DocumentPayload::RequestIndex(RequestIndexWrite {
+                    store: store.clone(),
+                    slug: "demo".to_owned(),
+                }),
+            );
+        }
+        assert_eq!(persistence.write_count(), 0, "scheduling only queues");
+
+        let outcome = persistence.flush().await;
+
+        assert!(outcome.is_success(), "{outcome:?}");
+        assert_eq!(persistence.write_count(), 1, "the burst coalesced");
+    }
+
+    #[gpui::test]
+    async fn a_document_job_runs_before_a_queued_index_job(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = WorkspaceStore::at(dir.path());
+        let persistence = background(cx);
+        let reports = persistence.report_receiver();
+
+        // The index job is queued first, as at startup; a save that arrives
+        // afterwards must still be written first.
+        persistence.schedule(
+            Document::RequestIndex {
+                slug: "demo".to_owned(),
+            },
+            dir.path().join("index.json"),
+            DocumentPayload::RequestIndex(RequestIndexWrite {
+                store,
+                slug: "demo".to_owned(),
+            }),
+        );
+        persistence.schedule(
+            Document::Preferences,
+            dir.path().join("preferences.json"),
+            DocumentPayload::Preferences(Preferences::default()),
+        );
+
+        cx.run_until_parked();
+
+        let first = reports.try_recv().expect("first report");
+        let second = reports.try_recv().expect("second report");
+        assert_eq!(
+            first.document,
+            Document::Preferences,
+            "the document job goes first"
+        );
+        assert!(second.document.is_cache_only());
+        assert_eq!(persistence.write_count(), 2);
+    }
+
+    #[test]
+    fn the_pending_queue_prefers_document_jobs_over_derived_ones() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = WorkspaceStore::at(dir.path());
+        let mut pending = Pending::default();
+        for (generation, slug) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+            pending.insert(WriteJob {
+                document: Document::RequestIndex {
+                    slug: slug.to_owned(),
+                },
+                generation: generation as u64,
+                path: dir.path().join("index.json"),
+                payload: DocumentPayload::RequestIndex(RequestIndexWrite {
+                    store: store.clone(),
+                    slug: slug.to_owned(),
+                }),
+            });
+        }
+        pending.insert(WriteJob {
+            document: Document::Preferences,
+            generation: 5,
+            path: dir.path().join("preferences.json"),
+            payload: DocumentPayload::Preferences(Preferences::default()),
+        });
+
+        assert_eq!(
+            pending.take_next(false).map(|job| job.document),
+            Some(Document::Preferences),
+            "a document job outranks an earlier index job"
+        );
+        assert!(
+            pending.take_next(false).is_none(),
+            "the index lane is not served by the document lane"
+        );
+        let mut derived = Vec::new();
+        while let Some(job) = pending.take_next(true) {
+            derived.push(job.document);
+        }
+        assert_eq!(derived.len(), 5, "every derived job remains queueable");
+        assert!(
+            matches!(derived.first(), Some(Document::RequestIndex { slug }) if slug == "a"),
+            "the derived lane keeps its schedule order"
+        );
+    }
+
+    #[test]
+    fn writes_are_ordered_by_their_latest_schedule() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut pending = Pending::default();
+        // The payloads do not matter here; only the schedule order does.
+        let job = |document: Document, generation: u64, name: &str| WriteJob {
+            document,
+            generation,
+            path: dir.path().join(name),
+            payload: DocumentPayload::Preferences(Preferences::default()),
+        };
+        let request = Document::Request {
+            slug: "demo".to_owned(),
+            id: RequestId::new(),
+        };
+        let entry = Document::HistoryEntry {
+            id: HistoryId::new(),
+        };
+
+        // The request save queued before the run finished stays ahead of the
+        // entry; the session capture rescheduled after it follows the entry.
+        pending.insert(job(request.clone(), 0, "request.json"));
+        pending.insert(job(Document::Session, 1, "session.json"));
+        pending.insert(job(entry.clone(), 2, "history.json"));
+        pending.insert(job(Document::Session, 3, "session.json"));
+
+        assert_eq!(
+            pending.take_next(false).map(|job| job.document),
+            Some(request),
+            "a document queued before the entry is written first"
+        );
+        assert_eq!(
+            pending.take_next(false).map(|job| job.document),
+            Some(entry),
+            "the history entry follows the writes it depends on"
+        );
+        assert_eq!(
+            pending.take_next(false).map(|job| job.document),
+            Some(Document::Session),
+            "the session write that references the entry follows it"
+        );
+    }
+
+    #[test]
+    fn a_flush_writes_jobs_in_schedule_order() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut pending = Pending::default();
+        for (generation, document) in [
+            Document::Recents,
+            Document::Preferences,
+            Document::Workspace,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pending.insert(WriteJob {
+                document,
+                generation: generation as u64,
+                path: dir.path().join(format!("{generation}.json")),
+                payload: DocumentPayload::Preferences(Preferences::default()),
+            });
+        }
+
+        let generations: Vec<u64> = pending
+            .take_all()
+            .into_iter()
+            .map(|job| job.generation)
+            .collect();
+        assert_eq!(generations, vec![0, 1, 2]);
     }
 
     trait Loaded<T> {

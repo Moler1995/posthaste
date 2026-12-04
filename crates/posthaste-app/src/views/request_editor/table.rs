@@ -6,6 +6,14 @@ use gpui::MouseDownEvent;
 use super::*;
 use crate::views::context_menu::{self, ContextMenuEntry, ContextMenuItem};
 
+/// How many rows a table paints on its first frame, before its tab has been
+/// measured. Without a measured viewport the uniform list cannot mount its
+/// visible range, and the eager fallback would build every row — the one
+/// expensive frame a newly opened long table has. The editor paints this
+/// leading window, schedules one follow-up frame, and the measured viewport
+/// virtualizes the full table there.
+pub(super) const FIRST_FRAME_ROW_LIMIT: usize = 32;
+
 /// One table tab, read from the editor once per render.
 pub(super) struct TableView<'a> {
     pub(super) kind: RowKind,
@@ -38,6 +46,136 @@ impl<'a> TableView<'a> {
                 None
             },
             generation,
+        }
+    }
+}
+
+/// Where the active table's row block sits and how much of it fits.
+///
+/// The uniform list uses [`Self::height`] as its viewport, [`Self::first`] and
+/// [`Self::last`] as the range it will mount, and [`Self::offset`] as the
+/// positive distance the rows have scrolled. The editor uses the same numbers
+/// to decide whether a focus or menu target is on screen.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TableWindow {
+    /// The row block's viewport height, capped to the available space.
+    pub(super) height: Pixels,
+    /// The inner scroll offset, as a positive distance from the first row.
+    pub(super) offset: Pixels,
+    /// The first mounted row.
+    pub(super) first: usize,
+    /// One past the last mounted row.
+    pub(super) last: usize,
+    /// Whether the row block is taller than the available space.
+    pub(super) virtualized: bool,
+    /// Whether the outer tab scroller has been laid out yet.
+    pub(super) sized: bool,
+    /// The row block's window-space origin, for row anchors.
+    left: Pixels,
+    top: Pixels,
+    row_height: Pixels,
+}
+
+impl TableWindow {
+    /// Whether row `index` is inside the mounted range.
+    pub(super) fn row_visible(&self, index: usize) -> bool {
+        if !self.virtualized {
+            return true;
+        }
+        self.first <= index && index < self.last
+    }
+
+    /// Whether the whole row sits inside the row viewport. A row that is only
+    /// partly visible at an edge still scrolls, so focus lands on a complete
+    /// row and typing does not sit half outside the viewport.
+    pub(super) fn row_fully_visible(&self, index: usize) -> bool {
+        if !self.virtualized {
+            return true;
+        }
+        let top = self.row_height * index - self.offset;
+        top >= px(0.) && top + self.row_height <= self.height
+    }
+
+    /// The window-space top-left of row `index`.
+    fn row_origin(&self, index: usize) -> Point<Pixels> {
+        point(self.left, self.top + self.row_height * index - self.offset)
+    }
+}
+
+impl RequestEditor {
+    /// The row block's geometry for `kind`: how tall it can be, which rows the
+    /// uniform list mounts, and where the block sits in the window.
+    ///
+    /// The outer tab scroller's measured height is the budget. Everything the
+    /// table keeps fixed around the row block — generated headers, the card
+    /// header, the add action, and the file notice — is subtracted from it, so
+    /// a virtualized table exactly fills its tab and the outer scroller has
+    /// nothing left to scroll.
+    pub(super) fn table_window(&self, kind: RowKind) -> TableWindow {
+        let bounds = self.tab_scroll.bounds();
+        let viewport = bounds.size.height;
+        let outer_offset = self.tab_scroll.offset().y;
+        let sized = viewport > px(0.);
+        let count = self.rows(kind).len();
+        let row_height = layout::CONTROL;
+        let generated_rows = (kind == RowKind::Header)
+            .then_some(self.generated.len())
+            .filter(|rows| *rows > 0);
+        let generated_height = generated_rows.map_or(px(0.), |rows| {
+            type_role::MICRO.line_height() + space::S6 + row_height * rows
+        });
+        let notice_height = (kind == RowKind::Multipart && self.file_notice.is_some())
+            .then(|| type_role::META.line_height());
+        // The card header sits above the row block inside the card; the add
+        // action follows the card; the notice follows the add action. The root
+        // separates these children with S8 gaps.
+        let mut above = px(24.);
+        if generated_rows.is_some() {
+            above += generated_height + space::S8;
+        }
+        let mut below = space::S8 + px(24.);
+        if let Some(height) = notice_height {
+            below += space::S8 + height;
+        }
+        let chrome = above + below;
+        let rows_height = row_height * count;
+        let available = (viewport - chrome).max(row_height);
+        let virtualized = sized && count > 0 && rows_height > available;
+        let height = if virtualized {
+            available.min(rows_height)
+        } else {
+            rows_height
+        };
+        let offset = if virtualized {
+            let inner = self
+                .table_scroll
+                .0
+                .try_borrow()
+                .map(|state| state.base_handle.offset().y)
+                .unwrap_or(px(0.));
+            (-inner).clamp(px(0.), (rows_height - height).max(px(0.)))
+        } else {
+            px(0.)
+        };
+        // Match the range `uniform_list` derives from the same offset.
+        let (first, last) = if virtualized {
+            let first = (f32::from(offset) / f32::from(row_height)).floor() as usize;
+            let last =
+                ((f32::from(offset) + f32::from(height)) / f32::from(row_height)).ceil() as usize;
+            (first.min(count), last.min(count))
+        } else {
+            (0, count)
+        };
+        TableWindow {
+            height,
+            offset,
+            first,
+            last,
+            virtualized,
+            sized,
+            left: bounds.left(),
+            top: bounds.top() + outer_offset + above,
+            row_height,
         }
     }
 }
@@ -160,6 +298,80 @@ impl RequestEditor {
         self.open_table_menu(target, position, window, cx);
     }
 
+    /// Opens the row menu for `kind`/`id` and remembers where inside the row
+    /// the pointer pressed, so the panel can follow the row as it scrolls.
+    pub(super) fn open_row_table_menu(
+        &mut self,
+        kind: RowKind,
+        id: u64,
+        pointer: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.table_row_index(kind, id) else {
+            return;
+        };
+        let target = TableMenuTarget::Row { kind, id };
+        let menu = self.table_menu_size(target);
+        let position = context_menu::clamped_position(pointer, menu, window.viewport_size());
+        self.open_table_menu(target, position, window, cx);
+        let origin = self.table_window(kind).row_origin(index);
+        self.table_menu_anchor = Some(TableMenuAnchor {
+            kind,
+            row: id,
+            offset: point(pointer.x - origin.x, pointer.y - origin.y),
+        });
+        self.emit_overlay_change(cx);
+    }
+
+    /// Follows an anchored row menu: its position is recomputed from the row's
+    /// current origin, and it closes when the row leaves the mounted range.
+    /// Blank-surface menus keep the position they opened at.
+    pub(super) fn sync_table_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(anchor) = self.table_menu_anchor else {
+            return;
+        };
+        let Some(state) = self.table_menu else {
+            self.table_menu_anchor = None;
+            return;
+        };
+        let TableMenuTarget::Row { kind, id } = state.target else {
+            self.table_menu_anchor = None;
+            return;
+        };
+        if kind != anchor.kind || id != anchor.row || self.active_table_kind() != Some(kind) {
+            self.dismiss_table_menu(cx);
+            return;
+        }
+        let Some(index) = self.table_row_index(kind, id) else {
+            self.dismiss_table_menu(cx);
+            return;
+        };
+        let table = self.table_window(kind);
+        if table.sized && table.virtualized && !table.row_visible(index) {
+            self.dismiss_table_menu(cx);
+            return;
+        }
+        let origin = table.row_origin(index);
+        let pointer = point(origin.x + anchor.offset.x, origin.y + anchor.offset.y);
+        let menu = self.table_menu_size(state.target);
+        let position = context_menu::clamped_position(pointer, menu, window.viewport_size());
+        if position != state.position {
+            self.table_menu = Some(TableMenuState {
+                position,
+                target: state.target,
+            });
+            self.emit_overlay_change(cx);
+        }
+    }
+
+    fn dismiss_table_menu(&mut self, cx: &mut Context<Self>) {
+        self.table_menu = None;
+        self.table_menu_anchor = None;
+        self.emit_overlay_change(cx);
+        cx.notify();
+    }
+
     /// The panel's exact size for `target`, computed from the same action list
     /// the panel paints. A label never affects the size, so this needs no
     /// callbacks and no first frame to measure.
@@ -206,32 +418,28 @@ impl RequestEditor {
                 self.insert_row_below(kind, id, window, cx);
             }
             (TableMenuTarget::Row { kind, id }, TableMenuAction::ToggleEnabled { .. }) => {
-                let Some(row) = self.rows(kind).iter().find(|row| row.id == id) else {
+                let Some(index) = self.table_row_index(kind, id) else {
                     return;
                 };
-                let key_focus = row.key.read(cx).focus_handle().clone();
                 self.toggle_row(kind, id, window, cx);
-                window.focus(&key_focus);
+                self.focus_table_cell(kind, index, TableCellPart::Key, window, cx);
             }
             (TableMenuTarget::Row { kind, id }, TableMenuAction::Delete) => {
-                let Some(index) = self.rows(kind).iter().position(|row| row.id == id) else {
+                let Some(index) = self.table_row_index(kind, id) else {
                     return;
                 };
                 self.remove_row(kind, id, window, cx);
-                let rows = self.rows(kind);
-                let focus = if rows.is_empty() {
-                    self.url_input.read(cx).focus_handle().clone()
+                if self.rows(kind).is_empty() {
+                    let focus = self.url_input.read(cx).focus_handle().clone();
+                    window.focus(&focus);
+                    cx.notify();
                 } else {
                     // The next row slid into `index`; a deleted last row leaves
                     // `index` past the end, so the previous one takes the
                     // caret instead.
-                    rows[index.min(rows.len() - 1)]
-                        .key
-                        .read(cx)
-                        .focus_handle()
-                        .clone()
-                };
-                window.focus(&focus);
+                    let next = index.min(self.rows(kind).len() - 1);
+                    self.focus_table_cell(kind, next, TableCellPart::Key, window, cx);
+                }
             }
             (TableMenuTarget::Blank { kind }, TableMenuAction::Add { file }) => {
                 if kind == RowKind::Multipart {
@@ -247,37 +455,52 @@ impl RequestEditor {
     /// Returns the caret to where the menu was opened from after `Escape`:
     /// the target row's key cell, or the URL field for a blank-surface menu.
     /// A row that no longer exists leaves focus where it is.
-    fn focus_table_menu_target(&self, target: TableMenuTarget, window: &mut Window, cx: &App) {
-        let focus = match target {
-            TableMenuTarget::Row { kind, id } => self
-                .rows(kind)
-                .iter()
-                .find(|row| row.id == id)
-                .map(|row| row.key.read(cx).focus_handle().clone()),
-            TableMenuTarget::Blank { .. } => Some(self.url_input.read(cx).focus_handle().clone()),
-        };
-        if let Some(focus) = focus {
-            window.focus(&focus);
+    fn focus_table_menu_target(
+        &mut self,
+        target: TableMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            TableMenuTarget::Row { kind, id } => {
+                let Some(index) = self.table_row_index(kind, id) else {
+                    return;
+                };
+                self.focus_table_cell(kind, index, TableCellPart::Key, window, cx);
+            }
+            TableMenuTarget::Blank { .. } => {
+                let focus = self.url_input.read(cx).focus_handle().clone();
+                window.focus(&focus);
+                cx.notify();
+            }
         }
     }
 }
 
 impl RequestEditor {
+    /// One editable row of `kind`. The eager table and the virtualized list
+    /// both call this, so the two paths cannot drift.
     fn render_row(
         &self,
-        view: &TableView<'_>,
+        kind: RowKind,
+        accent: Rgba,
         row: &Row,
         editor: &Entity<RequestEditor>,
         window: &Window,
         cx: &App,
-    ) -> impl IntoElement {
-        let kind = view.kind;
+    ) -> gpui::AnyElement {
+        #[cfg(test)]
+        self.rows_constructed.set(self.rows_constructed.get() + 1);
         let prefix = kind.selector_prefix();
         let row_id = row.id;
+        let selectors = &row.selectors;
+        let row_selector = selectors.row.clone();
+        let toggle_selector = selectors.toggle.clone();
+        let remove_selector = selectors.remove.clone();
+        let kind_badge_selector = selectors.kind_badge.clone();
         let toggle_editor = editor.clone();
         let remove_editor = editor.clone();
         let menu_editor = editor.clone();
-        let accent = view.accent;
         let roles = theme::accent_roles(accent);
         let toggle_mark = if row.enabled { "✓" } else { "○" };
         // The glyph carries the method hue; the control itself stays quiet so
@@ -287,15 +510,30 @@ impl RequestEditor {
         } else {
             theme::text::tertiary()
         };
-        let key_focused = row.key.read(cx).is_focused(window);
-        let value_focused = row.value.read(cx).is_focused(window);
+        // The central tracker names the one cell that may paint a ring; reading
+        // that entity only confirms focus has not moved between frames. No
+        // other row asks its two fields whether they are focused.
+        let key_focused = self.focused_table_cell
+            == Some(TableCellId {
+                kind,
+                row: row_id,
+                part: TableCellPart::Key,
+            })
+            && row.key.read(cx).is_focused(window);
+        let value_focused = self.focused_table_cell
+            == Some(TableCellId {
+                kind,
+                row: row_id,
+                part: TableCellPart::Value,
+            })
+            && row.value.read(cx).is_focused(window);
         // Multipart rows carry their part kind in a fixed slot, and a file row
         // offers its own picker in a second fixed slot. Text rows reserve the
         // picker slot empty so every cell below the header keeps one line.
         let kind_badge = (kind == RowKind::Multipart).then(|| {
             let is_file = row.file;
             div()
-                .debug_selector(move || format!("multipart-kind-{row_id}"))
+                .debug_selector(move || kind_badge_selector)
                 .flex_none()
                 .w(px(40.))
                 .text_role(type_role::MICRO)
@@ -313,17 +551,18 @@ impl RequestEditor {
         let choose_editor = editor.clone();
         let choose_slot: Option<gpui::AnyElement> = (kind == RowKind::Multipart).then(|| {
             if row.file {
-                let selector = format!("choose-{prefix}-{row_id}");
+                let button_selector = selectors.choose.clone();
+                let debug_selector = selectors.choose.clone();
                 div()
                     .w(px(72.))
                     .flex_none()
                     .child(
                         super::ui::ghost_button_with(
-                            SharedString::from(selector.clone()),
+                            SharedString::from(button_selector),
                             i18n::t(Key::EditorChooseFile),
                             roles,
                         )
-                        .debug_selector(move || selector.clone())
+                        .debug_selector(move || debug_selector)
                         .h(px(24.))
                         .px(space::S6)
                         .text_role(type_role::MICRO)
@@ -341,8 +580,9 @@ impl RequestEditor {
 
         div()
             .id((prefix, row_id))
-            .debug_selector(move || format!("request-{prefix}-row-{row_id}"))
+            .debug_selector(move || row_selector)
             .flex()
+            .w_full()
             .items_center()
             .gap(space::S6)
             .h(layout::CONTROL)
@@ -358,22 +598,15 @@ impl RequestEditor {
                         return;
                     }
                     cx.stop_propagation();
-                    let target = TableMenuTarget::Row { kind, id: row_id };
                     menu_editor.update(cx, |editor, cx| {
-                        let menu = editor.table_menu_size(target);
-                        let position = context_menu::clamped_position(
-                            event.position,
-                            menu,
-                            window.viewport_size(),
-                        );
-                        editor.open_table_menu(target, position, window, cx);
+                        editor.open_row_table_menu(kind, row_id, event.position, window, cx);
                     });
                 },
             )
             .child(
                 div()
                     .id(("toggle", row_id))
-                    .debug_selector(move || format!("toggle-{prefix}-{row_id}"))
+                    .debug_selector(move || toggle_selector)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -396,13 +629,13 @@ impl RequestEditor {
             )
             .children(kind_badge)
             .child(field_cell(
-                format!("cell-{prefix}-{row_id}-key"),
+                selectors.key_cell.clone(),
                 &row.key,
                 accent,
                 key_focused,
             ))
             .child(field_cell(
-                format!("cell-{prefix}-{row_id}-value"),
+                selectors.value_cell.clone(),
                 &row.value,
                 accent,
                 value_focused,
@@ -411,7 +644,7 @@ impl RequestEditor {
             .child(
                 div()
                     .id(("remove", row_id))
-                    .debug_selector(move || format!("remove-{prefix}-{row_id}"))
+                    .debug_selector(move || remove_selector)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -434,6 +667,7 @@ impl RequestEditor {
                         });
                     }),
             )
+            .into_any_element()
     }
 }
 
@@ -548,6 +782,12 @@ impl RequestEditor {
 
     /// The query, header, or form table shown by one tab: one frame-less card
     /// holding the column header and the rows, then the ghost add action.
+    ///
+    /// When the rows overflow the space the tab leaves them, only the row block
+    /// becomes its own scroll viewport; the column header above it and the add
+    /// action below it stay put. The block's height is chosen so the table,
+    /// fixed chrome included, exactly fills the tab's height and the outer tab
+    /// scroller has nothing left to scroll.
     pub(super) fn render_table(
         &self,
         view: &TableView<'_>,
@@ -556,11 +796,28 @@ impl RequestEditor {
         cx: &App,
     ) -> gpui::AnyElement {
         let kind = view.kind;
-        let rows: Vec<_> = view
-            .rows
-            .iter()
-            .map(|row| self.render_row(view, row, editor, window, cx))
-            .collect();
+        let table = self.table_window(kind);
+        // Until the tab scroller has been measured the table has no viewport,
+        // so it cannot virtualize and falls back to an eager column. Painting
+        // every row there is what made the first frame of a long new table
+        // stutter; a leading window keeps that frame cheap while a spacer
+        // holds the card at its full height for the follow-up frame, which the
+        // editor schedules and which measures the tab and virtualizes.
+        let leading_frame = !table.sized && view.rows.len() > FIRST_FRAME_ROW_LIMIT;
+        let limit = if leading_frame {
+            FIRST_FRAME_ROW_LIMIT
+        } else {
+            view.rows.len()
+        };
+        let mounted = if table.virtualized {
+            table.first..table.last
+        } else {
+            0..limit
+        };
+        self.mounted_table_rows
+            .set(Some((kind, mounted.start, mounted.end)));
+        #[cfg(test)]
+        self.rows_constructed.set(0);
         let selector = match kind {
             RowKind::Header => "request-headers",
             RowKind::Query => "request-query",
@@ -569,22 +826,43 @@ impl RequestEditor {
         // Only editable rows draw the card. With no rows there is nothing for
         // the column labels to head and nothing to say, so the table leaves
         // the add action alone instead of showing an empty card.
-        let has_rows = !rows.is_empty();
+        let has_rows = !view.rows.is_empty();
         let generated = (!view.generated.is_empty()).then_some(view.generated);
-        let card = has_rows.then(|| {
-            div()
-                .debug_selector(move || format!("{selector}-card"))
-                .flex()
-                .flex_col()
-                .w_full()
-                .bg(theme::surface::raised())
-                .rounded(radius::CONTROL)
-                // Clips the first and last hover washes to the card's corners,
-                // so the card needs no border or interior hairlines.
-                .overflow_hidden()
-                .child(table_header(kind))
-                .child(div().flex().flex_col().children(rows))
-        });
+        let card =
+            has_rows.then(|| {
+                let row_block: gpui::AnyElement =
+                    if table.virtualized {
+                        self.render_virtual_rows(kind, view.accent, view.rows.len(), table, editor)
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .children(view.rows.iter().take(limit).map(|row| {
+                                self.render_row(kind, view.accent, row, editor, window, cx)
+                            }))
+                            .children((view.rows.len() > limit).then(|| {
+                                // The unmeasured card must stay as tall as its full
+                                // row run, so the scrollbar and the card's geometry
+                                // do not jump when the next frame mounts the list.
+                                div()
+                                    .flex_none()
+                                    .h(table.row_height * (view.rows.len() - limit) as f32)
+                            }))
+                            .into_any_element()
+                    };
+                div()
+                    .debug_selector(move || format!("{selector}-card"))
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .bg(theme::surface::raised())
+                    .rounded(radius::CONTROL)
+                    // Clips the first and last hover washes to the card's corners,
+                    // so the card needs no border or interior hairlines.
+                    .overflow_hidden()
+                    .child(table_header(kind))
+                    .child(row_block)
+            });
 
         div()
             .debug_selector(move || selector.to_owned())
@@ -602,6 +880,62 @@ impl RequestEditor {
                     .child(notice.to_owned())
             }))
             .into_any_element()
+    }
+
+    /// The row block as a uniform list: only the rows in view are built, and
+    /// the block gets its own vertical bar over its trailing edge.
+    ///
+    /// The list reports the range it actually mounts back to the editor from
+    /// inside the render callback. That callback runs during prepaint, after
+    /// the list has consumed a deferred `scroll_to_item`, so the recorded range
+    /// is the one painted this frame rather than the one the previous offset
+    /// predicted.
+    fn render_virtual_rows(
+        &self,
+        kind: RowKind,
+        accent: Rgba,
+        count: usize,
+        table: TableWindow,
+        editor: &Entity<RequestEditor>,
+    ) -> gpui::AnyElement {
+        let prefix = kind.selector_prefix();
+        let wrapper_selector = format!("request-{prefix}-rows");
+        let list_selector = format!("request-{prefix}-rows-list");
+        let row_editor = editor.clone();
+        let list = gpui::uniform_list(
+            SharedString::from(format!("request-{prefix}-rows-list")),
+            count,
+            move |range, window, cx| {
+                let editor = &row_editor;
+                let view = editor.read(cx);
+                view.mounted_table_rows
+                    .set(Some((kind, range.start, range.end)));
+                range
+                    .map(|index| {
+                        view.render_row(kind, accent, &view.rows(kind)[index], editor, window, cx)
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .track_scroll(self.table_scroll.clone())
+        .h(table.height)
+        .w_full()
+        .debug_selector(move || list_selector.clone());
+
+        scroll_frame(
+            editor.clone(),
+            "request-table-scrollbar",
+            ScrollSource::Uniform(self.table_scroll.clone()),
+            Scrollbars::VERTICAL,
+            list,
+        )
+        .flex_none()
+        .flex()
+        .flex_col()
+        .h(table.height)
+        .w_full()
+        .debug_selector(move || wrapper_selector)
+        .into_any_element()
     }
 
     /// The generated header rows the Headers tab shows.
@@ -1864,6 +2198,258 @@ mod tests {
         assert_eq!(
             i18n::t(TableMenuAction::Add { file: true }.label(RowKind::Multipart)),
             "Add file"
+        );
+    }
+
+    /// Builds a Params table with `count` rows. The empty tab is laid out
+    /// first so the table knows its viewport before the rows arrive; a table
+    /// that first appears with its rows already loaded paints only a leading
+    /// window until the next frame measures the tab.
+    fn long_query_table(
+        editor: &Entity<RequestEditor>,
+        count: usize,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        draw(cx);
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                for _ in 0..count {
+                    editor.add_row(RowKind::Query, window, cx);
+                }
+            });
+        });
+        paint_twice(cx);
+    }
+
+    #[gpui::test]
+    async fn the_first_frame_of_a_long_table_paints_only_a_leading_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = editor_view(cx);
+        // Load before the tab is ever laid out, the way a newly opened request
+        // arrives: the table has no viewport on its first frame.
+        cx.update(|_, app| {
+            editor.update(app, |editor, cx| {
+                let mut spec = RequestSpec::new("Long query");
+                spec.url = "http://127.0.0.1/echo".to_owned();
+                spec.query = (0..500)
+                    .map(|index| KeyValue::new(format!("k{index}"), format!("v{index}")))
+                    .collect();
+                editor.load(&spec, cx);
+            });
+        });
+
+        draw(cx);
+        let first = cx.update(|_, app| editor.read(app).rows_constructed.get());
+        assert!(
+            first <= FIRST_FRAME_ROW_LIMIT,
+            "an unmeasured table paints only a leading window, painted {first}"
+        );
+
+        paint_twice(cx);
+        let second = cx.update(|_, app| editor.read(app).rows_constructed.get());
+        assert!(
+            second < 100,
+            "the frame after the tab is measured virtualizes the table, built {second}"
+        );
+        assert!(
+            cx.debug_bounds("request-query-rows").is_some(),
+            "the row block becomes a virtual list"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_long_table_builds_only_the_rows_in_view(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        long_query_table(&editor, 500, cx);
+
+        let constructed = cx.update(|_, app| editor.read(app).rows_constructed.get());
+        assert!(
+            constructed < 100,
+            "a 500-row table builds only its viewport, built {constructed}"
+        );
+
+        let (last_id, middle_id) = cx.update(|_, app| {
+            let rows = editor.read(app).rows(RowKind::Query);
+            (rows[rows.len() - 1].id, rows[rows.len() / 2].id)
+        });
+        assert!(
+            cx.debug_bounds(leaked(format!("request-query-row-{last_id}")))
+                .is_some(),
+            "the scrolled-to last row is mounted"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("request-query-row-{middle_id}")))
+                .is_none(),
+            "a row between the ends is never built"
+        );
+        assert!(
+            cx.debug_bounds("request-query-rows").is_some(),
+            "the row block is a virtual list"
+        );
+        assert!(
+            cx.debug_bounds("request-table-scrollbar").is_some(),
+            "a long row block draws its own scrollbar"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_header_and_add_action_stay_fixed_while_rows_scroll(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        long_query_table(&editor, 500, cx);
+
+        cx.update(|_, app| {
+            editor
+                .read(app)
+                .table_scroll
+                .scroll_to_item(0, ScrollStrategy::Top);
+        });
+        paint_twice(cx);
+        let header_top = cx
+            .debug_bounds("table-header-query-key")
+            .expect("the column header");
+        let add_top = cx.debug_bounds("add-query").expect("the add action");
+
+        cx.update(|_, app| {
+            editor
+                .read(app)
+                .table_scroll
+                .scroll_to_item(499, ScrollStrategy::Bottom);
+        });
+        paint_twice(cx);
+        let header_bottom = cx
+            .debug_bounds("table-header-query-key")
+            .expect("the column header");
+        let add_bottom = cx.debug_bounds("add-query").expect("the add action");
+
+        assert_eq!(
+            header_top, header_bottom,
+            "the column header does not move with the rows"
+        );
+        assert_eq!(
+            add_top, add_bottom,
+            "the add action stays under the fixed row viewport"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_table_that_fits_keeps_the_eager_layout_and_no_inner_bar(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = editor_view(cx);
+        long_query_table(&editor, 2, cx);
+
+        let ids: Vec<u64> = cx.update(|_, app| {
+            editor
+                .read(app)
+                .rows(RowKind::Query)
+                .iter()
+                .map(|row| row.id)
+                .collect()
+        });
+        for id in ids {
+            assert!(
+                cx.debug_bounds(leaked(format!("request-query-row-{id}")))
+                    .is_some(),
+                "a fitting table paints every row"
+            );
+        }
+        assert!(
+            cx.debug_bounds("request-query-rows").is_none(),
+            "a fitting table is not a uniform list"
+        );
+        assert!(
+            cx.debug_bounds("request-table-scrollbar").is_none(),
+            "a fitting table has no row scrollbar"
+        );
+    }
+
+    #[gpui::test]
+    async fn adding_to_a_long_table_reveals_and_focuses_the_new_row(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        long_query_table(&editor, 500, cx);
+
+        let id = cx.update(|window, app| {
+            editor.update(app, |editor, cx| editor.add_row(RowKind::Query, window, cx))
+        });
+        paint_twice(cx);
+
+        cx.update(|window, app| {
+            let editor = editor.read(app);
+            assert_eq!(
+                editor.focused_table_cell,
+                Some(TableCellId {
+                    kind: RowKind::Query,
+                    row: id,
+                    part: TableCellPart::Key,
+                }),
+                "the added row's key cell is the tracked focus"
+            );
+            let row = editor.row(RowKind::Query, id).expect("the added row");
+            assert!(
+                row.key.read(app).is_focused(window),
+                "the added row's key cell has focus"
+            );
+        });
+        assert!(
+            cx.debug_bounds(leaked(format!("request-query-row-{id}")))
+                .is_some(),
+            "the added row is scrolled into view"
+        );
+    }
+
+    #[gpui::test]
+    async fn tab_to_an_unmounted_row_scrolls_it_into_view_before_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = editor_view(cx);
+        long_query_table(&editor, 500, cx);
+        cx.update(|_, app| {
+            editor
+                .read(app)
+                .table_scroll
+                .scroll_to_item(0, ScrollStrategy::Top);
+        });
+        paint_twice(cx);
+
+        // Start on the first row's key cell, which is mounted at the top.
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.focus_table_cell(RowKind::Query, 0, TableCellPart::Key, window, cx);
+            });
+        });
+        let handles = cx.update(|_, app| editor.read(app).focus_handles(app).len());
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.advance_focus(handles as isize, window, cx);
+            });
+        });
+        paint_twice(cx);
+
+        let last_id = cx.update(|_, app| {
+            let rows = editor.read(app).rows(RowKind::Query);
+            rows[rows.len() - 1].id
+        });
+        cx.update(|window, app| {
+            let editor = editor.read(app);
+            let row = editor.row(RowKind::Query, last_id).expect("the last row");
+            assert!(
+                row.value.read(app).is_focused(window),
+                "the tab destination took focus"
+            );
+            assert_eq!(
+                editor.focused_table_cell,
+                Some(TableCellId {
+                    kind: RowKind::Query,
+                    row: last_id,
+                    part: TableCellPart::Value,
+                })
+            );
+        });
+        assert!(
+            cx.debug_bounds(leaked(format!("request-query-row-{last_id}")))
+                .is_some(),
+            "the tab destination was scrolled into view"
         );
     }
 

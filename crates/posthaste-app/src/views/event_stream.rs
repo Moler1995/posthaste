@@ -247,8 +247,9 @@ pub(crate) struct Frames {
     row_frames: Vec<usize>,
     /// The byte length of the event name that opens each frame, for the row
     /// that starts the frame; 0 on rows that continue it. The view draws it in
-    /// the label tone and the payload in a quieter one.
-    labels: Vec<usize>,
+    /// the label tone and the payload in a quieter one. Shared so painting a
+    /// row does not clone the label list.
+    labels: Rc<Vec<usize>>,
     /// Measured size of both forms, for the text bound.
     text_len: usize,
     limited: bool,
@@ -261,7 +262,7 @@ impl Frames {
             expanded: HashSet::new(),
             lines: Rc::new(CodeLines::new("")),
             row_frames: Vec::new(),
-            labels: Vec::new(),
+            labels: Rc::new(Vec::new()),
             text_len: 0,
             limited: false,
         }
@@ -274,7 +275,7 @@ impl Frames {
             expanded,
             lines: Rc::new(CodeLines::new("")),
             row_frames: Vec::new(),
-            labels: Vec::new(),
+            labels: Rc::new(Vec::new()),
             text_len: product.text_len,
             limited: product.limited,
         };
@@ -323,8 +324,9 @@ impl Frames {
     }
 
     /// The event-name labels for the display rows, for the code view to paint.
+    /// The list is shared, so a repaint does not clone it.
     pub(crate) fn row_labels(&self) -> RowLabels {
-        RowLabels::new(self.labels.clone())
+        RowLabels::from_shared(self.labels.clone())
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -347,7 +349,7 @@ impl Frames {
     fn rebuild(&mut self) {
         self.lines = Rc::new(CodeLines::new(""));
         self.row_frames.clear();
-        self.labels.clear();
+        self.labels = Rc::new(Vec::new());
         for index in 0..self.frames.len() {
             self.append_text(index);
         }
@@ -364,17 +366,18 @@ impl Frames {
         Rc::make_mut(&mut self.lines).append(&text);
         let rows_after = self.lines.row_count();
         self.row_frames.resize(rows_after, index);
-        self.labels.resize(rows_after, 0);
+        Rc::make_mut(&mut self.labels).resize(rows_after, 0);
         // The append reuses the row that was open at the end of the text, so it
         // now belongs to this frame instead of the previous one. It is also the
         // row the frame's event name starts on.
         if rows_before > 0 {
             let first = rows_before - 1;
-            self.row_frames[first] = index;
-            self.labels[first] = self.frames[index]
+            let label = self.frames[index]
                 .event
                 .as_ref()
                 .map_or(0, |event| event.len());
+            self.row_frames[first] = index;
+            Rc::make_mut(&mut self.labels)[first] = label;
         }
     }
 }
@@ -698,6 +701,38 @@ mod tests {
         assert_eq!(labels.get(3), 0);
         assert_eq!(labels.get(4), 1, "the next frame keeps its own label");
         assert_eq!(labels.get(5), 0);
+    }
+
+    #[test]
+    fn row_labels_are_shared_across_paints_and_rebuilt_when_a_frame_opens() {
+        let mut frames = Frames::from_product(
+            build_frames("event: a\ndata: {\"x\":1}\n\ndata: two\n\n"),
+            HashSet::new(),
+        );
+        let list = frames.labels.clone();
+        let first = frames.row_labels();
+        let second = frames.row_labels();
+        assert!(Rc::ptr_eq(&list, &first.shared()));
+        assert!(
+            Rc::ptr_eq(&first.shared(), &second.shared()),
+            "a repaint shares the label list instead of copying it"
+        );
+        assert_eq!(
+            (0..frames.lines().row_count())
+                .map(|row| first.get(row))
+                .collect::<Vec<_>>(),
+            vec![1, 0, 0],
+            "the label values match the painted rows"
+        );
+
+        assert!(frames.toggle(0));
+        let expanded = frames.row_labels();
+        assert!(
+            !Rc::ptr_eq(&list, &expanded.shared()),
+            "opening a frame rebuilds the labels for the new rows"
+        );
+        assert_eq!(expanded.get(0), 1, "the frame keeps its event name");
+        assert_eq!(expanded.get(1), 0, "the payload rows carry no label");
     }
 
     #[test]

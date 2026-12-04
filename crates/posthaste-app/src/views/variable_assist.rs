@@ -5,7 +5,7 @@
 //! rules derived from the core placeholder scanner and renders the two floating
 //! cards both widgets show.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -15,7 +15,9 @@ use gpui::{
     StatefulInteractiveElement, Styled, TextRun, Window, actions, canvas, div, point, prelude::*,
     px,
 };
-use posthaste_core::variables::{VariableCatalog, VariableScope, open_placeholder, placeholders};
+use posthaste_core::variables::{
+    PlaceholderSpan, VariableCatalog, VariableScope, open_placeholder, placeholders,
+};
 
 use super::TextInput;
 use crate::i18n::{self, Key};
@@ -23,6 +25,7 @@ use crate::metrics::{
     TypeStyle as _, layout, radius, resolve_type_role, role_font, space, type_role,
 };
 use crate::theme;
+use crate::views::text_engine::EditDelta;
 use crate::views::ui;
 
 actions!(
@@ -62,6 +65,36 @@ pub(crate) struct CompletionCandidate {
     pub scope: VariableScope,
 }
 
+/// A frozen candidate list shared between every copy of the list state.
+///
+/// Moving the caret clones the state, not the names: the handle is a refcount
+/// bump, and two states that came from the same lookup compare equal without
+/// walking the list.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedCandidates(Rc<[CompletionCandidate]>);
+
+impl SharedCandidates {
+    fn from_vec(candidates: Vec<CompletionCandidate>) -> Self {
+        Self(candidates.into())
+    }
+}
+
+impl std::ops::Deref for SharedCandidates {
+    type Target = [CompletionCandidate];
+
+    fn deref(&self) -> &[CompletionCandidate] {
+        &self.0
+    }
+}
+
+impl PartialEq for SharedCandidates {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SharedCandidates {}
+
 /// A complete placeholder with no merged value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MissingSpan {
@@ -88,6 +121,10 @@ pub(crate) struct HoverState {
 /// the name.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PlaceholderSpans {
+    /// The placeholders exactly as the scanner found them, before the catalog
+    /// split. Kept so a catalog change can reclassify without rescanning the
+    /// text, and so a host can derive missing names without resolving the body.
+    pub raw: Vec<PlaceholderSpan>,
     /// Defined names, including empty-valued ones. They wear the field's
     /// accent — the request method's hue — so a filled-in placeholder reads as
     /// the value the request will send.
@@ -103,7 +140,7 @@ pub(crate) struct CompletionState {
     pub name_end: usize,
     pub closed: bool,
     pub selected: usize,
-    pub candidates: Vec<CompletionCandidate>,
+    pub candidates: SharedCandidates,
     /// Typed text between the braces, used to re-filter when the catalog
     /// changes without another keystroke.
     pub prefix: String,
@@ -125,7 +162,7 @@ type HoverSignature = (
 /// the card changed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct OverlaySignature {
-    completion: Option<(Vec<CompletionCandidate>, usize, Option<Bounds<Pixels>>)>,
+    completion: Option<(SharedCandidates, usize, Option<Bounds<Pixels>>)>,
     assignment: Option<(String, Range<usize>, Option<Bounds<Pixels>>)>,
     hover: Option<HoverSignature>,
 }
@@ -150,10 +187,39 @@ pub(crate) struct AssignmentState {
     pub value: Entity<TextInput>,
 }
 
+/// The last placeholder scan, keyed by the content revision that produced the
+/// text and the catalog revision that defined the names.
+struct SpanCache {
+    content_revision: u64,
+    catalog_revision: u64,
+    spans: PlaceholderSpans,
+}
+
+/// The last catalog lookup, keyed by the catalog revision and typed prefix.
+struct CandidateCache {
+    catalog_revision: u64,
+    prefix: String,
+    candidates: SharedCandidates,
+}
+
 /// Assist state carried by a single template-capable field.
 #[derive(Default)]
 pub(crate) struct VariableAssist {
     catalog: VariableCatalog,
+    /// Bumped whenever `catalog` is replaced, so the caches below can key
+    /// against the exact set that produced their contents.
+    catalog_revision: u64,
+    /// A scan of the current content changes only with the text or the
+    /// catalog, so one field reuses it across prepaints, caret moves, and
+    /// pointer moves until either revision moves.
+    span_cache: RefCell<Option<SpanCache>>,
+    /// The open list and its clones share one candidate handle, so moving the
+    /// caret does not rebuild or copy the names.
+    candidate_cache: RefCell<Option<CandidateCache>>,
+    /// Scans performed by this field, so tests can prove a repaint with
+    /// unchanged revisions does not rescan.
+    #[cfg(any(test, debug_assertions))]
+    span_scans: Cell<u64>,
     completion: Option<CompletionState>,
     assignment: Option<AssignmentState>,
     hover: Option<HoverState>,
@@ -179,6 +245,7 @@ impl VariableAssist {
             return false;
         }
         self.catalog = catalog;
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
         // The open list and marks derive from the catalog; a match that just
         // became available should show without waiting for another keystroke.
         if let Some(completion) = self.completion.as_ref() {
@@ -474,14 +541,15 @@ impl VariableAssist {
         caret: usize,
         selection_empty: bool,
     ) -> bool {
-        let before = self.completion.clone();
+        // Compare against the state in place; the shared candidate handle makes
+        // this snapshot cheap without cloning the list into a local.
+        let before = self.completion.as_ref();
         let next = if selection_empty {
             open_placeholder(text, caret).and_then(|open| {
                 let prefix = &text[open.name_start..open.name_end];
                 let candidates = self.candidates(prefix);
                 (!candidates.is_empty()).then(|| {
                     let selected = before
-                        .as_ref()
                         .map(|state| state.selected.min(candidates.len() - 1))
                         .unwrap_or(0);
                     CompletionState {
@@ -491,26 +559,44 @@ impl VariableAssist {
                         selected,
                         candidates,
                         prefix: prefix.to_owned(),
-                        anchor: before.as_ref().and_then(|state| state.anchor),
+                        anchor: before.and_then(|state| state.anchor),
                     }
                 })
             })
         } else {
             None
         };
+        let changed = next != self.completion;
         self.completion = next;
-        self.completion != before
+        changed
     }
 
-    pub(crate) fn candidates(&self, prefix: &str) -> Vec<CompletionCandidate> {
-        self.catalog
-            .candidates(prefix)
-            .into_iter()
-            .map(|(name, scope)| CompletionCandidate {
-                name: name.to_owned(),
-                scope,
-            })
-            .collect()
+    pub(crate) fn candidates(&self, prefix: &str) -> SharedCandidates {
+        {
+            let cache = self.candidate_cache.borrow();
+            if let Some(cache) = cache.as_ref()
+                && cache.catalog_revision == self.catalog_revision
+                && cache.prefix == prefix
+            {
+                return cache.candidates.clone();
+            }
+        }
+        let candidates = SharedCandidates::from_vec(
+            self.catalog
+                .candidates(prefix)
+                .into_iter()
+                .map(|(name, scope)| CompletionCandidate {
+                    name: name.to_owned(),
+                    scope,
+                })
+                .collect(),
+        );
+        *self.candidate_cache.borrow_mut() = Some(CandidateCache {
+            catalog_revision: self.catalog_revision,
+            prefix: prefix.to_owned(),
+            candidates: candidates.clone(),
+        });
+        candidates
     }
 
     /// Moves the highlight, wrapping at both ends.
@@ -604,25 +690,206 @@ impl VariableAssist {
     /// Every complete placeholder in `text`, split by whether the merged set
     /// defines its name. One scan feeds both the accent-tinted resolved spans
     /// and the warning-colored missing ones.
-    pub(crate) fn placeholder_spans(&self, text: &str) -> PlaceholderSpans {
-        let mut spans = PlaceholderSpans::default();
-        for span in placeholders(text) {
-            if self.catalog.contains(&span.name) {
-                spans.resolved.push(span.range);
+    ///
+    /// `content_revision` must advance whenever `text` changes; with the
+    /// catalog revision it keys the cache, so repeated prepaints over the same
+    /// text reuse one scan. When `delta` describes the single edit that moved
+    /// the revision, only the affected window is rescanned.
+    pub(crate) fn placeholder_spans(
+        &self,
+        text: &str,
+        content_revision: u64,
+        delta: Option<&EditDelta>,
+    ) -> PlaceholderSpans {
+        self.with_placeholder_spans(text, content_revision, delta, PlaceholderSpans::clone)
+    }
+
+    /// Runs `f` with the spans cached for these revisions, scanning once when
+    /// neither a cached classification nor a splice can supply them. `f` must
+    /// not reenter the assist.
+    pub(crate) fn with_placeholder_spans<R>(
+        &self,
+        text: &str,
+        content_revision: u64,
+        delta: Option<&EditDelta>,
+        f: impl FnOnce(&PlaceholderSpans) -> R,
+    ) -> R {
+        let reused = {
+            let cache = self.span_cache.borrow();
+            match cache.as_ref() {
+                Some(cache) if cache.content_revision == content_revision => {
+                    if cache.catalog_revision == self.catalog_revision {
+                        return f(&cache.spans);
+                    }
+                    // The text did not move, only its classification. The
+                    // scan finds placeholders by syntax alone; the catalog
+                    // only decides whether each name resolves. Reclassifying
+                    // the raw spans is enough, so an environment switch never
+                    // rescans a large body.
+                    Some(Self::classify(cache.spans.raw.clone(), &self.catalog))
+                }
+                // The cache describes the text exactly one revision back, and
+                // `delta` is the edit that moved it, so the spans can be
+                // spliced instead of rescanned. Any other gap (a load, a
+                // format, an undo of several steps) falls through to a full
+                // scan.
+                Some(cache) if cache.content_revision.wrapping_add(1) == content_revision => {
+                    delta.map(|delta| self.splice(&cache.spans, text, delta))
+                }
+                _ => None,
+            }
+        };
+        let spans = match reused {
+            Some(spans) => spans,
+            None => self.scan_spans(text),
+        };
+        // Run the caller before publishing, so a panicking callback cannot
+        // leave a half-built cache entry behind.
+        let result = f(&spans);
+        *self.span_cache.borrow_mut() = Some(SpanCache {
+            content_revision,
+            catalog_revision: self.catalog_revision,
+            spans,
+        });
+        result
+    }
+
+    /// Rebuilds the spans for `text` from the cached spans and the one edit
+    /// `delta` that produced it.
+    ///
+    /// Only the window the edit can affect is rescanned: from the start of the
+    /// first span the edit may have broken, or from the opener still waiting
+    /// for a close across the edit, through the first `}}` after the inserted
+    /// text. Spans before and after that window keep their pairing and are
+    /// shifted as a block; this is exact because the scanner resumes after
+    /// every `}}`, so both window edges are clean scan boundaries.
+    fn splice(&self, cached: &PlaceholderSpans, text: &str, delta: &EditDelta) -> PlaceholderSpans {
+        let start = delta.range.start;
+        let old_end = delta.range.end;
+        let edit_end = start + delta.inserted_len;
+        debug_assert!(
+            start <= old_end && edit_end <= text.len(),
+            "the edit delta must describe the new text"
+        );
+
+        let window_end = text[edit_end..]
+            .find("}}")
+            .map_or(text.len(), |offset| edit_end + offset + 2);
+        // A span containing the edit start has lost its pairing; the rescan
+        // must begin at its opener.
+        let broken = cached
+            .raw
+            .iter()
+            .find(|span| span.range.start < start && span.range.end > start)
+            .map(|span| span.range.start);
+        // When no cached span covers the edit, an opener after the last `}}`
+        // may still be waiting for a close, and the edit can complete it. An
+        // opener can also straddle the edit start: an inserted `{` right after
+        // a lone `{` is the second byte of a new `{{`.
+        let pending = {
+            let cut = text[..start].rfind("}}").map_or(0, |offset| offset + 2);
+            let unclosed = text[cut..start].find("{{").map(|offset| cut + offset);
+            // Byte access, not slicing: `start - 1` can sit inside a
+            // multi-byte character before the edit, and a `{` there is ASCII.
+            let bytes = text.as_bytes();
+            let straddling = (start > 0
+                && bytes.get(start - 1) == Some(&b'{')
+                && bytes.get(start) == Some(&b'{'))
+            .then(|| start - 1);
+            unclosed.into_iter().chain(straddling).min()
+        };
+        let window_start = match (broken, pending) {
+            (Some(broken), Some(pending)) => broken.min(pending),
+            (Some(broken), None) => broken,
+            (None, Some(pending)) => pending,
+            (None, None) => start,
+        };
+
+        let shift = delta.inserted_len as isize - (old_end - start) as isize;
+        let map = |range: &Range<usize>| -> Option<Range<usize>> {
+            if range.start < start {
+                // Wholly before the edit unless it also crosses `start`, in
+                // which case the window test below drops it.
+                Some(range.clone())
+            } else if range.start < old_end {
+                // Its opener sits inside the replaced text.
+                None
+            } else {
+                let new_start = range.start.checked_add_signed(shift)?;
+                Some(new_start..new_start + range.len())
+            }
+        };
+
+        let mut raw: Vec<PlaceholderSpan> = Vec::with_capacity(cached.raw.len() + 4);
+        for span in &cached.raw {
+            if let Some(range) = map(&span.range)
+                && range.end <= window_start
+            {
+                raw.push(PlaceholderSpan {
+                    name: span.name.clone(),
+                    range,
+                });
+            }
+        }
+        for span in placeholders(&text[window_start..window_end]) {
+            raw.push(PlaceholderSpan {
+                name: span.name,
+                range: window_start + span.range.start..window_start + span.range.end,
+            });
+        }
+        for span in &cached.raw {
+            if let Some(range) = map(&span.range)
+                && range.start >= window_end
+            {
+                raw.push(PlaceholderSpan {
+                    name: span.name.clone(),
+                    range,
+                });
+            }
+        }
+
+        Self::classify(raw, &self.catalog)
+    }
+
+    /// Scans `text` from scratch, ignoring the cache.
+    fn scan_spans(&self, text: &str) -> PlaceholderSpans {
+        #[cfg(any(test, debug_assertions))]
+        self.span_scans.set(self.span_scans.get() + 1);
+        Self::classify(placeholders(text), &self.catalog)
+    }
+
+    /// Splits scanner output into resolved and missing spans against the
+    /// catalog, keeping the raw spans so a later catalog change can reclassify
+    /// them without rescanning the text.
+    fn classify(raw: Vec<PlaceholderSpan>, catalog: &VariableCatalog) -> PlaceholderSpans {
+        let mut spans = PlaceholderSpans {
+            raw,
+            ..PlaceholderSpans::default()
+        };
+        for span in &spans.raw {
+            if catalog.contains(&span.name) {
+                spans.resolved.push(span.range.clone());
             } else {
                 spans.missing.push(MissingSpan {
-                    name: span.name,
-                    range: span.range,
+                    name: span.name.clone(),
+                    range: span.range.clone(),
                 });
             }
         }
         spans
     }
 
+    /// Placeholder scans this field has performed. Test and debug builds only.
+    #[cfg(any(test, debug_assertions))]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn span_scans(&self) -> u64 {
+        self.span_scans.get()
+    }
+
     /// Every complete placeholder whose name the merged set does not define.
     #[cfg(test)]
-    pub(crate) fn missing_spans(&self, text: &str) -> Vec<MissingSpan> {
-        self.placeholder_spans(text).missing
+    pub(crate) fn missing_spans(&self, text: &str, content_revision: u64) -> Vec<MissingSpan> {
+        self.placeholder_spans(text, content_revision, None).missing
     }
 }
 
@@ -1190,19 +1457,19 @@ mod tests {
     fn missing_spans_ignore_defined_empty_and_literal_braces() {
         let assist = assist();
         assert_eq!(
-            assist.missing_spans("{{host}} {{token}} {{empty}} {{missing}}"),
+            assist.missing_spans("{{host}} {{token}} {{empty}} {{missing}}", 0),
             vec![MissingSpan {
                 name: "missing".to_owned(),
                 range: 29..40,
             }]
         );
-        assert!(assist.missing_spans("{{ {{}} {{a{b}}").is_empty());
+        assert!(assist.missing_spans("{{ {{}} {{a{b}}", 1).is_empty());
     }
 
     #[test]
     fn placeholder_spans_split_defined_names_from_missing_ones() {
         let assist = assist();
-        let spans = assist.placeholder_spans("{{host}} {{missing}} {{empty}}");
+        let spans = assist.placeholder_spans("{{host}} {{missing}} {{empty}}", 0, None);
         // An empty value still resolves, so `empty` is not a warning mark.
         assert_eq!(spans.resolved, vec![0..8, 21..30]);
         assert_eq!(
@@ -1212,6 +1479,316 @@ mod tests {
                 range: 9..20,
             }]
         );
+    }
+
+    #[test]
+    fn unchanged_revisions_reuse_the_span_scan() {
+        let mut assist = assist();
+        let text = "{{host}} {{missing}} {{token}}";
+        let first = assist.placeholder_spans(text, 1, None);
+        assert_eq!(assist.span_scans(), 1);
+
+        // A prepaint with the same text and catalog does no scan.
+        let second = assist.placeholder_spans(text, 1, None);
+        assert_eq!(assist.span_scans(), 1);
+        assert_eq!(first.resolved, second.resolved);
+        assert_eq!(first.missing, second.missing);
+
+        // A new content revision rescans, and the marks match a direct scan.
+        let third = assist.placeholder_spans(text, 2, None);
+        assert_eq!(assist.span_scans(), 2);
+        let direct = assist.scan_spans(text);
+        assert_eq!(third.resolved, direct.resolved);
+        assert_eq!(third.missing, direct.missing);
+
+        // A catalog change invalidates the cache even when the text is the
+        // same revision, so a newly defined name stops being a warning. Only
+        // the classification moves: the raw spans are reused, not rescanned.
+        assist.set_catalog(VariableCatalog::from_scopes(
+            &[("host".to_owned(), "dev".to_owned())].into(),
+            None,
+        ));
+        let recatalogued = assist.placeholder_spans(text, 2, None);
+        assert_eq!(assist.span_scans(), 3);
+        assert_eq!(recatalogued.raw, placeholders(text));
+        assert_eq!(recatalogued.resolved, vec![0..8]);
+        assert_eq!(
+            recatalogued
+                .missing
+                .iter()
+                .map(|span| span.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["missing", "token"]
+        );
+    }
+
+    #[test]
+    fn a_placeholder_free_text_keeps_its_scan_across_a_catalog_change() {
+        let mut assist = assist();
+        let text = r#"{"data":"no braces here"}"#;
+        let first = assist.placeholder_spans(text, 1, None);
+        assert!(first.resolved.is_empty() && first.missing.is_empty());
+        assert_eq!(assist.span_scans(), 1);
+
+        // A different catalog cannot make a placeholder appear in the text,
+        // so the cached scan is still accurate.
+        assist.set_catalog(VariableCatalog::from_scopes(
+            &[("host".to_owned(), "dev".to_owned())].into(),
+            None,
+        ));
+        let again = assist.placeholder_spans(text, 1, None);
+        assert_eq!(assist.span_scans(), 1);
+        assert!(again.resolved.is_empty() && again.missing.is_empty());
+    }
+
+    #[test]
+    fn a_five_megabyte_body_reuses_its_span_scan() {
+        let mut assist = assist();
+        let mut text = String::with_capacity(5 * 1024 * 1024 + 32);
+        text.push_str("{{host}} ");
+        text.push_str(&"x".repeat(5 * 1024 * 1024));
+        text.push_str(" {{missing}}");
+        let missing_start = text.find("{{missing}}").expect("the missing span");
+
+        let first = assist.placeholder_spans(&text, 7, None);
+        assert_eq!(assist.span_scans(), 1);
+        assert_eq!(first.resolved, vec![0..8]);
+        assert_eq!(
+            first.missing,
+            vec![MissingSpan {
+                name: "missing".to_owned(),
+                range: missing_start..missing_start + "{{missing}}".len(),
+            }]
+        );
+
+        // Every prepaint over the same revision reuses that one scan; the
+        // resolved and missing marks it feeds are identical each time.
+        for _ in 0..3 {
+            let again = assist.placeholder_spans(&text, 7, None);
+            assert_eq!(again.resolved, first.resolved);
+            assert_eq!(again.missing, first.missing);
+        }
+        assert_eq!(assist.span_scans(), 1);
+
+        // Defining the missing name reclassifies the cached raw spans; a
+        // multi-megabyte text is never walked for it.
+        let mut defaults = std::collections::BTreeMap::new();
+        defaults.insert("host".to_owned(), "dev".to_owned());
+        defaults.insert("missing".to_owned(), "now defined".to_owned());
+        assist.set_catalog(VariableCatalog::from_scopes(&defaults, None));
+        let reclassified = assist.placeholder_spans(&text, 7, None);
+        assert_eq!(assist.span_scans(), 1);
+        assert!(reclassified.missing.is_empty());
+        assert_eq!(
+            reclassified.resolved,
+            vec![0..8, missing_start..missing_start + "{{missing}}".len()]
+        );
+        assert_eq!(reclassified.raw, placeholders(&text));
+    }
+
+    /// Deterministic pseudo-random edits: every spliced result must equal a
+    /// scan of the whole text, including edits that break or complete an
+    /// opener and edits the cache never saw because an earlier one was
+    /// skipped.
+    #[test]
+    fn incremental_splices_match_a_full_scan() {
+        let assist = assist();
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut rand = move || {
+            // xorshift64*
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let fragments = [
+            "",
+            "{",
+            "}",
+            "{{",
+            "}}",
+            "{{host}}",
+            "{{missing}}",
+            "{{ }}",
+            "x",
+            "ab",
+            " ",
+            "\n",
+            "漢",
+            "{a}",
+        ];
+        let mut text = String::from("{\"a\":\"{{host}}\",\"b\":[1,2,3]}\n{{missing}} {{ token }}");
+        let mut revision = 0_u64;
+        assert!(assist.placeholder_spans(&text, revision, None).raw.len() >= 2);
+
+        for step in 0..3_000 {
+            let mut start = (rand() as usize) % (text.len() + 1);
+            while !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = start;
+            for _ in 0..(rand() % 6) {
+                let Some(ch) = text[end..].chars().next() else {
+                    break;
+                };
+                end += ch.len_utf8();
+            }
+            let mut inserted = fragments[(rand() as usize) % fragments.len()].to_owned();
+            if rand() % 3 == 0 {
+                inserted.push_str(fragments[(rand() as usize) % fragments.len()]);
+            }
+            text.replace_range(start..end, &inserted);
+            revision += 1;
+
+            // Sometimes let an edit pass unseen; the next lookup then sees a
+            // generation gap and falls back to a full scan.
+            if rand() % 7 == 0 {
+                continue;
+            }
+            let delta = EditDelta {
+                range: start..end,
+                inserted_len: inserted.len(),
+            };
+            let spliced = assist.placeholder_spans(&text, revision, Some(&delta));
+            assert_eq!(
+                spliced.raw,
+                placeholders(&text),
+                "step {step}: {start}..{end} -> {inserted:?} in {text:?}"
+            );
+        }
+    }
+
+    /// An opener can straddle the edit start: one byte before the caret is
+    /// the other half of a `{{` the edit completes. The splice window must
+    /// reach back to that byte and still match a full scan.
+    #[test]
+    fn splice_rescans_an_opener_that_straddles_the_edit_start() {
+        let field = assist();
+        let mut text = String::from("a {x");
+        assert!(field.placeholder_spans(&text, 0, None).raw.is_empty());
+        let mut revision = 0_u64;
+
+        // The lone `{` before the caret plus the inserted `{` form an opener.
+        text.insert(3, '{');
+        revision += 1;
+        let delta = EditDelta {
+            range: 3..3,
+            inserted_len: 1,
+        };
+        let spans = field.placeholder_spans(&text, revision, Some(&delta));
+        assert_eq!(spans.raw, placeholders(&text));
+
+        // The next edit closes it, and the span resolves end to end.
+        text.push_str("}}");
+        revision += 1;
+        let delta = EditDelta {
+            range: 5..5,
+            inserted_len: 2,
+        };
+        let spans = field.placeholder_spans(&text, revision, Some(&delta));
+        assert_eq!(spans.raw, placeholders(&text));
+        assert_eq!(spans.resolved, vec![2..7]);
+        assert_eq!(field.span_scans(), 1);
+
+        // Deleting between two braces merges them into an opener that swallows
+        // the following span, exactly as a full scan does.
+        let merge = assist();
+        let mut text = String::from("{x{a} {{host}}");
+        assert_eq!(merge.placeholder_spans(&text, 0, None).raw.len(), 1);
+        text.replace_range(1..2, "");
+        let delta = EditDelta {
+            range: 1..2,
+            inserted_len: 0,
+        };
+        let spans = merge.placeholder_spans(&text, 1, Some(&delta));
+        assert_eq!(spans.raw, placeholders(&text));
+        assert!(spans.resolved.is_empty() && spans.missing.is_empty());
+        assert_eq!(merge.span_scans(), 1);
+
+        // An edit right after a multi-byte character reads the byte before it
+        // without slicing at a non-boundary.
+        let cjk = assist();
+        let mut text = String::from("漢");
+        assert!(cjk.placeholder_spans(&text, 0, None).raw.is_empty());
+        text.push('x');
+        let delta = EditDelta {
+            range: 3..3,
+            inserted_len: 1,
+        };
+        assert!(cjk.placeholder_spans(&text, 1, Some(&delta)).raw.is_empty());
+
+        // An edit at the very start of the text has no byte before it, as when
+        // a restored body lands in an engine that cached the empty text. The
+        // straddle probe must not subtract from zero.
+        let head = assist();
+        let mut text = String::from("a{{host}}");
+        assert_eq!(head.placeholder_spans(&text, 0, None).raw.len(), 1);
+        text.insert(0, 'b');
+        let delta = EditDelta {
+            range: 0..0,
+            inserted_len: 1,
+        };
+        let spans = head.placeholder_spans(&text, 1, Some(&delta));
+        assert_eq!(spans.raw, placeholders(&text));
+    }
+
+    #[test]
+    fn identical_candidate_lookups_share_one_handle() {
+        let mut assist = assist();
+        assert!(assist.sync_completion("{{", 2, true));
+        let first = assist.completion().unwrap().candidates.clone();
+        // A caret move that rebuilds the same list reuses the cached lookup.
+        assert!(!assist.sync_completion("{{", 2, true));
+        let second = assist.completion().unwrap().candidates.clone();
+        assert!(Rc::ptr_eq(&first.0, &second.0));
+        // A catalog change produces a fresh handle.
+        assist.set_catalog(VariableCatalog::from_scopes(
+            &[("another".to_owned(), "v".to_owned())].into(),
+            None,
+        ));
+        let third = assist.completion().unwrap().candidates.clone();
+        assert!(!Rc::ptr_eq(&first.0, &third.0));
+    }
+
+    #[test]
+    fn a_thousand_variable_catalog_shares_one_candidate_handle() {
+        use std::collections::BTreeMap;
+
+        let defaults: BTreeMap<String, String> = (0..1000)
+            .map(|index| (format!("user_{index:04}"), format!("v{index}")))
+            .collect();
+        let catalog = VariableCatalog::from_scopes(&defaults, None);
+        let mut assist = VariableAssist::default();
+        assist.set_catalog(catalog);
+
+        assert!(assist.sync_completion("{{user_", 7, true));
+        let first = assist.completion().expect("open").candidates.clone();
+        let expected: Vec<String> = (0..1000).map(|index| format!("user_{index:04}")).collect();
+        assert_eq!(
+            first
+                .iter()
+                .map(|candidate| candidate.name.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        // A repeated caret report reuses the same handle instead of copying
+        // the thousand names into a new completion state.
+        assert!(!assist.sync_completion("{{user_", 7, true));
+        let second = assist.completion().unwrap().candidates.clone();
+        assert!(Rc::ptr_eq(&first.0, &second.0));
+
+        // Moving the highlight keeps the shared handle, and accepting the
+        // selected name inserts the same text as before.
+        assert!(assist.move_completion(1));
+        let completion = assist.completion().expect("open");
+        assert_eq!(completion.selected, 1);
+        assert!(Rc::ptr_eq(&first.0, &completion.candidates.0));
+        let accepted = assist.accept_span().expect("accepted");
+        let replacement = format!("{}{}", expected[1], "}}");
+        assert_eq!(accepted.range, 2..7);
+        assert_eq!(accepted.replacement, replacement);
+        assert_eq!(accepted.caret, 2 + replacement.len());
     }
 
     #[test]

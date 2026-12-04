@@ -31,7 +31,7 @@ use crate::views::text_input::variable_assist::{
     self, AcceptCompletion, DismissCompletion, MissingSpan, PlaceholderSpans,
 };
 use crate::views::text_input::{EditAvailability, EditCommand, TextInput};
-use crate::views::text_layout::{LayoutSpec, TextLayout};
+use crate::views::text_layout::{LayoutSpec, LineHandle, TextLayout};
 use crate::views::text_selection::{Drag, Granularity};
 use crate::views::text_width::display_width;
 use crate::views::ui::text_field_shell;
@@ -62,7 +62,9 @@ actions!(
     ]
 );
 
-type ChangeHandler = Box<dyn Fn(String, &mut Window, &mut App) + 'static>;
+/// Reports an edit with the new text and the placeholder spans over it, so a
+/// host can keep the spans without scanning the body again.
+type ChangeHandler = Box<dyn Fn(String, PlaceholderSpans, &mut Window, &mut App) + 'static>;
 type AssignVariableHandler = Box<dyn Fn(String, String, &mut Window, &mut App) + 'static>;
 /// Reports a changed root-hosted assist card to the host that paints it.
 type OverlayChangeHandler = Rc<dyn Fn(&mut App) + 'static>;
@@ -155,6 +157,12 @@ pub struct TextArea {
     blur_subscription: Option<Subscription>,
     on_assign_variable: Option<AssignVariableHandler>,
     pending_assignment_click: Option<PendingAssignmentClick>,
+    /// Whether the pointer has pressed in the field since it entered. A press
+    /// means the caret was placed deliberately for editing, so the value card
+    /// stays away from the span the caret touches until the pointer leaves.
+    /// Hovering without a press still shows values, including on a freshly
+    /// loaded field whose caret happens to rest at a placeholder's edge.
+    pressed_since_enter: bool,
     /// Whether the request editor mounts this editor's assist card at the app
     /// root instead of the body painting it locally.
     root_hosted: bool,
@@ -192,6 +200,7 @@ impl TextArea {
             blur_subscription: None,
             on_assign_variable: None,
             pending_assignment_click: None,
+            pressed_since_enter: false,
             root_hosted: false,
             on_overlay_change: None,
             overlay_seen: Some(variable_assist::OverlaySignature::default()),
@@ -257,7 +266,10 @@ impl TextArea {
 
     /// Called after every text mutation, including typing, paste, deletion, and
     /// [`Self::set_content`].
-    pub fn on_change(mut self, handler: impl Fn(String, &mut Window, &mut App) + 'static) -> Self {
+    pub fn on_change(
+        mut self,
+        handler: impl Fn(String, PlaceholderSpans, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.on_change = Some(Box::new(handler));
         self
     }
@@ -276,7 +288,14 @@ impl TextArea {
     pub fn set_variable_catalog(&mut self, catalog: VariableCatalog, cx: &mut Context<Self>) {
         // An open list re-filters in place; a catalog change alone does not
         // open one at the current caret.
-        if self.engine.assist.set_catalog(catalog) {
+        if !self.engine.assist.set_catalog(catalog) {
+            return;
+        }
+        // Only a placeholder can make the catalog visible in this body:
+        // completion names, missing marks, hover values. A body without one
+        // must not repaint — a large JSON body would otherwise re-shape on
+        // every environment switch.
+        if self.engine.content.contains("{{") {
             cx.notify();
         }
     }
@@ -311,7 +330,30 @@ impl TextArea {
     /// Every complete placeholder whose name the merged catalog lacks.
     #[cfg(test)]
     pub fn missing_spans(&self) -> Vec<MissingSpan> {
-        self.engine.assist.missing_spans(&self.engine.content)
+        self.engine
+            .assist
+            .missing_spans(&self.engine.content, self.engine.generation)
+    }
+
+    /// Placeholder scans this editor has performed, for asserting that a
+    /// change reused the cache instead of walking the body.
+    #[cfg(test)]
+    pub fn span_scans(&self) -> u64 {
+        self.engine.assist.span_scans()
+    }
+
+    /// The placeholder spans for the content as it stands. Reuses the cached
+    /// scan when the revisions match, splices it after a single edit, and
+    /// scans once when the stash is further behind (a quiet load or format).
+    /// A host that replaces the body without a change notification calls
+    /// this so its stored spans and the assist cache both cover the new
+    /// text before the next keystroke.
+    pub(crate) fn current_placeholder_spans(&self) -> PlaceholderSpans {
+        self.engine.assist.placeholder_spans(
+            &self.engine.content,
+            self.engine.generation,
+            self.engine.last_delta(),
+        )
     }
 
     #[cfg(test)]
@@ -340,9 +382,13 @@ impl TextArea {
     ) -> Option<Bounds<Pixels>> {
         let bounds = self.last_bounds?;
         let (line, _) = self.layout.line_col(range.start);
+        let line_height = self.line_height();
+        let gutter = self.layout.gutter();
+        let scroll = self.layout.scroll();
+        let visible_x = scroll.x..scroll.x + (bounds.size.width - gutter).max(px(0.));
         let shaped = match self.layout.line(line) {
             Some(shaped) => shaped.clone(),
-            None => self.layout.ensure_line(window, line)?,
+            None => self.layout.ensure_line(window, line, visible_x)?,
         };
         let line_start = self.layout.line_start(line);
         let line_end = self.layout.line_end(line);
@@ -352,9 +398,13 @@ impl TextArea {
             .min(line_end)
             .max(range.start)
             .saturating_sub(line_start);
-        let line_height = self.line_height();
-        let gutter = self.layout.gutter();
-        let scroll = self.layout.scroll();
+        // A windowed line shapes the two endpoint chunks, so an anchor on a
+        // horizontally scrolled-away placeholder stays exact.
+        self.layout.ensure_chunk_at(window, line, start);
+        let shaped = self
+            .layout
+            .ensure_chunk_at(window, line, end)
+            .unwrap_or(shaped);
         Some(Bounds::from_corners(
             point(
                 bounds.left() + gutter + shaped.x_for_index(start) - scroll.x,
@@ -376,8 +426,9 @@ impl TextArea {
         let owner = cx.entity().downgrade();
         let submit_owner = owner.clone();
         let cancel_owner = owner;
-        // Prefill the scope's current value; a defined variable opens as an
-        // edit, and an undefined one opens empty for its first assignment.
+        // Prefill the scope's current value: a name defined between the press
+        // and the release opens as an edit, while a still-missing one opens
+        // empty for its first assignment.
         let current = self
             .engine
             .assist
@@ -740,7 +791,15 @@ impl TextArea {
 
     fn notify_change(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handler) = self.on_change.as_ref() {
-            handler(self.engine.content.to_string(), window, cx);
+            // Computed once here and handed to the host, which stores it for
+            // validation. The assist cache keys on the content revision, so the
+            // next prepaint over the same text reuses this scan.
+            let spans = self.engine.assist.placeholder_spans(
+                &self.engine.content,
+                self.engine.generation,
+                self.engine.last_delta(),
+            );
+            handler(self.engine.content.to_string(), spans, window, cx);
         }
     }
 
@@ -1038,6 +1097,7 @@ impl TextArea {
         self.close_context_menu(cx);
         self.engine.history.end_group();
         self.engine.assist.clear_hover();
+        self.pressed_since_enter = true;
         self.pending_assignment_click = None;
         let offset = self.index_for_mouse_position(event.position, window);
         if event.modifiers.shift {
@@ -1050,10 +1110,14 @@ impl TextArea {
         }
         let before = self.engine.selection();
         if event.click_count <= 1 {
+            // Only a marked (undefined) placeholder owns a click. Clicking a
+            // resolved one is how the caret gets placed inside or beside it
+            // for ordinary editing, so it must not open the value card.
             self.pending_assignment_click =
-                self.placeholder_at(offset)
-                    .map(|(name, range)| PendingAssignmentClick {
-                        span: MissingSpan { name, range },
+                self.engine
+                    .marked_placeholder_at(offset)
+                    .map(|span| PendingAssignmentClick {
+                        span,
                         offset,
                         before,
                         dragged: false,
@@ -1127,6 +1191,20 @@ impl TextArea {
 
     /// Arms the show timer for a span the pointer is resting on.
     fn request_hover(&mut self, name: String, range: Range<usize>, cx: &mut Context<Self>) {
+        // A press places the caret for editing; a card over the span it
+        // touches would cover the text the user is working in, as when
+        // placing a quote just before or after a placeholder. Stay quiet for
+        // that span; a card left over from another span still closes.
+        if self.pressed_since_enter && self.caret_touches(&range) {
+            let canceled = self.engine.assist.cancel_hover_delay();
+            if self.engine.assist.has_hover() {
+                self.schedule_hover_clear(cx);
+            }
+            if canceled {
+                cx.notify();
+            }
+            return;
+        }
         if self.engine.assist.hover_matches(&name, &range) {
             // Still on the same span: a pending close must not fire while the
             // pointer rests here.
@@ -1146,6 +1224,13 @@ impl TextArea {
                 .timer(variable_assist::HOVER_SHOW_DELAY)
                 .await;
             let _ = this.update(cx, |area, cx| {
+                // The caret can reach the span while the pointer rests, as
+                // when the user clicks beside it and then waits. The card
+                // must not appear over text that is now being edited.
+                if area.pressed_since_enter && area.caret_touches(&range) {
+                    area.engine.assist.cancel_hover_delay();
+                    return;
+                }
                 if area
                     .engine
                     .assist
@@ -1158,8 +1243,18 @@ impl TextArea {
         .detach();
     }
 
+    /// Whether `range` touches the caret or selection, counting both edges as
+    /// touching. Inserting a character immediately before or after a
+    /// placeholder leaves the caret on an edge, and that is editing the span.
+    fn caret_touches(&self, range: &Range<usize>) -> bool {
+        let selection = &self.engine.selected_range;
+        selection.start <= range.end && range.start <= selection.end
+    }
+
     fn on_pointer_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
         if !*hovered {
+            // A new visit starts without a press, so it may hover again.
+            self.pressed_since_enter = false;
             self.schedule_hover_clear(cx);
         }
     }
@@ -1354,11 +1449,12 @@ impl TextArea {
         let line =
             ((y / line_height).floor() as usize).min(self.layout.line_count().saturating_sub(1));
         let start = self.layout.line_start(line);
+        let visible_x = scroll.x..scroll.x + (bounds.size.width - self.layout.gutter()).max(px(0.));
         // A row the viewport has never painted has no measured geometry yet;
         // shape it now so the click lands on the right column.
         let shaped = match self.layout.line(line) {
             Some(shaped) => shaped.clone(),
-            None => match self.layout.ensure_line(window, line) {
+            None => match self.layout.ensure_line(window, line, visible_x) {
                 Some(shaped) => shaped,
                 None => return start,
             },
@@ -1370,6 +1466,12 @@ impl TextArea {
             return self.layout.line_end(line);
         }
         let x = position.x - bounds.left() - self.layout.gutter() + scroll.x;
+        // The clicked window is shaped on demand, so a horizontally scrolled
+        // long line maps to the character under the pointer exactly.
+        let shaped = self
+            .layout
+            .ensure_chunk_for_x(window, line, x)
+            .unwrap_or(shaped);
         start + shaped.closest_index_for_x(x)
     }
 
@@ -1474,14 +1576,20 @@ impl EntityInputHandler for TextArea {
     ) -> Option<Bounds<Pixels>> {
         let range = self.engine.range_from_utf16(&range_utf16);
         let (line, column) = self.layout.line_col(range.start);
-        let shaped = match self.layout.line(line) {
-            Some(shaped) => shaped.clone(),
-            None => self.layout.ensure_line(window, line)?,
-        };
-        let start = self.layout.line_start(line);
-        let x = shaped.x_for_index((start + column).min(self.layout.line_end(line)) - start);
         let gutter = self.layout.gutter();
         let scroll = self.layout.scroll();
+        let visible_x = scroll.x..scroll.x + (bounds.size.width - gutter).max(px(0.));
+        let shaped = match self.layout.line(line) {
+            Some(shaped) => shaped.clone(),
+            None => self.layout.ensure_line(window, line, visible_x)?,
+        };
+        let start = self.layout.line_start(line);
+        let local = (start + column).min(self.layout.line_end(line)) - start;
+        let shaped = self
+            .layout
+            .ensure_chunk_at(window, line, local)
+            .unwrap_or(shaped);
+        let x = shaped.x_for_index(local);
         Some(Bounds::from_corners(
             point(
                 bounds.left() + gutter + x - scroll.x,
@@ -1524,7 +1632,7 @@ struct TextAreaElement {
 
 struct PrepaintState {
     /// The shaped lines in the visible range, starting at `first_line`.
-    lines: Vec<Arc<ShapedLine>>,
+    lines: Vec<LineHandle>,
     /// The content line index of `lines[0]`.
     first_line: usize,
     /// One number per visible line, empty when the gutter is off.
@@ -1533,6 +1641,8 @@ struct PrepaintState {
     gutter: Pixels,
     /// Offset this frame paints at, clamped to the content.
     scroll: Point<Pixels>,
+    /// The line-local horizontal window this frame paints.
+    visible_x: Range<Pixels>,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
 }
@@ -1592,9 +1702,11 @@ impl Element for TextAreaElement {
         let line_numbers = input.line_numbers;
         let follow = input.follow;
         // Anchored overlays may point at lines the viewport has scrolled away
-        // from; their lines are shaped on demand below.
-        let assignment_start = input.engine.assist.assignment().map(|a| a.range.start);
-        let hover_start = input.engine.assist.hover().map(|h| h.range.start);
+        // from; their lines and the chunks they mark are shaped on demand.
+        let overlay_ranges: [Option<Range<usize>>; 2] = [
+            input.engine.assist.assignment().map(|a| a.range.clone()),
+            input.engine.assist.hover().map(|h| h.range.clone()),
+        ];
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
@@ -1614,7 +1726,11 @@ impl Element for TextAreaElement {
         let spans = if content_is_empty {
             PlaceholderSpans::default()
         } else {
-            input.engine.assist.placeholder_spans(&content)
+            input.engine.assist.placeholder_spans(
+                &content,
+                input.engine.generation,
+                input.engine.last_delta(),
+            )
         };
         // Highlighting only changes the run colors: the runs always cover the
         // whole line, so `x_for_index` keeps caret and selection positions.
@@ -1640,43 +1756,80 @@ impl Element for TextAreaElement {
 
         // The gutter width depends on the line count, which the layout knows
         // once it has indexed the text; the caret-follow and clamping need it.
-        let (gutter, scroll, first_line, last_line) = self.input.update(cx, |input, _cx| {
-            input.layout.sync(spec);
-            let line_count = input.layout.line_count();
-            let gutter = if line_numbers {
-                line_number_gutter(window, line_count)
-            } else {
-                px(0.)
-            };
-            input.layout.set_gutter(gutter);
-            // Only vertical clamping is safe before any line is shaped: the
-            // content height is numeric, while the horizontal extent grows
-            // from measured widths.
-            if follow {
+        let (gutter, scroll, first_line, last_line, visible_x) =
+            self.input.update(cx, |input, _cx| {
+                input.layout.sync(spec);
+                let line_count = input.layout.line_count();
+                let gutter = if line_numbers {
+                    line_number_gutter(window, line_count)
+                } else {
+                    px(0.)
+                };
+                input.layout.set_gutter(gutter);
+                // Only vertical clamping is safe before any line is shaped: the
+                // content height is numeric, while the horizontal extent grows
+                // from measured widths.
+                if follow {
+                    input
+                        .layout
+                        .follow_caret(window, cursor_offset, bounds.size);
+                } else {
+                    input.layout.clamp_vertical(bounds.size.height);
+                }
+                let visible_x = input.layout.scroll().x
+                    ..input.layout.scroll().x + (bounds.size.width - gutter).max(px(0.));
+                let visible = input.layout.visible_lines(bounds.size.height);
                 input
                     .layout
-                    .follow_caret(window, cursor_offset, bounds.size);
-            } else {
-                input.layout.clamp_vertical(bounds.size.height);
-            }
-            let visible = input.layout.visible_lines(bounds.size.height);
-            input.layout.ensure_range(window, visible.clone());
-            // The caret and an anchored overlay can sit outside the viewport.
-            let (cursor_line, _) = input.layout.line_col(cursor_offset);
-            input.layout.ensure_line(window, cursor_line);
-            for offset in [assignment_start, hover_start].into_iter().flatten() {
-                let (line, _) = input.layout.line_col(offset);
-                input.layout.ensure_line(window, line);
-            }
-            let scroll = input.layout.clamp_scroll(bounds.size);
-            (gutter, scroll, visible.start, visible.end.min(line_count))
-        });
+                    .ensure_range(window, visible.clone(), visible_x.clone());
+                // The caret and an anchored overlay can sit outside the
+                // viewport; their chunks are shaped so the anchors are exact.
+                let (cursor_line, _) = input.layout.line_col(cursor_offset);
+                input
+                    .layout
+                    .ensure_line(window, cursor_line, visible_x.clone());
+                input.layout.ensure_chunk_at(
+                    window,
+                    cursor_line,
+                    cursor_offset - input.layout.line_start(cursor_line),
+                );
+                let mut protected = vec![cursor_line];
+                for range in overlay_ranges.into_iter().flatten() {
+                    let (line, _) = input.layout.line_col(range.start);
+                    input.layout.ensure_line(window, line, visible_x.clone());
+                    input.layout.ensure_chunk_at(
+                        window,
+                        line,
+                        range.start - input.layout.line_start(line),
+                    );
+                    let (end_line, _) = input.layout.line_col(range.end);
+                    input
+                        .layout
+                        .ensure_line(window, end_line, visible_x.clone());
+                    input.layout.ensure_chunk_at(
+                        window,
+                        end_line,
+                        range.end - input.layout.line_start(end_line),
+                    );
+                    protected.push(line);
+                    protected.push(end_line);
+                }
+                let scroll = input.layout.clamp_scroll(bounds.size);
+                input.layout.trim_shaped(visible.clone(), &protected);
+                (
+                    gutter,
+                    scroll,
+                    visible.start,
+                    visible.end.min(line_count),
+                    visible_x,
+                )
+            });
 
         let area = self.input.read(cx);
         let line_height = area.layout.line_height();
         let visible = first_line..last_line;
         let (cursor_line, _) = area.layout.line_col(cursor_offset);
-        let lines: Vec<Arc<ShapedLine>> = visible
+        let lines: Vec<LineHandle> = visible
             .clone()
             .filter_map(|index| area.layout.line(index).cloned())
             .collect();
@@ -1828,6 +1981,7 @@ impl Element for TextAreaElement {
             numbers,
             gutter,
             scroll,
+            visible_x,
             cursor: cursor_quad,
             selections: selection_quads,
         }
@@ -1896,6 +2050,7 @@ impl Element for TextAreaElement {
                                     - scroll.y,
                             ),
                             line_height,
+                            prepaint.visible_x.clone(),
                             window,
                             cx,
                         )
@@ -1957,6 +2112,7 @@ impl Render for TextArea {
                     this.engine.history.end_group();
                     this.engine.assist.dismiss_completion();
                     this.engine.assist.clear_hover();
+                    this.pressed_since_enter = false;
                 }));
         }
 
@@ -2085,7 +2241,9 @@ mod tests {
 
     use super::*;
     use crate::views::text_engine::IME_ENTER_GRACE;
-    use crate::views::text_layout::HIGHLIGHT_LINE_LIMIT;
+    use crate::views::text_layout::{
+        HIGHLIGHT_LINE_LIMIT, LONG_LINE_THRESHOLD, SHAPED_CHAR_BUDGET,
+    };
     use std::time::Duration;
 
     /// Hosts an editor at the window's size. The editor fills the height its
@@ -2135,7 +2293,7 @@ mod tests {
         let seen_handler = seen.clone();
         let area = cx.new(move |cx| {
             TextArea::new("", "Body", cx)
-                .on_change(move |text, _, _| seen_handler.borrow_mut().push(text))
+                .on_change(move |text, _, _, _| seen_handler.borrow_mut().push(text))
         });
         let cx = area_window(cx, area.clone());
 
@@ -2154,6 +2312,45 @@ mod tests {
             area.update(app, |area, cx| area.set_content("loaded", window, cx));
         });
         assert_eq!(seen.borrow().last().map(String::as_str), Some("loaded"));
+    }
+
+    #[gpui::test]
+    async fn change_notification_carries_the_current_placeholder_spans(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let seen = Rc::new(RefCell::new(Vec::<(String, PlaceholderSpans)>::new()));
+        let seen_handler = seen.clone();
+        let area = cx.new(move |cx| {
+            TextArea::new("{{host}} {{missing}}", "Body", cx)
+                .on_change(move |text, spans, _, _| seen_handler.borrow_mut().push((text, spans)))
+        });
+        let cx = area_window(cx, area.clone());
+        cx.update(|_, app| {
+            area.update(app, |area, cx| {
+                area.set_variable_catalog(assist_catalog(), cx);
+            });
+        });
+        cx.update(|window, app| {
+            area.update(app, |area, cx| {
+                area.replace_text_in_range(None, "x", window, cx);
+            });
+        });
+
+        let seen = seen.borrow();
+        let (text, spans) = seen.last().expect("the edit notified the host");
+        assert_eq!(text, "{{host}} {{missing}}x");
+        assert_eq!(
+            spans
+                .raw
+                .iter()
+                .map(|span| span.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["host", "missing"]
+        );
+        assert_eq!(spans.resolved, vec![0..8]);
+        assert_eq!(spans.missing.len(), 1);
+        assert_eq!(spans.missing[0].name, "missing");
+        assert_eq!(spans.missing[0].range, 9..20);
     }
 
     #[gpui::test]
@@ -2493,7 +2690,7 @@ mod tests {
         let seen_handler = seen.clone();
         let (area, cx) = cx.add_window_view(|_, cx| {
             TextArea::new("", "Body", cx)
-                .on_change(move |text, _, _| seen_handler.borrow_mut().push(text))
+                .on_change(move |text, _, _, _| seen_handler.borrow_mut().push(text))
         });
         cx.update(|window, app| window.focus(area.read(app).focus_handle()));
 
@@ -2982,6 +3179,375 @@ mod tests {
                 area.layout.line(25_000).is_none(),
                 "the rows in between stay unshaped"
             );
+        });
+    }
+
+    /// Above the long-line threshold a line is measured in windows. The width
+    /// table and every chunked x position must agree with shaping the line as
+    /// one run, including where a chunk boundary falls inside a CJK character.
+    #[gpui::test]
+    async fn a_long_mixed_line_matches_whole_line_geometry(cx: &mut gpui::TestAppContext) {
+        // Three-byte CJK and one-byte ASCII repeated so chunk boundaries land
+        // both inside multi-byte characters and between them.
+        let text = "漢字abcか".repeat(2_000);
+        assert!(text.len() > LONG_LINE_THRESHOLD);
+        let area = cx.new(|cx| TextArea::new(text.clone(), "Body", cx));
+        let cx = area_window(cx, area.clone());
+        cx.update(|window, app| window.draw(app).clear());
+
+        let (whole, ranges) = cx.update(|window, app| {
+            let area = area.read(app);
+            let line = area.layout.line(0).expect("the line shaped");
+            assert!(
+                matches!(line, LineHandle::Windowed(_)),
+                "a line above the threshold uses windowed shaping"
+            );
+            let ranges = line.chunk_ranges();
+            assert!(ranges.len() > 2, "the line is split into several chunks");
+            let whole = area
+                .layout
+                .shape_whole_for_test(window, 0)
+                .expect("the line has a layout spec");
+            (whole, ranges)
+        });
+
+        // Visit every chunk start so all windows are shaped. The line is far
+        // below the retention budget, so they all stay resident.
+        for range in &ranges {
+            let x = whole.x_for_index(range.start);
+            cx.update(|_, app| {
+                area.update(app, |area, _| {
+                    area.layout.set_scroll(point(x, px(0.)));
+                });
+            });
+            cx.update(|window, app| window.draw(app).clear());
+        }
+
+        cx.update(|_, app| {
+            let area = area.read(app);
+            let chunked = area.layout.line(0).expect("the line stays shaped");
+            assert!(
+                (chunked.width() - whole.width).abs() < px(0.25),
+                "chunk widths sum to {} against a whole-line width of {}",
+                chunked.width(),
+                whole.width,
+            );
+            for range in &ranges {
+                let middle = range.start + (range.end - range.start) / 2;
+                for index in [range.start, middle, range.end] {
+                    let expected = whole.x_for_index(index);
+                    let actual = chunked.x_for_index(index);
+                    assert!(
+                        (actual - expected).abs() < px(0.25),
+                        "x for byte {index} is {actual}, whole-line {expected}",
+                    );
+                }
+            }
+        });
+    }
+
+    /// The first layout of a very long line measures every window once; a
+    /// repaint with an unchanged scroll must shape no chunk characters at all.
+    #[gpui::test]
+    async fn repainting_a_very_long_line_shapes_no_chunks(cx: &mut gpui::TestAppContext) {
+        let area = cx.new(|cx| TextArea::new("x".repeat(800_000), "Body", cx));
+        let cx = area_window(cx, area.clone());
+        cx.update(|window, app| window.draw(app).clear());
+
+        let measured =
+            cx.update(|_, app| area.update(app, |area, _| area.layout.take_chunk_chars_shaped()));
+        assert!(
+            measured >= 800_000,
+            "the first layout measured the whole line once ({measured} characters)"
+        );
+        let _ = reshaped_since_last_draw(&area, cx);
+
+        cx.update(|window, app| window.draw(app).clear());
+        let reshaped =
+            cx.update(|_, app| area.update(app, |area, _| area.layout.take_chunk_chars_shaped()));
+        assert_eq!(
+            reshaped, 0,
+            "a repaint with an unchanged scroll shapes no chunk characters"
+        );
+    }
+
+    /// The far end of a long line stays addressable after a sideways scroll:
+    /// following the caret reaches the true end, a click lands on the clicked
+    /// character, and a drag selects exactly to the line end.
+    #[gpui::test]
+    async fn the_far_end_of_a_long_line_is_clickable_and_selectable(cx: &mut gpui::TestAppContext) {
+        let text = "漢字abcか".repeat(20_000);
+        let area = cx.new(|cx| TextArea::new(text.clone(), "Body", cx));
+        let cx = area_window(cx, area.clone());
+        cx.update(|window, app| window.draw(app).clear());
+
+        // The caret starts at the end; following it scrolls to the true end.
+        cx.update(|_, app| {
+            area.update(app, |area, cx| {
+                area.follow = true;
+                cx.notify();
+            });
+        });
+        cx.update(|window, app| window.draw(app).clear());
+
+        let bounds = cx.update(|window, app| {
+            let area = area.read(app);
+            let bounds = area.last_bounds.expect("the editor painted");
+            let max_scroll =
+                (area.layout.max_width() + area.layout.gutter() - bounds.size.width).max(px(0.));
+            assert_eq!(
+                area.layout.scroll().x,
+                max_scroll,
+                "following the caret reaches the line's true end"
+            );
+            let whole = area
+                .layout
+                .shape_whole_for_test(window, 0)
+                .expect("the line has a layout spec");
+            assert!(
+                (area.layout.max_width() - whole.width).abs() < px(0.25),
+                "the scroll extent is the whole-line width"
+            );
+            bounds
+        });
+
+        // A character near the end is on screen and maps to itself.
+        let mut before_end = text.len() - 10;
+        while !text.is_char_boundary(before_end) {
+            before_end -= 1;
+        }
+        let position = cx.update(|_, app| {
+            let area = area.read(app);
+            let line = area.layout.line(0).expect("a shaped line");
+            let scroll = area.layout.scroll();
+            point(
+                bounds.left() + area.layout.gutter() + line.x_for_index(before_end) - scroll.x
+                    + px(1.),
+                bounds.top() + area.layout.line_height() / 2.,
+            )
+        });
+        assert!(
+            position.x < bounds.right(),
+            "the clicked character is visible"
+        );
+        press(&area, position, 1, false, cx);
+        cx.update(|_, app| assert_eq!(area.read(app).engine.cursor_offset(), before_end));
+
+        // Dragging to the right edge selects from there to the line end.
+        let target = point(bounds.right() - px(2.), position.y);
+        drag_to(&area, target, cx);
+        cx.update(|window, app| window.draw(app).clear());
+        cx.update(|_, app| {
+            let area = area.read(app);
+            assert_eq!(area.engine.selected_range, before_end..text.len());
+            let bounds = area.last_bounds.expect("painted");
+            let max_scroll =
+                (area.layout.max_width() + area.layout.gutter() - bounds.size.width).max(px(0.));
+            assert_eq!(
+                area.layout.scroll().x,
+                max_scroll,
+                "the drag does not move the extent"
+            );
+        });
+
+        // Back at the beginning, a click on the first character still lands.
+        cx.update(|_, app| {
+            area.update(app, |area, _| {
+                area.layout.set_scroll(point(px(0.), px(0.)));
+            });
+        });
+        cx.update(|window, app| window.draw(app).clear());
+        let first = cx.update(|_, app| {
+            let area = area.read(app);
+            let bounds = area.last_bounds.expect("painted");
+            point(
+                bounds.left() + area.layout.gutter() + px(1.),
+                bounds.top() + area.layout.line_height() / 2.,
+            )
+        });
+        press(&area, first, 1, false, cx);
+        cx.update(|_, app| assert_eq!(area.read(app).engine.cursor_offset(), 0));
+    }
+
+    /// Scrolling through fifty thousand lines keeps the retained shaped
+    /// geometry under the budget while every visible line stays shaped.
+    #[gpui::test]
+    async fn scrolling_fifty_thousand_lines_stays_within_the_shaping_budget(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let text = (0..50_000)
+            .map(|index| format!("line {index:05} {}", "x".repeat(52)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let area = cx.new(|cx| TextArea::new(text, "Body", cx));
+        let cx = area_window(cx, area.clone());
+        cx.update(|window, app| window.draw(app).clear());
+
+        let (line_height, visible) = cx.update(|_, app| {
+            let area = area.read(app);
+            let bounds = area.last_bounds.expect("the editor painted once");
+            (
+                area.layout.line_height(),
+                area.layout.visible_lines(bounds.size.height),
+            )
+        });
+        assert!(!visible.is_empty(), "the viewport shows at least one line");
+
+        // Shape far more distinct lines than the budget can hold, tiling the
+        // viewport down the document.
+        let budget_lines = SHAPED_CHAR_BUDGET / 48;
+        let steps = budget_lines / visible.len() + 2;
+        for step in 1..=steps {
+            let y = line_height * (step * visible.len()) as f32;
+            cx.update(|_, app| {
+                area.update(app, |area, _| {
+                    area.layout.set_scroll(point(px(0.), y));
+                });
+            });
+            cx.update(|window, app| window.draw(app).clear());
+        }
+
+        cx.update(|_, app| {
+            let area = area.read(app);
+            let bounds = area.last_bounds.expect("painted");
+            let visible = area.layout.visible_lines(bounds.size.height);
+            assert!(
+                area.layout.shaped_chars() <= SHAPED_CHAR_BUDGET,
+                "{} shaped characters are retained over a {SHAPED_CHAR_BUDGET} budget",
+                area.layout.shaped_chars(),
+            );
+            assert!(
+                (0..area.layout.line_count())
+                    .all(|index| !visible.contains(&index) || area.layout.line(index).is_some()),
+                "every visible line stays shaped"
+            );
+            assert!(
+                area.layout.line(0).is_none(),
+                "scrolling away evicted the first line"
+            );
+        });
+    }
+
+    /// A line evicted far away keeps its measured width; coming back reshapes
+    /// it identically and the horizontal extent never moves.
+    #[gpui::test]
+    async fn an_evicted_line_keeps_its_width_and_repaints_identically(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // A windowed first line followed by enough ordinary lines that
+        // scrolling through them exceeds the retention budget.
+        let mut text = "漢字abcか".repeat(2_000);
+        for index in 0..1_800 {
+            text.push('\n');
+            text.push_str(&format!("{index:04} {}", "x".repeat(400)));
+        }
+        let area = cx.new(|cx| TextArea::new(text, "Body", cx));
+        let cx = area_window(cx, area.clone());
+        cx.update(|window, app| window.draw(app).clear());
+
+        let (max_width, extent, long_width, line_width, line_samples) = cx.update(|_, app| {
+            let area = area.read(app);
+            let bounds = area.last_bounds.expect("painted");
+            let Some(LineHandle::Windowed(long)) = area.layout.line(0) else {
+                panic!("the first line is windowed");
+            };
+            let long_width = long.width();
+            let line = area.layout.line(1).expect("the second line shaped");
+            let line_width = line.width();
+            let samples: Vec<(usize, Pixels)> = [0, 1, 100, 400]
+                .into_iter()
+                .map(|index| (index, line.x_for_index(index)))
+                .collect();
+            (
+                area.layout.max_width(),
+                (area.layout.max_width() + area.layout.gutter() - bounds.size.width).max(px(0.)),
+                long_width,
+                line_width,
+                samples,
+            )
+        });
+
+        let (line_height, visible) = cx.update(|_, app| {
+            let area = area.read(app);
+            let bounds = area.last_bounds.expect("painted");
+            (
+                area.layout.line_height(),
+                area.layout.visible_lines(bounds.size.height),
+            )
+        });
+        let steps = 1_800 / visible.len() + 2;
+        for step in 1..=steps {
+            let y = line_height * (step * visible.len()) as f32;
+            cx.update(|_, app| {
+                area.update(app, |area, _| {
+                    area.layout.set_scroll(point(px(0.), y));
+                });
+            });
+            cx.update(|window, app| window.draw(app).clear());
+        }
+
+        cx.update(|_, app| {
+            let area = area.read(app);
+            let bounds = area.last_bounds.expect("painted");
+            // The long line's glyphs were dropped but its width table stays.
+            let Some(LineHandle::Windowed(long)) = area.layout.line(0) else {
+                panic!("the windowed line keeps its width table");
+            };
+            assert_eq!(
+                long.width(),
+                long_width,
+                "the measured width survives eviction"
+            );
+            assert_eq!(
+                area.layout.max_width(),
+                max_width,
+                "the scroll extent survives"
+            );
+            let extent_now =
+                (area.layout.max_width() + area.layout.gutter() - bounds.size.width).max(px(0.));
+            assert_eq!(extent_now, extent, "the horizontal range is unchanged");
+            assert!(
+                area.layout.line(1).is_none(),
+                "scrolling away evicted the first ordinary line"
+            );
+        });
+
+        // Back at the top, the evicted lines are shaped again identically.
+        cx.update(|_, app| {
+            area.update(app, |area, _| {
+                area.layout.set_scroll(point(px(0.), px(0.)));
+            });
+        });
+        let _ = reshaped_since_last_draw(&area, cx);
+        cx.update(|window, app| window.draw(app).clear());
+        let reshaped = reshaped_since_last_draw(&area, cx);
+        assert_eq!(
+            reshaped,
+            visible.len(),
+            "every visible line was evicted and shaped again"
+        );
+
+        cx.update(|_, app| {
+            let area = area.read(app);
+            let line = area.layout.line(1).expect("the second line reshaped");
+            assert_eq!(
+                line.width(),
+                line_width,
+                "the repaint matches the first shaping"
+            );
+            for (index, expected) in &line_samples {
+                assert_eq!(
+                    line.x_for_index(*index),
+                    *expected,
+                    "x for byte {index} changed after eviction"
+                );
+            }
+            let Some(LineHandle::Windowed(long)) = area.layout.line(0) else {
+                panic!("the first line is still windowed");
+            };
+            assert_eq!(long.width(), long_width);
+            assert_eq!(area.layout.max_width(), max_width);
+            assert!(area.layout.shaped_chars() <= SHAPED_CHAR_BUDGET);
         });
     }
 
@@ -3628,6 +4194,76 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn a_repaint_reuses_the_placeholder_scan(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| app.bind_keys(key_bindings()));
+        let area = cx.new(|cx| TextArea::new("{{host}} {{missing}}", "Body", cx));
+        let cx = area_window(cx, area.clone());
+        cx.update(|window, app| {
+            area.update(app, |area, cx| {
+                area.set_variable_catalog(assist_catalog(), cx)
+            });
+            window.focus(area.read(app).focus_handle());
+            window.draw(app).clear();
+        });
+        let scans = cx.update(|_, app| area.read(app).engine.assist.span_scans());
+        assert!(scans >= 1, "the first paint scans the placeholders");
+
+        // Nothing changed between frames, so the second paint reuses the scan.
+        cx.update(|window, app| window.draw(app).clear());
+        assert_eq!(
+            cx.update(|_, app| area.read(app).engine.assist.span_scans()),
+            scans
+        );
+
+        // An edit advances the content revision; its delta splices the cached
+        // spans, so the next paint reuses the same scan.
+        cx.simulate_input("x");
+        cx.update(|window, app| window.draw(app).clear());
+        assert_eq!(
+            cx.update(|_, app| area.read(app).engine.assist.span_scans()),
+            scans,
+            "an edit splices the cached spans instead of rescanning"
+        );
+    }
+
+    #[gpui::test]
+    async fn one_keystroke_in_a_large_body_splices_the_span_cache(cx: &mut gpui::TestAppContext) {
+        cx.update(|app| app.bind_keys(key_bindings()));
+        let body = format!("{{{{host}}}} {}{{{{missing}}}}", "x".repeat(1024 * 1024));
+        let area = cx.new(|cx| TextArea::new(body, "Body", cx));
+        let cx = area_window(cx, area.clone());
+        cx.update(|window, app| {
+            area.update(app, |area, cx| {
+                area.set_variable_catalog(assist_catalog(), cx)
+            });
+            window.focus(area.read(app).focus_handle());
+            window.draw(app).clear();
+        });
+        let scans = cx.update(|_, app| area.read(app).engine.assist.span_scans());
+        assert!(scans >= 1, "the first paint scans the placeholders");
+
+        // One keystroke at the start shifts both spans; the change notification
+        // and the following paint must splice them, not scan a megabyte again.
+        cx.update(|window, app| {
+            area.update(app, |area, cx| {
+                area.replace_text_in_range(Some(0..0), "y", window, cx);
+            });
+        });
+        cx.update(|window, app| window.draw(app).clear());
+        assert_eq!(
+            cx.update(|_, app| area.read(app).engine.assist.span_scans()),
+            scans,
+            "one keystroke in a 1 MiB body must not rescan it"
+        );
+        cx.update(|_, app| {
+            let area = area.read(app);
+            let missing = area.missing_spans();
+            assert_eq!(missing.len(), 1);
+            assert_eq!(missing[0].range, 1024 * 1024 + 10..1024 * 1024 + 21);
+        });
+    }
+
+    #[gpui::test]
     async fn marks_do_not_change_text_selection_or_history(cx: &mut gpui::TestAppContext) {
         cx.update(|app| app.bind_keys(key_bindings()));
         let text = "one\n{{missing}}\ntwo";
@@ -3774,5 +4410,126 @@ mod tests {
             assert!(area.missing_spans().is_empty());
             assert_eq!(area.content(), text);
         });
+    }
+
+    /// A resolved placeholder is ordinary text for the pointer: a click places
+    /// the caret so the user can edit around it, and never opens the
+    /// assignment card, which would focus its value field and steal the next
+    /// keystroke.
+    #[gpui::test]
+    async fn clicking_a_resolved_placeholder_places_the_caret_without_assigning(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let text = "{\"token\": \"{{token}}\"}";
+        let area = cx.new(|cx| TextArea::new(text, "Body", cx));
+        let cx = area_window(cx, area.clone());
+        cx.update(|window, app| {
+            area.update(app, |area, cx| {
+                area.set_variable_catalog(assist_catalog(), cx);
+                area.set_syntax(Syntax::Json, cx);
+            });
+            window.focus(area.read(app).focus_handle());
+            window.draw(app).clear();
+        });
+
+        let offset = text.find("{{token}}").unwrap() + 3;
+        let position = cx.update(|_, app| pointer_at(area.read(app), offset));
+        press(&area, position, 1, false, cx);
+        release(&area, position, cx);
+        cx.update(|_, app| {
+            let area = area.read(app);
+            assert!(
+                !area.has_variable_assignment(),
+                "a resolved placeholder does not open the assignment card"
+            );
+            assert_eq!(
+                area.engine.selected_range,
+                offset..offset,
+                "the press places the caret where the user clicked"
+            );
+            assert_eq!(area.content(), text);
+        });
+
+        // The quote lands in the body at the caret, not in an assignment field.
+        let mut expected = text.to_owned();
+        expected.insert(offset, '"');
+        cx.simulate_input("\"");
+        cx.update(|_, app| assert_eq!(area.read(app).content(), expected));
+    }
+
+    /// A press beside a placeholder parks the caret for an edit, such as
+    /// inserting a quote one character before or after it. The value card must
+    /// stay off that span until the pointer leaves, or it covers the text being
+    /// edited; other placeholders still hover normally.
+    #[gpui::test]
+    async fn a_press_keeps_the_value_card_off_the_placeholder_being_edited(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let first = "{\"id\": \"{{host}}\"}";
+        let second = "{\"other\": \"{{token}}\"}";
+        let text = format!("{first}\n{second}\n{}", long_body(200));
+        let area = cx.new(|cx| TextArea::new("", "Body", cx));
+        let cx = area_window(cx, area.clone());
+        cx.update(|window, app| {
+            area.update(app, |area, cx| {
+                area.set_variable_catalog(assist_catalog(), cx);
+                area.set_syntax(Syntax::Json, cx);
+                area.set_content(text.clone(), window, cx);
+            });
+            window.focus(area.read(app).focus_handle());
+            window.draw(app).clear();
+        });
+
+        let host = first.find("{{host}}").expect("host placeholder");
+        let host_end = host + "{{host}}".len();
+        // Click immediately after the closing braces, where the quote goes.
+        let edge = cx.update(|_, app| pointer_at(area.read(app), host_end));
+        press(&area, edge, 1, false, cx);
+        release(&area, edge, cx);
+        cx.update(|_, app| {
+            assert_eq!(
+                area.read(app).engine.selected_range,
+                host_end..host_end,
+                "the press places the caret at the placeholder's edge"
+            );
+        });
+
+        // Resting on the placeholder the caret touches shows no card.
+        let middle = cx.update(|_, app| pointer_at(area.read(app), host + 3));
+        move_to(&area, middle, cx);
+        settle_hover(cx);
+        cx.update(|_, app| {
+            let area = area.read(app);
+            assert!(
+                !area.has_variable_hover(),
+                "a card would cover the text the caret was just placed in"
+            );
+            assert_eq!(area.hovered_variable(), None);
+        });
+
+        // A different placeholder still shows its value.
+        let token = cx.update(|_, app| {
+            let area = area.read(app);
+            let start = area.content().find("{{token}}").expect("token placeholder");
+            pointer_at(area, start + 3)
+        });
+        move_to(&area, token, cx);
+        settle_hover(cx);
+        cx.update(|_, app| assert_eq!(area.read(app).hovered_variable(), Some("token")));
+
+        // Coming back closes that card and arms nothing for the edited span.
+        move_to(&area, middle, cx);
+        settle_hover(cx);
+        cx.update(|_, app| {
+            let area = area.read(app);
+            assert!(!area.has_variable_hover());
+            assert_eq!(area.hovered_variable(), None);
+        });
+
+        // The quote lands in the body.
+        let mut expected = text.clone();
+        expected.insert(host_end, '"');
+        cx.simulate_input("\"");
+        cx.update(|_, app| assert_eq!(area.read(app).content(), expected));
     }
 }

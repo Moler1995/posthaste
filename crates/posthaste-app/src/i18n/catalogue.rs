@@ -158,6 +158,7 @@ text_table! {
     HistoryFailed => "Failed" / "失败",
     HistoryCancelled => "Cancelled" / "已取消",
     HistoryClosed => "Closed" / "已关闭",
+    HistoryLoadingResponse => "Loading stored response…" / "正在加载已存储的响应…",
     // The history row menu, shared by the sidebar and the welcome screen.
     HistoryMenuOpen => "Open" / "打开",
     HistoryMenuCopyUrl => "Copy URL" / "复制 URL",
@@ -376,6 +377,8 @@ text_table! {
     BodyMultipart => "Multipart" / "多部分",
     // A media type's name is written the same way in both languages.
     BodyJson => "JSON" / "JSON",
+    BodyCheckingJson => "Checking JSON…" / "正在检查 JSON…",
+    BodyFormattingJson => "Formatting JSON…" / "正在格式化 JSON…",
 
     AuthBearer => "Bearer Token" / "Bearer 令牌",
     AuthBasic => "Basic Auth" / "Basic 认证",

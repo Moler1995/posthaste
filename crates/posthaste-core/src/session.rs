@@ -149,10 +149,20 @@ impl SessionStore {
         Self::resolve_in(workspace_root, crate::paths::home())
     }
 
+    /// Resolves the session document from a canonical root the caller already
+    /// computed, avoiding a second canonicalization at startup.
+    pub fn resolve_keyed(key: &str) -> Self {
+        Self::resolve_keyed_in(key, crate::paths::home())
+    }
+
     /// The injectable form of [`Self::resolve`], taking the already-resolved
     /// product directory under the platform data directory.
     fn resolve_in(workspace_root: &Path, data_home: Option<PathBuf>) -> Self {
         let key = canonical_root(workspace_root);
+        Self::resolve_keyed_in(&key, data_home)
+    }
+
+    fn resolve_keyed_in(key: &str, data_home: Option<PathBuf>) -> Self {
         let Some(data_home) = data_home else {
             return Self::disabled();
         };
@@ -163,7 +173,7 @@ impl SessionStore {
                     .join(SESSIONS_DIR)
                     .join(format!("workspace-{name}.json")),
             )),
-            workspace_root: Some(key),
+            workspace_root: Some(key.to_owned()),
             writable: true,
         }
     }

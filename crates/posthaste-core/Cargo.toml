@@ -19,6 +19,11 @@ futures-util.workspace = true
 mime_guess.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
+# Builds the WebSocket TLS configuration once and reuses it for later
+# connections. Versions track tokio-tungstenite's rustls stack, and the
+# provider features stay disabled so the shared provider stays ring.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-native-certs = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -28,3 +33,4 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+webpki-roots = "0.26"

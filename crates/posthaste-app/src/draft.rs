@@ -41,13 +41,6 @@ pub(crate) use body_copies::note as note_body_copy;
 #[cfg(test)]
 pub(crate) use body_copies::take as take_body_bytes_copied;
 
-/// Body copies one keystroke made before this change: the editor's copy into
-/// its spec, its whole-spec emit clone, the app's draft clone, and the
-/// pending-save clone. A 1 MiB body therefore copied four times its length.
-#[cfg(any(test, debug_assertions))]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const KEYSTROKE_COPY_BASELINE: usize = 4;
-
 /// One editable field of a request draft.
 ///
 /// `id`, `name`, `schema_version`, and `folder_id` have no variant: they are

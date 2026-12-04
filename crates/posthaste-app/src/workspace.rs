@@ -19,7 +19,7 @@ use posthaste_core::storage::{
 use posthaste_core::variables::{VariableCatalog, Variables};
 
 use crate::i18n::{self, Key, MessageKey, counted};
-use crate::persistence::{Document, DocumentPayload, Persistence};
+use crate::persistence::{Document, DocumentPayload, Persistence, RequestIndexWrite};
 
 /// Source of navigation generations.
 ///
@@ -145,6 +145,30 @@ pub struct ImportSkip {
     pub reason: String,
 }
 
+/// Where one request sits in the loaded tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequestLocation {
+    slug: String,
+    index: usize,
+}
+
+/// Builds the identifier index for a freshly loaded collection set.
+fn request_locations_for(collections: &[LoadedCollection]) -> HashMap<RequestId, RequestLocation> {
+    let mut locations = HashMap::new();
+    for entry in collections {
+        for (index, request) in entry.requests.iter().enumerate() {
+            locations.insert(
+                request.id(),
+                RequestLocation {
+                    slug: entry.collection.id.clone(),
+                    index,
+                },
+            );
+        }
+    }
+    locations
+}
+
 /// The loaded workspace plus persistence state.
 pub struct WorkspaceState {
     /// `None` when the workspace could not be resolved or loaded; mutations are
@@ -184,6 +208,9 @@ pub struct WorkspaceState {
     /// Changes with every mutation the sidebar's tree and history can see.
     /// The navigation cache compares it instead of walking the workspace.
     navigation_generation: u64,
+    /// Every loaded request's collection and position, so an identifier
+    /// resolves without scanning the collection set.
+    request_locations: HashMap<RequestId, RequestLocation>,
     /// When set, autosaves are queued here instead of written inline.
     persistence: Option<Persistence>,
 }
@@ -191,6 +218,10 @@ pub struct WorkspaceState {
 impl WorkspaceState {
     /// Loads `store`, keeping the app usable when loading fails fatally.
     pub fn load(store: WorkspaceStore) -> Self {
+        // The app queues reconciled indexes on its persistence worker after
+        // boot, so the first frame never waits on cache writes. A store used
+        // without `WorkspaceState` keeps the synchronous behavior.
+        store.defer_index_writes();
         match store.load() {
             Ok(loaded) => Self::loaded(store, loaded),
             Err(error) => Self::unavailable(error.to_string()),
@@ -203,6 +234,7 @@ impl WorkspaceState {
     /// storage error, but records the directory as creatable so the welcome
     /// screen can offer to initialize it.
     pub fn load_existing(store: WorkspaceStore) -> Self {
+        store.defer_index_writes();
         match store.load_existing() {
             Ok(loaded) => Self::loaded(store, loaded),
             Err(error) => {
@@ -219,6 +251,7 @@ impl WorkspaceState {
             .issues
             .iter()
             .any(|issue| issue.path == store.workspace_file());
+        let request_locations = request_locations_for(&loaded.collections);
         Self {
             store: Some(store),
             workspace: loaded.workspace,
@@ -237,6 +270,7 @@ impl WorkspaceState {
             save_issue_paths: Vec::new(),
             pending_issue_delete: None,
             navigation_generation: next_navigation_generation(),
+            request_locations,
             persistence: None,
         }
     }
@@ -277,6 +311,7 @@ impl WorkspaceState {
             save_issue_paths: Vec::new(),
             pending_issue_delete: None,
             navigation_generation: next_navigation_generation(),
+            request_locations: HashMap::new(),
             persistence: None,
         }
     }
@@ -329,13 +364,37 @@ impl WorkspaceState {
 
     /// Finds a request entry by identifier anywhere in the workspace.
     pub fn find_request(&self, id: RequestId) -> Option<(&str, &RequestEntry)> {
-        self.collections.iter().find_map(|entry| {
-            entry
-                .requests
-                .iter()
-                .find(|request| request.id() == id)
-                .map(|request| (entry.collection.id.as_str(), request))
-        })
+        let location = self.request_locations.get(&id)?;
+        let entry = self
+            .collections
+            .iter()
+            .find(|entry| entry.collection.id == location.slug)?;
+        let request = entry.requests.get(location.index)?;
+        // A stale position must resolve to none rather than to a neighbour.
+        (request.id() == id).then_some((entry.collection.id.as_str(), request))
+    }
+
+    /// Rebuilds the identifier index for one collection after its requests
+    /// were reordered, added, moved in, or removed.
+    fn refresh_request_locations(&mut self, slug: &str) {
+        self.request_locations
+            .retain(|_, location| location.slug != slug);
+        let Some(entry) = self
+            .collections
+            .iter()
+            .find(|entry| entry.collection.id == slug)
+        else {
+            return;
+        };
+        for (index, request) in entry.requests.iter().enumerate() {
+            self.request_locations.insert(
+                request.id(),
+                RequestLocation {
+                    slug: slug.to_owned(),
+                    index,
+                },
+            );
+        }
     }
 
     /// Reads `id` from disk unless it is already loaded, caching the document
@@ -377,6 +436,7 @@ impl WorkspaceState {
                 }
                 // A spec load turns a cached summary into a full document and
                 // resorts the siblings, so the tree is stale.
+                self.refresh_request_locations(slug);
                 self.touch_navigation();
                 Ok(())
             }
@@ -406,12 +466,13 @@ impl WorkspaceState {
             entry.requests.retain(|request| request.id() != id);
         }
         // The failed request was dropped from the tree.
+        self.refresh_request_locations(slug);
         self.touch_navigation();
-        if let Some(store) = self.store.clone()
-            && let Some(entry) = self.collection(slug)
-        {
-            store.update_collection_index(slug, &entry.requests);
-            store.flush_indexes();
+        if let Some(store) = self.store.clone() {
+            if !store.remove_index_entry(slug, id) {
+                self.rebuild_index(&store, slug);
+            }
+            self.schedule_index_writes();
         }
     }
 
@@ -730,11 +791,11 @@ impl WorkspaceState {
             .collections
             .iter_mut()
             .find(|entry| entry.collection.id == slug)?;
-        entry
-            .requests
-            .push(RequestEntry::Loaded(Box::new(request.clone())));
+        let loaded = RequestEntry::Loaded(Box::new(request.clone()));
+        entry.requests.push(loaded.clone());
         sort_requests(&mut entry.requests);
-        self.sync_index(&store, slug);
+        self.refresh_request_locations(slug);
+        self.sync_request_index(&store, slug, &loaded);
         self.finish_mutation(&store);
         Some(request)
     }
@@ -776,7 +837,9 @@ impl WorkspaceState {
             self.upsert_request(slug, request.clone());
             match self.resave(&store) {
                 Ok(report) => {
-                    self.sync_index(&store, slug);
+                    // A re-save rewrites every loaded request, so their cached
+                    // fingerprints are refreshed by one collection rebuild.
+                    self.rebuild_index(&store, slug);
                     self.record_save(Ok(report));
                     true
                 }
@@ -789,9 +852,10 @@ impl WorkspaceState {
         } else {
             match store.save_request(slug, &request) {
                 Ok(report) => {
+                    let loaded = RequestEntry::Loaded(Box::new(request.clone()));
                     self.issues.extend(report.into_issues());
                     self.upsert_request(slug, request);
-                    self.sync_index(&store, slug);
+                    self.sync_request_index(&store, slug, &loaded);
                     self.finish_mutation(&store);
                     true
                 }
@@ -1053,17 +1117,27 @@ impl WorkspaceState {
         {
             entry.requests.extend(
                 written
-                    .into_iter()
-                    .map(|request| RequestEntry::Loaded(Box::new(request))),
+                    .iter()
+                    .map(|request| RequestEntry::Loaded(Box::new(request.clone()))),
             );
             sort_requests(&mut entry.requests);
         }
+        self.refresh_request_locations(slug);
 
-        self.sync_index(&store, slug);
+        for request in &written {
+            self.sync_request_index(
+                &store,
+                slug,
+                &RequestEntry::Loaded(Box::new(request.clone())),
+            );
+        }
         if failed {
-            store.flush_indexes();
+            self.schedule_index_writes();
             self.save_status = SaveStatus::Failed(i18n::t(Key::SaveRequestsCopyFailed).to_owned());
             self.needs_resync = true;
+            // The copied folders and written requests are in memory even
+            // though the save failed, so the navigation cache is stale.
+            self.touch_navigation();
         } else {
             self.finish_mutation(&store);
         }
@@ -1073,22 +1147,22 @@ impl WorkspaceState {
     /// Inserts or replaces one request in a loaded collection, keeping the
     /// collection's name order.
     fn upsert_request(&mut self, slug: &str, request: RequestSpec) {
-        let Some(entry) = self
+        if let Some(entry) = self
             .collections
             .iter_mut()
             .find(|entry| entry.collection.id == slug)
-        else {
-            return;
-        };
-        match entry
-            .requests
-            .iter_mut()
-            .find(|saved| saved.id() == request.id)
         {
-            Some(saved) => *saved = RequestEntry::Loaded(Box::new(request)),
-            None => entry.requests.push(RequestEntry::Loaded(Box::new(request))),
+            match entry
+                .requests
+                .iter_mut()
+                .find(|saved| saved.id() == request.id)
+            {
+                Some(saved) => *saved = RequestEntry::Loaded(Box::new(request)),
+                None => entry.requests.push(RequestEntry::Loaded(Box::new(request))),
+            }
+            sort_requests(&mut entry.requests);
         }
-        sort_requests(&mut entry.requests);
+        self.refresh_request_locations(slug);
     }
 
     /// Removes one request from a loaded collection after a failed save.
@@ -1100,6 +1174,7 @@ impl WorkspaceState {
         {
             entry.requests.retain(|request| request.id() != id);
         }
+        self.refresh_request_locations(slug);
     }
 
     /// Creates a folder under `parent_id` (or the collection root) and persists
@@ -1252,6 +1327,12 @@ impl WorkspaceState {
         if resulting != slug {
             store.rename_index(slug, &resulting);
         }
+        // The collection's requests may now live under a new slug.
+        self.refresh_request_locations(&resulting);
+        if resulting != slug {
+            self.request_locations
+                .retain(|_, location| location.slug != slug);
+        }
         self.record_save(result);
         Some(resulting)
     }
@@ -1331,12 +1412,18 @@ impl WorkspaceState {
             Ok(issues) => {
                 let partial = !issues.is_empty();
                 self.issues.extend(issues);
-                self.sync_index(&store, slug);
+                // The cascade can remove several requests at once, so one
+                // rebuild is the cheapest correct refresh.
+                self.refresh_request_locations(slug);
+                self.rebuild_index(&store, slug);
                 if partial {
-                    store.flush_indexes();
+                    self.schedule_index_writes();
                     self.save_status =
                         SaveStatus::Failed(i18n::t(Key::SaveRequestsDeleteFailed).to_owned());
                     self.needs_resync = true;
+                    // Deleted or re-rooted requests are already gone from
+                    // memory, so the navigation cache is stale.
+                    self.touch_navigation();
                 } else {
                     self.finish_mutation(&store);
                 }
@@ -1417,13 +1504,22 @@ impl WorkspaceState {
         let Some(request) = moved else {
             return false;
         };
-        let result = if self.needs_resync {
+        let needs_resync = self.needs_resync;
+        let result = if needs_resync {
             self.resave(&store)
         } else {
             store.save_request(from_slug, &request)
         };
         if result.is_ok() {
-            self.sync_index(&store, from_slug);
+            if needs_resync {
+                self.rebuild_index(&store, from_slug);
+            } else {
+                self.sync_request_index(
+                    &store,
+                    from_slug,
+                    &RequestEntry::Loaded(Box::new(request)),
+                );
+            }
         }
         self.record_save(result);
         true
@@ -1476,10 +1572,13 @@ impl WorkspaceState {
         }
         // Both collections now agree with disk, so the move is committed in
         // memory.
+        let moved = RequestEntry::Loaded(Box::new(request.clone()));
         self.drop_request(from_slug, id);
         self.upsert_request(to_slug, request);
-        self.sync_index(store, from_slug);
-        self.sync_index(store, to_slug);
+        if !store.remove_index_entry(from_slug, id) {
+            self.rebuild_index(store, from_slug);
+        }
+        self.sync_request_index(store, to_slug, &moved);
         if self.needs_resync {
             self.finish_mutation(store);
         } else {
@@ -1703,8 +1802,20 @@ impl WorkspaceState {
         if let Some(entry) = self.collection_mut(to_slug) {
             *entry = updated_target;
         }
-        self.sync_index(store, from_slug);
-        self.sync_index(store, to_slug);
+        self.refresh_request_locations(from_slug);
+        self.refresh_request_locations(to_slug);
+        for request_id in &request_ids {
+            if !store.remove_index_entry(from_slug, *request_id) {
+                self.rebuild_index(store, from_slug);
+            }
+        }
+        for spec in &moved {
+            self.sync_request_index(
+                store,
+                to_slug,
+                &RequestEntry::Loaded(Box::new(spec.clone())),
+            );
+        }
         self.finish_mutation(store);
         true
     }
@@ -1743,12 +1854,20 @@ impl WorkspaceState {
                 .and_then(|request| request.spec())
                 .cloned()
         };
-        let result = match request {
-            Some(request) if !self.needs_resync => store.save_request(slug, &request),
+        self.refresh_request_locations(slug);
+        let resynced = self.needs_resync || request.is_none();
+        let result = match &request {
+            Some(request) if !self.needs_resync => store.save_request(slug, request),
             _ => self.resave(&store),
         };
         if result.is_ok() {
-            self.sync_index(&store, slug);
+            match request {
+                Some(request) if !resynced => {
+                    self.sync_request_index(&store, slug, &RequestEntry::Loaded(Box::new(request)));
+                }
+                // A re-save rewrites every loaded request in the collection.
+                _ => self.rebuild_index(&store, slug),
+            }
         }
         self.record_save(result);
         true
@@ -1836,6 +1955,7 @@ impl WorkspaceState {
         match store.delete_collection(slug) {
             Ok(()) => {
                 self.collections.retain(|entry| entry.collection.id != slug);
+                self.refresh_request_locations(slug);
                 store.drop_index(slug);
                 self.finish_mutation(&store);
                 true
@@ -1928,7 +2048,10 @@ impl WorkspaceState {
                 {
                     entry.requests.retain(|request| request.id() != id);
                 }
-                self.sync_index(&store, slug);
+                self.refresh_request_locations(slug);
+                if !store.remove_index_entry(slug, id) {
+                    self.rebuild_index(&store, slug);
+                }
                 self.finish_mutation(&store);
                 true
             }
@@ -1992,7 +2115,16 @@ impl WorkspaceState {
             store.save_request(&slug, request)
         };
         if result.is_ok() {
-            self.sync_index(&store, &slug);
+            if self.needs_resync {
+                // A re-save rewrites every loaded request in the collection.
+                self.rebuild_index(&store, &slug);
+            } else {
+                self.sync_request_index(
+                    &store,
+                    &slug,
+                    &RequestEntry::Loaded(Box::new(request.clone())),
+                );
+            }
         }
         self.record_save(result);
         true
@@ -2091,7 +2223,9 @@ impl WorkspaceState {
             {
                 sort_requests(&mut entry.requests);
             }
-            self.sync_index(&store, &slug);
+            // The import loop does not track which entries landed, so one
+            // rebuild per collection is the cheapest correct refresh.
+            self.rebuild_index(&store, &slug);
         }
 
         for import in bundle.environments {
@@ -2131,8 +2265,14 @@ impl WorkspaceState {
 
         self.sort_collections();
         self.sort_environments();
+        self.rebuild_request_locations();
         self.finish_mutation(&store);
         outcome
+    }
+
+    /// Rebuilds the identifier index for the whole loaded collection set.
+    fn rebuild_request_locations(&mut self) {
+        self.request_locations = request_locations_for(&self.collections);
     }
 
     /// Materializes imported requests into an existing collection.
@@ -2188,7 +2328,14 @@ impl WorkspaceState {
         {
             sort_requests(&mut entry.requests);
         }
-        self.sync_index(&store, slug);
+        // The request loop does not track which entries landed, so one rebuild
+        // is the cheapest correct refresh.
+        self.refresh_request_locations(slug);
+        self.rebuild_index(&store, slug);
+        self.schedule_index_writes();
+        // Unlike the other import paths, this one does not save a document of
+        // its own, so it marks the navigation cache stale explicitly.
+        self.touch_navigation();
         outcome
     }
 
@@ -2418,9 +2565,7 @@ impl WorkspaceState {
             }
         }
         // Metadata writes are best effort and never change `SaveStatus`.
-        if let Some(store) = &self.store {
-            store.flush_indexes();
-        }
+        self.schedule_index_writes();
     }
 
     /// Adds a visible issue that belongs to the most recent save.
@@ -2500,11 +2645,57 @@ impl WorkspaceState {
         }
     }
 
-    /// Refreshes the derived metadata for one collection from memory.
-    fn sync_index(&self, store: &WorkspaceStore, slug: &str) {
+    /// Records one request entry in its collection's cached index.
+    ///
+    /// The entry is updated in place, so the cost follows the change rather
+    /// than the collection size. Only a collection without an in-memory index
+    /// rebuilds once from the loaded entries.
+    fn sync_request_index(&self, store: &WorkspaceStore, slug: &str, request: &RequestEntry) {
+        if !store.upsert_index_entry(slug, request) {
+            self.rebuild_index(store, slug);
+        }
+    }
+
+    /// Rebuilds one collection's cached index from memory.
+    ///
+    /// This is the fallback for an operation that cannot name each changed
+    /// entry, such as a folder-scoped delete or an import.
+    fn rebuild_index(&self, store: &WorkspaceStore, slug: &str) {
         match self.collection(slug) {
-            Some(entry) => store.update_collection_index(slug, &entry.requests),
+            Some(entry) => store.rebuild_collection_index(slug, &entry.requests),
             None => store.drop_index(slug),
+        }
+    }
+
+    /// Hands every dirty index to the persistence worker, or writes it inline
+    /// when the state has no worker.
+    ///
+    /// Scheduling only enqueues the collection: the worker takes the snapshot
+    /// after the request write ahead of it lands, so a fingerprint is never
+    /// read from stale bytes.
+    pub(crate) fn schedule_index_writes(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        match &self.persistence {
+            Some(persistence) => {
+                for slug in store.dirty_index_slugs() {
+                    let Some(path) = store.index_file(&slug) else {
+                        // Caching is disabled for this store, so no dirty
+                        // collection can exist; keep the loop total anyway.
+                        continue;
+                    };
+                    persistence.schedule(
+                        Document::RequestIndex { slug: slug.clone() },
+                        path,
+                        DocumentPayload::RequestIndex(RequestIndexWrite {
+                            store: store.clone(),
+                            slug,
+                        }),
+                    );
+                }
+            }
+            None => store.flush_indexes(),
         }
     }
 
@@ -2701,6 +2892,151 @@ mod tests {
             after,
             "reading it for a repaint does not advance it"
         );
+    }
+
+    /// Every request in the current scan resolves through the identifier map
+    /// to that same entry, and the map holds no extra identifier.
+    fn assert_locations_match_scan(state: &WorkspaceState) {
+        let mut scanned = 0;
+        for entry in &state.collections {
+            for request in &entry.requests {
+                let id = request.id();
+                let (slug, resolved) = state
+                    .find_request(id)
+                    .unwrap_or_else(|| panic!("request {id} does not resolve"));
+                assert_eq!(slug, entry.collection.id.as_str());
+                assert_eq!(resolved.id(), id);
+                assert_eq!(resolved.name(), request.name());
+                scanned += 1;
+            }
+        }
+        assert_eq!(
+            state.request_locations.len(),
+            scanned,
+            "the map holds exactly the scanned requests"
+        );
+    }
+
+    #[test]
+    fn request_locations_track_create_rename_move_and_delete() {
+        let (_dir, mut state) = workspace();
+        let demo = state.create_collection("Demo").expect("demo");
+        let other = state.create_collection("Other").expect("other");
+        let auth = state.create_folder(&demo.id, None, "Auth").expect("auth");
+        let tokens = state
+            .create_folder(&demo.id, Some(auth.id), "Tokens")
+            .expect("tokens");
+        let root = state.create_request(&demo.id, "Root").expect("root");
+        let login = state
+            .create_request_in_folder(&demo.id, "Login", Some(auth.id))
+            .expect("login");
+        let refresh = state
+            .create_request_in_folder(&demo.id, "Refresh", Some(tokens.id))
+            .expect("refresh");
+        let elsewhere = state
+            .create_request(&other.id, "Elsewhere")
+            .expect("elsewhere");
+        assert_locations_match_scan(&state);
+
+        // Renaming sorts the request among its siblings.
+        assert!(state.rename_request(&demo.id, root.id, "Aardvark"));
+        assert_locations_match_scan(&state);
+        assert_eq!(
+            state.find_request(root.id).map(|(slug, _)| slug),
+            Some(demo.id.as_str()),
+            "a rename keeps the request in its collection"
+        );
+
+        // Moving inside a collection and across collections both repoint it.
+        assert!(state.move_request(&demo.id, login.id, Some(tokens.id)));
+        assert_locations_match_scan(&state);
+        assert!(state.move_request_to(&demo.id, refresh.id, &other.id, None));
+        assert_locations_match_scan(&state);
+        assert_eq!(
+            state.find_request(refresh.id).map(|(slug, _)| slug),
+            Some(other.id.as_str())
+        );
+
+        // Deleting a folder subtree removes its requests with it.
+        assert!(state.delete_folder(&demo.id, auth.id));
+        assert_locations_match_scan(&state);
+        assert!(
+            state.find_request(login.id).is_none(),
+            "the subtree request is gone"
+        );
+        assert!(
+            state.find_request(refresh.id).is_some(),
+            "the moved request stays"
+        );
+
+        // Deleting one request leaves every other identifier resolving.
+        assert!(state.delete_request(&other.id, refresh.id));
+        assert_locations_match_scan(&state);
+        assert!(state.find_request(refresh.id).is_none());
+        assert!(state.find_request(elsewhere.id).is_some());
+        assert!(
+            state.find_request(RequestId::new()).is_none(),
+            "an unknown id resolves to none"
+        );
+
+        // A collection rename changes the slug every location records.
+        let renamed = state
+            .rename_collection(&other.id, "Renamed other")
+            .expect("rename");
+        assert_ne!(renamed, other.id);
+        assert_locations_match_scan(&state);
+        assert_eq!(
+            state.find_request(elsewhere.id).map(|(slug, _)| slug),
+            Some(renamed.as_str())
+        );
+    }
+
+    #[test]
+    fn request_locations_survive_a_lazy_load_and_a_failed_load() {
+        let (root, cache) = cached_workspace();
+        let store = WorkspaceStore::at_cached(root.path(), cache.path());
+        let mut state = WorkspaceState::load(store.clone());
+        let demo = state.create_collection("Demo").expect("demo");
+        let auth = state.create_folder(&demo.id, None, "Auth").expect("auth");
+        let login = state
+            .create_request_in_folder(&demo.id, "Login", Some(auth.id))
+            .expect("login");
+        let healthy = state.create_request(&demo.id, "Healthy").expect("healthy");
+
+        // Startup resolves the unloaded summaries without opening documents.
+        let mut state = WorkspaceState::load(store.clone());
+        assert!(
+            state
+                .request_entry(&demo.id, login.id)
+                .expect("unloaded login")
+                .spec()
+                .is_none(),
+            "startup leaves the request document unread"
+        );
+        assert_locations_match_scan(&state);
+        assert_eq!(
+            state
+                .find_request(login.id)
+                .map(|(_, request)| request.name()),
+            Some("Login")
+        );
+
+        // A failed load drops the entry and its location.
+        let path = store.request_file(&demo.id, login.id).expect("path");
+        std::fs::write(&path, "{").expect("corrupt the request");
+        assert!(state.ensure_request_loaded(&demo.id, login.id).is_err());
+        assert!(state.find_request(login.id).is_none());
+        assert_locations_match_scan(&state);
+
+        // A successful load resorts the siblings and keeps the index current.
+        assert!(state.ensure_request_loaded(&demo.id, healthy.id).is_ok());
+        assert_eq!(
+            state
+                .find_request(healthy.id)
+                .map(|(_, request)| request.name()),
+            Some("Healthy")
+        );
+        assert_locations_match_scan(&state);
     }
 
     #[test]
@@ -4808,6 +5144,77 @@ mod tests {
             index["entries"].as_array().expect("entries").is_empty(),
             "delete drops the index entry"
         );
+    }
+
+    #[test]
+    fn a_restart_after_rename_move_and_delete_sees_the_final_rows() {
+        let (root, cache) = cached_workspace();
+        let store = WorkspaceStore::at_cached(root.path(), cache.path());
+        let mut state = WorkspaceState::load(store.clone());
+        let demo = state.create_collection("Demo").expect("collection");
+        let other = state.create_collection("Other").expect("other collection");
+        let auth = state.create_folder(&demo.id, None, "Auth").expect("folder");
+        let renamed = state
+            .create_request_in_folder(&demo.id, "Login", Some(auth.id))
+            .expect("renamed request");
+        let moved = state
+            .create_request_in_folder(&demo.id, "Ping", None)
+            .expect("moved request");
+        let deleted = state
+            .create_request_in_folder(&demo.id, "Delete me", None)
+            .expect("deleted request");
+
+        assert!(state.rename_request(&demo.id, renamed.id, "Sign in"));
+        assert!(state.move_request_to(&demo.id, moved.id, &other.id, None));
+        assert!(state.delete_request(&demo.id, deleted.id));
+
+        // A restart reads the cached index rather than the documents, so the
+        // rows prove what was queued, not what memory happens to hold.
+        let reopened = WorkspaceState::load(store);
+        let demo_rows = &reopened.collection(&demo.id).expect("demo").requests;
+        assert_eq!(demo_rows.len(), 1, "the moved and deleted rows are gone");
+        let row = &demo_rows[0];
+        assert_eq!(row.id(), renamed.id);
+        assert_eq!(row.name(), "Sign in");
+        assert_eq!(row.folder_id(), Some(auth.id));
+        assert!(row.spec().is_none(), "the restart reused the index");
+
+        let other_rows = &reopened.collection(&other.id).expect("other").requests;
+        assert_eq!(other_rows.len(), 1);
+        assert_eq!(other_rows[0].id(), moved.id);
+        assert_eq!(other_rows[0].name(), "Ping");
+        assert!(other_rows[0].spec().is_none());
+    }
+
+    #[test]
+    fn opening_a_workspace_defers_index_writes_until_scheduled() {
+        let (root, cache) = cached_workspace();
+        let plain = WorkspaceStore::at(root.path());
+        plain.load().expect("bootstrap");
+        let collection = plain.create_collection("Demo", 0).expect("collection");
+        plain
+            .create_request(&collection.id, "Ping")
+            .expect("request");
+
+        let store = WorkspaceStore::at_cached(root.path(), cache.path());
+        let state = WorkspaceState::load(store.clone());
+        let index_path = store.index_file(&collection.id).expect("index path");
+        assert!(
+            !index_path.exists(),
+            "opening a workspace does not block on cache writes"
+        );
+        assert!(
+            !state
+                .collection(&collection.id)
+                .expect("collection")
+                .requests
+                .is_empty()
+        );
+
+        state.schedule_index_writes();
+
+        assert!(index_path.is_file(), "the queued snapshot is written");
+        assert!(store.dirty_index_slugs().is_empty());
     }
 
     #[test]

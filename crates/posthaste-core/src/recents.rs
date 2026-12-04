@@ -76,7 +76,15 @@ impl RecentWorkspaces {
     /// A workspace already in the list is moved rather than added again, and
     /// the list is truncated to [`MAX_RECENT_WORKSPACES`].
     pub fn record(&mut self, path: &Path) {
-        let path = normalize_directory_path(path);
+        self.record_normalized(normalize_directory_path(path));
+    }
+
+    /// Records a path the caller already normalized.
+    ///
+    /// Callers that just canonicalized the workspace root use this so the
+    /// startup and switch paths key the recents entry from the same value
+    /// instead of canonicalizing it again.
+    pub fn record_normalized(&mut self, path: PathBuf) {
         self.recent.retain(|entry| !same_directory(entry, &path));
         self.recent.insert(0, path.clone());
         self.recent.truncate(MAX_RECENT_WORKSPACES);

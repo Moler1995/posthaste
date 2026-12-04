@@ -8,10 +8,11 @@ use gpui::{
     AppContext as _, Context, Entity, FocusHandle, Pixels, Point, Rgba, ScrollHandle, Task,
     WeakEntity, Window, point, px,
 };
-use posthaste_core::cookies::{CookieJar, has_manual_cookie_header};
+use posthaste_core::cookies::{CookieJar, CookieWrite, has_manual_cookie_header};
 use posthaste_core::error::PosthasteError;
 use posthaste_core::history::{
-    HistoryEntry, HistoryId, HistoryOutcome, HistoryStore, StoredResponse, StoredSession,
+    HistoryEntry, HistoryId, HistoryOutcome, HistoryStore, RequestSnapshot, StoredResponse,
+    StoredSession,
 };
 use posthaste_core::http::{
     CanonicalBody, HttpConfig, HttpExecutor, ResponseEvent, compose_canonical_lenient,
@@ -27,7 +28,7 @@ use posthaste_core::model::{
 };
 use posthaste_core::paths;
 use posthaste_core::preferences::{
-    MAX_FONT_SIZE, MAX_HISTORY_RETENTION, MAX_MAX_BODY_MIB, MAX_REDIRECT_LIMIT,
+    LoadedPreferences, MAX_FONT_SIZE, MAX_HISTORY_RETENTION, MAX_MAX_BODY_MIB, MAX_REDIRECT_LIMIT,
     MAX_TIMEOUT_SECONDS, MIN_FONT_SIZE, MIN_HISTORY_RETENTION, MIN_MAX_BODY_MIB,
     MIN_REDIRECT_LIMIT, MIN_TIMEOUT_SECONDS, Preferences, PreferencesStore, ThemeChoice,
     WindowFrame,
@@ -41,13 +42,13 @@ use posthaste_core::storage::{
     StorageError, StorageIssue, WorkspaceCreateError, WorkspaceNameError, WorkspaceStore,
     create_workspace, has_workspace_document, normalize_directory_path, same_directory,
 };
-use posthaste_core::variables::{resolve_request, resolve_request_lossy};
+use posthaste_core::variables::{resolve_request, resolve_request_lossy, resolve_text};
 use posthaste_core::ws::{
     WS_COMMAND_QUEUE, WS_EVENT_QUEUE, WsCloseBy, WsCommand, WsEvent, WsHandshake,
     prepare_handshake, run_session,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -76,7 +77,7 @@ use crate::workspace::{
     DeleteTarget, ImportOutcome, ImportSkip, MoveDestination, MoveTarget, RenameTarget,
     RowMenuTarget, SaveStatus, VariableTarget, WorkspaceState,
 };
-use crate::ws_session::{FrameRow, WsCounts, WsEnd, WsPhase, WsSessionState};
+use crate::ws_session::{WsCounts, WsEnd, WsPhase, WsRows, WsSessionState};
 
 /// Delay between the last edit and the autosave write.
 pub(crate) const AUTOSAVE_DELAY: Duration = Duration::from_secs(5);
@@ -85,6 +86,11 @@ pub(crate) const AUTOSAVE_DELAY: Duration = Duration::from_secs(5);
 /// request autosave: the session is convenience state, so its writes are cheap
 /// and a change should not wait seconds to be recorded.
 pub(crate) const SESSION_WRITE_DELAY: Duration = Duration::from_millis(500);
+
+/// Delay after startup before one restored inactive tab builds its editor and
+/// viewer. One tab builds per turn, so idle work never delays the first frames
+/// or competes with a burst of input; activation builds synchronously.
+const INACTIVE_TAB_BUILD_DELAY: Duration = Duration::from_millis(120);
 
 /// Delay between the last preferences adjustment and the write. A burst of
 /// stepper clicks becomes one file replacement.
@@ -120,6 +126,11 @@ pub(crate) const TRANSFER_NOTICE_DURATION: Duration = Duration::from_secs(6);
 /// itself. Longer than the import/export notice because it names a path the
 /// user may need to read, and it can be dismissed sooner.
 pub(crate) const WORKSPACE_NOTICE_DURATION: Duration = Duration::from_secs(10);
+
+/// How long a rejected Send's missing-variable message floats above the panes.
+/// The response pane keeps the durable failure record, so the notice only has
+/// to catch the eye at the moment Send is refused; it can also be dismissed.
+pub(crate) const VARIABLE_ERROR_DURATION: Duration = Duration::from_secs(10);
 
 /// The collection name the cURL panel starts with.
 const CURL_IMPORT_DEFAULT_NAME: &str = "cURL import";
@@ -442,6 +453,21 @@ impl PresentedRun {
     }
 }
 
+/// What the response pane can show for the active tab's selected entry.
+///
+/// The list holds metadata only, so a selected entry's stored body is read on
+/// demand. Until it arrives the pane keeps the entry's metadata header and
+/// shows a loading line; a failed read shows its message in its place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryEntryLoad {
+    /// The full entry, including its stored body, is present.
+    Ready,
+    /// The full entry is being read.
+    Loading,
+    /// The read failed; the body area shows this message.
+    Unavailable(String),
+}
+
 /// Where a draft saved from the dialog lands: a collection's root when
 /// `folder_id` is `None`, or one of its folders.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -663,6 +689,10 @@ pub struct RequestTab {
     pub response: Entity<ResponseViewer>,
     /// The WebSocket pane presented when the draft's protocol is WebSocket.
     pub ws_panel: Entity<WebSocketPanel>,
+    /// Whether the editor holds its draft and the viewer its recorded body.
+    /// New, opened, and active restored tabs are ready at construction; an
+    /// inactive restored tab builds at idle or on first activation.
+    content_ready: bool,
     /// Whether the selected request has an edit waiting for the debounced
     /// save. The write reads the draft itself, so this holds no second copy.
     pending_save: bool,
@@ -1051,12 +1081,15 @@ async fn forward_http_finished(events: &Sender<TransportEvent>, event: Transport
 /// The request currently being executed, retained so history can be recorded
 /// without changing the executor's event payload.
 struct InFlight {
-    /// The resolved request the transport runs.
-    spec: RequestSpec,
+    /// The request identity the transport runs, for matching its events.
+    request: RequestId,
+    /// The resolved method, for the response pane's caption.
+    method: HttpMethod,
     /// The unresolved draft the send started from. History records this one so
     /// a private value is never written into the workspace, and a replay
-    /// resolves against the variables current at replay time.
-    draft: RequestSpec,
+    /// resolves against the variables current at replay time. Built by moving
+    /// the draft, so a large body is stored without an extra copy.
+    snapshot: RequestSnapshot,
     started: Instant,
     started_ms: u64,
     /// The saved request the send started from, if any. Recorded on the
@@ -1108,6 +1141,17 @@ fn script_notice(missing: &[String], problem: Option<String>, truncated: bool) -
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+/// What a newly built tab's editor and viewer should hold immediately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabContent {
+    /// Populate the editor from the draft now. New, opened, and active tabs
+    /// always build eagerly.
+    Eager,
+    /// Leave the editor and viewer empty; the tab builds them at idle or on
+    /// first activation. Only an inactive restored tab defers its content.
+    Deferred,
+}
+
 /// Builds a tab's editor and response viewer around `shell`. The editor's
 /// callbacks are bound to the owning [`AppState`]; a tab's identity is added to
 /// them when callbacks are routed per tab. Every tab shares the app's one
@@ -1119,8 +1163,9 @@ fn build_tab(
     cookies: Arc<CookieJar>,
     workspace: Option<WorkspaceStore>,
     wrap_long_lines: bool,
+    content: TabContent,
 ) -> RequestTab {
-    let draft = shell.draft().clone();
+    let draft = (content == TabContent::Eager).then(|| shell.draft().clone());
     let response = cx.new(|cx| ResponseViewer::new_with_wrap(cookies.clone(), wrap_long_lines, cx));
     let ws_panel_state = cx.weak_entity();
     let ws_panel = cx.new(|cx| WebSocketPanel::new(ws_panel_state, cx));
@@ -1132,7 +1177,9 @@ fn build_tab(
     let workspace_owner = cx.weak_entity();
     let editor = cx.new(move |cx| {
         let mut editor = RequestEditor::new_with_cookies(cx, cookies);
-        editor.load(&draft, cx);
+        if let Some(draft) = draft.as_ref() {
+            editor.load(draft, cx);
+        }
         editor.set_workspace(workspace, cx);
         // The tab snapshots report the workspace generation the shell owns.
         editor.set_workspace_owner(workspace_owner);
@@ -1194,6 +1241,7 @@ fn build_tab(
         editor,
         response,
         ws_panel,
+        content_ready: content == TabContent::Eager,
         pending_save: false,
         edit_generation: 0,
         save_state: RequestSaveState::NoTarget,
@@ -1225,6 +1273,9 @@ fn restore_session_tabs(
     wrap_long_lines: bool,
 ) -> (Vec<RequestTab>, usize) {
     let mut tabs = Vec::with_capacity(document.tabs.len());
+    let active = document
+        .active_tab
+        .min(document.tabs.len().saturating_sub(1));
     for (index, recorded) in document.tabs.iter().enumerate() {
         let mut shell = ShellState::default();
         shell.set_draft(recorded.draft.clone());
@@ -1238,7 +1289,7 @@ fn restore_session_tabs(
         // decides whether a recorded or selected entry can still be shown.
         let presented_selection = recorded
             .selected_history
-            .filter(|id| history.entries.iter().any(|entry| entry.id == *id));
+            .filter(|id| history.index_of(*id).is_some());
         let presented_response = recorded.recorded_response;
         let presented_run = match (presented_selection, presented_response) {
             (Some(id), _) => Some(PresentedRun::Selected(id)),
@@ -1253,10 +1304,11 @@ fn restore_session_tabs(
             }
             // The recorded request is gone. The entry it presented, when it
             // still exists, makes the tab a snapshot instead.
-            _ => match presented_run
-                .map(PresentedRun::id)
-                .and_then(|id| history.entries.iter().find(|entry| entry.id == id))
-            {
+            _ => match presented_run.map(PresentedRun::id).and_then(|id| {
+                history
+                    .index_of(id)
+                    .and_then(|index| history.entries.get(index))
+            }) {
                 Some(entry) => {
                     let mut origin = DocumentOrigin::snapshot(entry);
                     // A source deleted since the session was written leaves
@@ -1272,6 +1324,13 @@ fn restore_session_tabs(
             },
         };
 
+        // Only the tab the first frame presents builds its editor and viewer
+        // now; every other restored tab builds them at idle or on activation.
+        let content = if index == active {
+            TabContent::Eager
+        } else {
+            TabContent::Deferred
+        };
         let mut tab = build_tab(
             cx,
             index as TabId,
@@ -1279,6 +1338,7 @@ fn restore_session_tabs(
             cookies.clone(),
             workspace.store.clone(),
             wrap_long_lines,
+            content,
         );
         tab.origin = origin;
         tab.save_state = save_state;
@@ -1291,7 +1351,6 @@ fn restore_session_tabs(
         restore_tab_presentation(&mut tab, recorded, history, cx);
         tabs.push(tab);
     }
-    let active = document.active_tab.min(tabs.len().saturating_sub(1));
     (tabs, active)
 }
 
@@ -1359,7 +1418,7 @@ fn restore_tab_presentation(
     cx: &mut Context<AppState>,
 ) {
     if let Some(run) = tab.presented_run {
-        let Some(entry) = history.entries.iter().find(|entry| entry.id == run.id()) else {
+        if history.index_of(run.id()).is_none() {
             // The entry was deleted or pruned since the session was written.
             // A recorded response has nothing else to show; a selection falls
             // through to the execution state the session recorded.
@@ -1368,6 +1427,15 @@ fn restore_tab_presentation(
                 return;
             }
             restore_session_execution(tab, recorded);
+            return;
+        }
+        let Some(entry) = history.cached_entry(run.id()) else {
+            // The preload could not read the body. A recorded run becomes a
+            // history selection so the pane shows the metadata header and the
+            // read result instead of an empty completed response.
+            if matches!(run, PresentedRun::Recorded(_)) {
+                tab.presented_run = Some(PresentedRun::Selected(run.id()));
+            }
             return;
         };
         if matches!(run, PresentedRun::Recorded(_)) {
@@ -1388,10 +1456,16 @@ fn restore_tab_presentation(
                 request: tab.shell.draft().id,
                 response: Arc::new(ResponsePresentation::from_record(response)),
             };
-            show_stored_body(&tab.response, stored, entry.request.method, cx);
+            // A deferred tab shows the body when its content is built, so the
+            // viewer never builds for a tab the user has not visited.
+            if tab.content_ready {
+                show_stored_body(&tab.response, stored, entry.request.method, cx);
+            }
             return;
         }
-        if let HistoryOutcome::Response(stored) = &entry.outcome {
+        if tab.content_ready
+            && let HistoryOutcome::Response(stored) = &entry.outcome
+        {
             show_stored_body(&tab.response, stored, entry.request.method, cx);
         }
         return;
@@ -1880,6 +1954,42 @@ struct InspectorState {
     jar_revision: u64,
 }
 
+/// Recent saved-request labels, rebuilt only when the workspace generation or
+/// the session's recent identifier list moves.
+#[derive(Default)]
+struct RecentRequestLabels {
+    generation: Option<u64>,
+    revision: u64,
+    rows: Vec<(RequestId, String, HttpMethod)>,
+}
+
+/// Positions of the loaded history entries, rebuilt when the workspace
+/// generation moves. Every history mutation bumps that generation.
+#[derive(Default)]
+struct HistoryPositionIndex {
+    generation: Option<u64>,
+    positions: HashMap<HistoryId, usize>,
+}
+
+/// The saved request a history entry links to, as the sidebar and selection
+/// need it: its identifier and its current name.
+#[derive(Clone)]
+struct LinkedRequestRef {
+    id: RequestId,
+    name: String,
+}
+
+/// Linked-request resolutions for one workspace generation and active
+/// environment. Link comparison resolves variables, so the environment is part
+/// of the key along with the generation that covers workspace, history,
+/// environment, and variable changes.
+#[derive(Default)]
+struct LinkedRequestMemo {
+    generation: Option<u64>,
+    active_environment: Option<String>,
+    resolved: HashMap<HistoryId, Option<LinkedRequestRef>>,
+}
+
 pub struct AppState {
     /// Open request tabs, in strip order. Never empty.
     tabs: Vec<RequestTab>,
@@ -1892,11 +2002,21 @@ pub struct AppState {
     /// Saved requests opened this session, most recent first. Session-only and
     /// bounded, so it never reaches a workspace file.
     recent_requests: Vec<RequestId>,
+    /// Bumped when `recent_requests` itself changes, so the label cache knows
+    /// to rebuild even without a workspace mutation.
+    recent_requests_revision: u64,
+    /// Name and method of each recent request, cached against the workspace
+    /// generation and the recent list's revision.
+    recent_request_labels: RefCell<RecentRequestLabels>,
     /// Monotonic session counter for [`TabId`].
     next_tab_id: TabId,
     /// Monotonic counter for failure marks. A retried send clears a tab's mark,
     /// and a fresh generation keeps an expired timer from clearing a newer one.
     next_flash_generation: u64,
+    /// Bumped when a tab becomes active, so a pending idle content build stops
+    /// before it touches a tab the user is now looking at. The activation
+    /// builds that tab synchronously and starts a fresh turn for the rest.
+    idle_build_generation: u64,
     workspace: WorkspaceState,
     history: HistoryState,
     /// The machine-local session document for the loaded workspace. Disabled
@@ -2016,10 +2136,17 @@ pub struct AppState {
     /// test can prove a burst produced a single write.
     #[cfg(test)]
     prefs_write_attempts: usize,
-    /// The missing-variable message from the most recent rejected Send.
+    /// The missing-variable message from the most recent rejected Send, shown
+    /// as a floating notice until it expires or is dismissed.
     variable_error: Option<String>,
+    /// Incremented when the message is shown or cleared, so an older expiry
+    /// timer cannot clear a newer message.
+    variable_error_generation: u64,
     /// The sidebar filter text; empty shows everything.
     sidebar_filter: String,
+    /// The trimmed, lowercased filter, rebuilt only when `sidebar_filter`
+    /// changes.
+    sidebar_filter_lower: String,
     /// Whether the Collections tree is collapsed.
     collections_collapsed: bool,
     /// Collections whose requests are shown in the sidebar tree.
@@ -2027,6 +2154,9 @@ pub struct AppState {
     /// Folders whose descendants are shown in the sidebar tree. Folder ids are
     /// unique across collections, so one session-only set serves every tree.
     expanded_folders: HashSet<FolderId>,
+    /// Bumped on every expansion mutation, so the navigation key compares one
+    /// integer instead of walking and hashing both sets.
+    expansion_epoch: u64,
     /// A row a move just revealed. Kept visible while a search is active until
     /// the filter changes.
     reveal: Option<Reveal>,
@@ -2035,6 +2165,15 @@ pub struct AppState {
     /// The sidebar's owned navigation rows, cached under the inputs that can
     /// change them. The render path reads it through [`AppState::navigation`].
     navigation: RefCell<NavigationModel>,
+    /// Positions of the loaded history entries for selection and reveal.
+    history_positions: RefCell<HistoryPositionIndex>,
+    /// Linked saved requests for history rows, memoized per generation and
+    /// active environment.
+    linked_requests: RefCell<LinkedRequestMemo>,
+    /// Linked-request resolutions recomputed. Test-only, so a filter keystroke
+    /// can prove it read the memo instead of comparing specs again.
+    #[cfg(test)]
+    linked_resolutions: Cell<u64>,
     runtime: Runtime,
     executor: HttpExecutor,
     /// The configuration the current executor was built from, so a preference
@@ -2103,15 +2242,29 @@ impl Drop for AppState {
     }
 }
 
+/// Preferences a launch already loaded, so boot parses the document once.
+///
+/// `main` reads the document before the window exists to prepare the font,
+/// theme, and frame; passing both the store and its result lets boot reuse that
+/// one read instead of loading the file again.
+pub struct LoadedStartupPreferences {
+    pub store: PreferencesStore,
+    pub loaded: LoadedPreferences,
+}
+
 impl AppState {
     /// Boots with a `--workspace` launch path, if the command line named one.
-    pub fn new_with_workspace(cx: &mut Context<Self>, launch: Option<PathBuf>) -> Self {
+    pub fn new_with_workspace(
+        cx: &mut Context<Self>,
+        launch: Option<PathBuf>,
+        preferences: LoadedStartupPreferences,
+    ) -> Self {
         Self::boot(
             cx,
             WorkspaceStartup::resolve(launch),
             None,
             None,
-            None,
+            Some(preferences),
             None,
         )
     }
@@ -2133,7 +2286,7 @@ impl AppState {
         startup: WorkspaceStartup,
         cookie_directory: Option<PathBuf>,
         session: Option<SessionStore>,
-        preferences: Option<PreferencesStore>,
+        preferences: Option<LoadedStartupPreferences>,
         history: Option<HistoryStore>,
     ) -> Self {
         let WorkspaceStartup {
@@ -2192,15 +2345,20 @@ impl AppState {
         let cookie_jar = Arc::new(jar);
         // Preferences never block startup: a missing or malformed document
         // yields the defaults, and a newer document yields the defaults and
-        // write protection.
-        let mut preferences_store = preferences.unwrap_or_else(|| {
-            if cfg!(test) {
-                PreferencesStore::disabled()
-            } else {
-                PreferencesStore::resolve()
+        // write protection. A launch that already read the document hands the
+        // store and that one result in, so boot never parses it again.
+        let (preferences_store, loaded) = match preferences {
+            Some(startup) => (startup.store, startup.loaded),
+            None => {
+                let mut store = if cfg!(test) {
+                    PreferencesStore::disabled()
+                } else {
+                    PreferencesStore::resolve()
+                };
+                let loaded = store.load();
+                (store, loaded)
             }
-        });
-        let loaded = preferences_store.load();
+        };
         if let Some(issue) = &loaded.issue {
             tracing::warn!(issue = %issue, "preferences fell back to the defaults");
         }
@@ -2245,18 +2403,19 @@ impl AppState {
             if cfg!(test) {
                 None
             } else {
-                workspace
-                    .store
-                    .as_ref()
-                    .and_then(|store| HistoryStore::resolve(store.root()))
+                workspace.store.as_ref().and_then(|store| {
+                    HistoryStore::resolve_keyed(store.root(), store.canonical_root())
+                })
             }
         });
         let mut history = HistoryState::load(history_store);
         history.set_cap(preferences.history.entries());
         // Resolve the session only after the workspace root exists, and load it
-        // before the first tab is built so no blank-tab flash appears.
+        // before the first tab is built so no blank-tab flash appears. Both
+        // machine-local stores are keyed by the root the workspace store
+        // canonicalized once at startup.
         let mut session = session.unwrap_or_else(|| match workspace.store.as_ref() {
-            Some(store) => SessionStore::resolve(store.root()),
+            Some(store) => SessionStore::resolve_keyed(store.canonical_root()),
             None => SessionStore::disabled(),
         });
         // A loaded document still records the environment even when it has no
@@ -2265,9 +2424,16 @@ impl AppState {
             SessionLoad::Loaded(document) => Some(document),
             _ => None,
         };
-        let restored = recorded
-            .clone()
-            .filter(|document| !document.tabs.is_empty());
+        // A restored tab that presents a history response needs its body before
+        // the first frame, so read those entries now instead of flashing the
+        // loading line on every startup.
+        if let Some(document) = recorded.as_ref() {
+            history.preload(document.tabs.iter().flat_map(|tab| {
+                tab.selected_history
+                    .into_iter()
+                    .chain(tab.recorded_response)
+            }));
+        }
 
         // The session document owns the selection once it records one. Three
         // states matter: a slug restores only when its file loaded, an explicit
@@ -2286,8 +2452,8 @@ impl AppState {
                 .filter(|active| workspace.environment(active).is_some()),
         };
 
-        let (tabs, active, content) = match restored {
-            Some(document) => {
+        let (tabs, active, content) = match recorded {
+            Some(document) if !document.tabs.is_empty() => {
                 let (tabs, active) = restore_session_tabs(
                     cx,
                     &mut workspace,
@@ -2298,7 +2464,7 @@ impl AppState {
                 );
                 (tabs, active, ContentView::Tabs)
             }
-            None => {
+            _ => {
                 // A workspace with nothing to open starts on the welcome
                 // screen, which gives the empty state a purpose instead of
                 // another blank request form.
@@ -2335,6 +2501,7 @@ impl AppState {
                     cookie_jar.clone(),
                     workspace.store.clone(),
                     preferences.appearance.wrap_long_lines,
+                    TabContent::Eager,
                 );
                 // The first tab is the only one open, so the first blank number
                 // is free.
@@ -2350,8 +2517,11 @@ impl AppState {
             active,
             content,
             recent_requests: Vec::new(),
+            recent_requests_revision: 0,
+            recent_request_labels: RefCell::new(RecentRequestLabels::default()),
             next_tab_id,
             next_flash_generation: 0,
+            idle_build_generation: 0,
             workspace,
             history,
             session,
@@ -2395,18 +2565,25 @@ impl AppState {
             #[cfg(test)]
             prefs_write_attempts: 0,
             variable_error: None,
+            variable_error_generation: 0,
             sidebar_filter: String::new(),
+            sidebar_filter_lower: String::new(),
             collections_collapsed: false,
             // Collections start collapsed so the sidebar shows one row per
             // collection until the user opens a branch.
             expanded_collections: HashSet::new(),
             // Folders start collapsed, like collections.
             expanded_folders: HashSet::new(),
+            expansion_epoch: 0,
             reveal: None,
             // History lives at the bottom of the sidebar and starts collapsed
             // so the collections tree gets the space until it is opened.
             history_collapsed: true,
             navigation: RefCell::new(NavigationModel::default()),
+            history_positions: RefCell::new(HistoryPositionIndex::default()),
+            linked_requests: RefCell::new(LinkedRequestMemo::default()),
+            #[cfg(test)]
+            linked_resolutions: Cell::new(0),
             runtime,
             executor,
             http_config,
@@ -2426,6 +2603,10 @@ impl AppState {
         state
             .workspace
             .set_persistence(Some(state.persistence.clone()));
+        // Loading deferred the reconciled indexes so the first frame never
+        // waits on cache writes. Once the worker exists, every collection the
+        // load made dirty is queued behind the request writes it depends on.
+        state.workspace.schedule_index_writes();
         state.install_cookie_write_sink();
         let reports = state.write_reports.clone();
         cx.spawn(async move |this, cx| {
@@ -2445,6 +2626,10 @@ impl AppState {
             state.ensure_blank_number_unique(index);
         }
         state.refresh_variable_catalog(cx);
+        // Restored inactive tabs build at idle, one per turn, so the first
+        // frame never waits on a tab the user has not visited. The active tab
+        // was built eagerly above.
+        state.schedule_idle_tab_builds(cx);
         // A skipped remembered workspace is reported at boot and describes the
         // fallback workspace the user is now in, so it waits for the reader
         // instead of counting down. A notice raised by a later workspace action
@@ -3395,8 +3580,17 @@ impl AppState {
 
     /// Records `path` in the machine-local recent list. A failed write is
     /// logged; the in-memory list still reflects the selection.
+    #[cfg(test)]
     fn record_workspace(&mut self, path: &Path) {
         self.recent_workspaces.record(path);
+        self.schedule_recents_document();
+    }
+
+    /// Records a workspace root the caller already normalized, so the recents
+    /// entry is keyed from the same value the launch used instead of walking
+    /// the path again.
+    fn record_workspace_normalized(&mut self, path: PathBuf) {
+        self.recent_workspaces.record_normalized(path);
         self.schedule_recents_document();
     }
 
@@ -3441,7 +3635,7 @@ impl AppState {
             self.cancel_tab(index, cx);
         }
         self.flush_before_switch();
-        self.record_workspace(&target);
+        self.record_workspace_normalized(target);
         self.workspace_notice = None;
         window.remove_window();
     }
@@ -3471,7 +3665,7 @@ impl AppState {
             );
             return;
         }
-        self.record_workspace(&target);
+        self.record_workspace_normalized(target);
         self.workspace_notice = None;
         cx.notify();
     }
@@ -3548,8 +3742,12 @@ impl AppState {
                 }
             }
         }
-        self.history.set_cap(self.preferences.history.entries());
-        // Lowering the cap trims the history list the sidebar shows.
+        // Lowering the cap trims the list now; its files leave the disk off the
+        // UI thread.
+        let pruned = self
+            .history
+            .set_cap_deferred(self.preferences.history.entries());
+        self.prune_history_files(pruned);
         self.touch_navigation();
 
         let wrap = self.preferences.appearance.wrap_long_lines;
@@ -3733,6 +3931,18 @@ impl AppState {
                     self.workspace.needs_resync = true;
                 }
             },
+            Document::RequestIndex { slug } => {
+                // Derived metadata: a failure only costs a cache rebuild on
+                // the next load, so it never feeds SaveStatus or `needs_resync`
+                // and stays queued for the next index write.
+                if let Err(error) = &report.result {
+                    tracing::warn!(
+                        error = %error,
+                        collection = %slug,
+                        "could not write the request index"
+                    );
+                }
+            }
             Document::HistoryEntry { .. } => {
                 if let Err(error) = &report.result {
                     self.history.error = Some(i18n::msg(
@@ -3794,27 +4004,6 @@ impl AppState {
             }
         }
         cx.notify();
-    }
-
-    /// Commits the run's request and the current session, then waits for the
-    /// writer before a history entry is recorded.
-    fn flush_before_history(&mut self, cx: &mut Context<Self>, index: usize) {
-        self.flush_edits(cx);
-        if self.autosave_enabled && index != self.active {
-            let pending = {
-                let tab = &mut self.tabs[index];
-                tab.edit_generation = tab.edit_generation.wrapping_add(1);
-                tab.take_pending_save()
-            };
-            if let Some(spec) = pending {
-                self.write_tab_request(index, &spec);
-            }
-        }
-        if self.session.is_writable() {
-            self.commit_session_write(self.session_generation, cx);
-        }
-        self.flush_pending_documents("recording a completed run");
-        self.drain_write_reports(cx);
     }
 
     /// Waits for every queued document write. Used before a dependent action
@@ -3887,12 +4076,16 @@ impl AppState {
         self.active_tab().ws.generation()
     }
 
-    pub fn ws_handshake(&self) -> Option<&WsHandshake> {
-        self.active_tab().ws.handshake()
+    /// The accepted handshake as the shared snapshot the pane presents, so a
+    /// repaint copies a handle instead of the header and cookie lists.
+    pub fn ws_handshake(&self) -> Option<Arc<WsHandshake>> {
+        self.active_tab().ws.handshake_snapshot()
     }
 
-    pub fn ws_rows(&self) -> &[FrameRow] {
-        self.active_tab().ws.transcript().rows()
+    /// The shared row buffer the pane reads by index; appending a frame does
+    /// not rebuild or copy it.
+    pub fn ws_rows(&self) -> WsRows {
+        self.active_tab().ws.row_buffer()
     }
 
     pub fn ws_truncated(&self) -> bool {
@@ -3970,13 +4163,24 @@ impl AppState {
     /// longer resolve omitted. Session state: it is rebuilt on each launch and
     /// never written to a workspace file.
     pub fn recent_requests(&self) -> Vec<(RequestId, String, HttpMethod)> {
-        self.recent_requests
-            .iter()
-            .filter_map(|id| {
-                let (_, request) = self.workspace.find_request(*id)?;
-                Some((*id, request.name().to_owned(), request.method()))
-            })
-            .collect()
+        let generation = self.workspace.navigation_generation();
+        let revision = self.recent_requests_revision;
+        let mut cache = self.recent_request_labels.borrow_mut();
+        if cache.generation != Some(generation) || cache.revision != revision {
+            cache.generation = Some(generation);
+            cache.revision = revision;
+            cache.rows.clear();
+            for id in &self.recent_requests {
+                // The location map omits ids whose request was deleted, so the
+                // cached rows keep the session order without a scan.
+                if let Some((_, request)) = self.workspace.find_request(*id) {
+                    cache
+                        .rows
+                        .push((*id, request.name().to_owned(), request.method()));
+                }
+            }
+        }
+        cache.rows.clone()
     }
 
     /// The loaded request history and its selection/error state.
@@ -4007,7 +4211,55 @@ impl AppState {
     /// completed readout rather than the history banner.
     pub fn selected_history_entry(&self) -> Option<&HistoryEntry> {
         let id = self.selected_history()?;
-        self.history.entries.iter().find(|entry| entry.id == id)
+        // A presented entry is cached with its body; the metadata record is
+        // the fallback while the body is still being read.
+        if let Some(entry) = self.history.cached_entry(id) {
+            return Some(entry);
+        }
+        let index = self.history_index(id)?;
+        self.history
+            .entries
+            .get(index)
+            .filter(|entry| entry.id == id)
+    }
+
+    /// What the response pane knows about the selected entry's stored body.
+    pub fn selected_history_load(&self) -> HistoryEntryLoad {
+        let Some(id) = self.selected_history() else {
+            return HistoryEntryLoad::Ready;
+        };
+        if self.history.is_cached(id) {
+            return HistoryEntryLoad::Ready;
+        }
+        match self.history.read_failure(id) {
+            Some(message) => HistoryEntryLoad::Unavailable(message.to_owned()),
+            None => HistoryEntryLoad::Loading,
+        }
+    }
+
+    /// The loaded position of history entry `id`, resolving through the
+    /// generation-keyed index instead of scanning the entries.
+    fn history_index(&self, id: HistoryId) -> Option<usize> {
+        let generation = self.workspace.navigation_generation();
+        let mut cache = self.history_positions.borrow_mut();
+        // The length check also catches a history mutation that reached the
+        // list without a generation bump (test setup does this).
+        if cache.generation != Some(generation)
+            || cache.positions.len() != self.history.entries.len()
+        {
+            cache.generation = Some(generation);
+            cache.positions.clear();
+            for (index, entry) in self.history.entries.iter().enumerate() {
+                cache.positions.insert(entry.id, index);
+            }
+        }
+        // A stale position must resolve to none rather than a neighbour.
+        cache.positions.get(&id).copied().filter(|index| {
+            self.history
+                .entries
+                .get(*index)
+                .is_some_and(|entry| entry.id == id)
+        })
     }
 
     /// The editable request controls shown in the request pane.
@@ -4076,6 +4328,7 @@ impl AppState {
     /// Records a sidebar query and clears a reveal that the query no longer
     /// matches. The field owns the filter; the tree rebuilds on the next paint.
     pub(crate) fn set_sidebar_filter(&mut self, text: String, cx: &mut Context<Self>) {
+        self.sidebar_filter_lower = text.trim().to_lowercase();
         self.sidebar_filter = text;
         self.reveal = None;
         cx.notify();
@@ -4084,6 +4337,14 @@ impl AppState {
     /// The current sidebar filter, exactly as typed.
     pub fn sidebar_filter(&self) -> &str {
         &self.sidebar_filter
+    }
+
+    /// The trimmed, lowercased filter the navigation cache matches with.
+    ///
+    /// The tree and the history list both match against this value, and it is
+    /// rebuilt only when [`Self::set_sidebar_filter`] changes the source.
+    pub(crate) fn sidebar_filter_lower(&self) -> &str {
+        &self.sidebar_filter_lower
     }
 
     /// The sidebar's navigation rows for this frame.
@@ -4096,27 +4357,11 @@ impl AppState {
         show_collections: bool,
         show_history: bool,
     ) -> std::cell::Ref<'_, NavigationModel> {
-        self.navigation.borrow_mut().refresh(
-            self,
-            show_collections,
-            show_history,
-            self.expansion_signature(),
-        );
+        let expansion_epoch = self.expansion_epoch;
+        self.navigation
+            .borrow_mut()
+            .refresh(self, show_collections, show_history, expansion_epoch);
         self.navigation.borrow()
-    }
-
-    /// A fingerprint of which collections and folders are open, so the
-    /// navigation cache notices a disclosure without cloning the sets.
-    fn expansion_signature(&self) -> u64 {
-        use std::hash::{Hash as _, Hasher as _};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let mut collections: Vec<&String> = self.expanded_collections.iter().collect();
-        collections.sort();
-        collections.hash(&mut hasher);
-        let mut folders: Vec<FolderId> = self.expanded_folders.iter().copied().collect();
-        folders.sort();
-        folders.hash(&mut hasher);
-        hasher.finish()
     }
 
     /// Collection-tree walks the navigation cache has performed. Test-only, so
@@ -4131,6 +4376,19 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn navigation_index_builds(&self) -> u64 {
         self.navigation.borrow().index_builds()
+    }
+
+    /// Search-cache builds performed so far. Test-only, so a filter keystroke
+    /// can prove it reused the sorted structure.
+    #[cfg(test)]
+    pub(crate) fn navigation_search_builds(&self) -> u64 {
+        self.navigation.borrow().search_builds()
+    }
+
+    /// Linked-request resolutions recomputed. Test-only.
+    #[cfg(test)]
+    pub(crate) fn linked_resolutions(&self) -> u64 {
+        self.linked_resolutions.get()
     }
 
     /// Labels of the cached flat index in paint order. Test-only, so the list
@@ -4202,6 +4460,11 @@ impl AppState {
         self.workspace.touch_navigation();
     }
 
+    /// Marks the cached disclosure stale after an expansion set changes.
+    fn touch_expansion(&mut self) {
+        self.expansion_epoch = self.expansion_epoch.wrapping_add(1);
+    }
+
     /// Whether the Collections tree is collapsed.
     pub fn collections_collapsed(&self) -> bool {
         self.collections_collapsed
@@ -4215,6 +4478,7 @@ impl AppState {
     /// Reveals a collection without notifying; callers batch the update.
     pub fn expand_collection(&mut self, slug: &str) {
         self.expanded_collections.insert(slug.to_owned());
+        self.touch_expansion();
     }
 
     pub fn toggle_collection_expanded(
@@ -4227,6 +4491,7 @@ impl AppState {
         if !self.expanded_collections.remove(&slug) {
             self.expanded_collections.insert(slug);
         }
+        self.touch_expansion();
         cx.notify();
     }
 
@@ -4239,6 +4504,7 @@ impl AppState {
     #[cfg(test)]
     pub fn expand_folder(&mut self, id: FolderId) {
         self.expanded_folders.insert(id);
+        self.touch_expansion();
     }
 
     /// Expands `id` and every ancestor folder so the folder's row is
@@ -4252,6 +4518,7 @@ impl AppState {
         }
         self.expanded_folders.insert(id);
         self.expanded_folders.extend(entry.folder_ancestors(id));
+        self.touch_expansion();
         true
     }
 
@@ -4267,6 +4534,7 @@ impl AppState {
         if !self.expanded_folders.remove(&id) {
             self.expanded_folders.insert(id);
         }
+        self.touch_expansion();
         cx.notify();
     }
 
@@ -4700,7 +4968,7 @@ impl AppState {
             let state = cx.weak_entity();
             widgets.curl_import_text = Some(cx.new(move |cx| {
                 TextArea::new("", i18n::t(Key::PlaceholderCurlCommands), cx).on_change(
-                    move |text, _window, cx| {
+                    move |text, _spans, _window, cx| {
                         let Some(state) = state.upgrade() else {
                             return;
                         };
@@ -5144,6 +5412,72 @@ impl AppState {
         &mut self.tabs[self.active]
     }
 
+    /// Builds a deferred tab's editor and recorded body the first time it is
+    /// needed. New, opened, and active restored tabs are ready at construction;
+    /// an inactive restored tab builds here, at idle or when it first
+    /// activates, so a launch never pays for a tab nobody has visited.
+    fn ensure_tab_content(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if tab.content_ready {
+            return;
+        }
+        let draft = tab.shell.draft().clone();
+        // Loading the editor fills every field and recomputes validation. The
+        // variable catalog was pushed into this editor when it was built, so
+        // the loaded fields keep their placeholder spans.
+        tab.editor.update(cx, |editor, cx| editor.load(&draft, cx));
+        tab.content_ready = true;
+        // A recorded presentation rebuilt its execution state at boot without
+        // touching the viewer; show the body now that this tab has one.
+        if let Some(PresentedRun::Recorded(id)) = tab.presented_run
+            && let Some(entry) = self.history.cached_entry(id)
+            && let HistoryOutcome::Response(stored) = &entry.outcome
+        {
+            show_stored_body(&tab.response, stored, entry.request.method, cx);
+        }
+    }
+
+    /// Starts the chain that builds at most one deferred tab per delay turn.
+    ///
+    /// Bumping the generation first stops a chain started earlier, so an
+    /// activation or close never races an idle build for a tab that moved.
+    fn schedule_idle_tab_builds(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.iter().all(|tab| tab.content_ready) {
+            return;
+        }
+        self.idle_build_generation = self.idle_build_generation.wrapping_add(1);
+        let generation = self.idle_build_generation;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(INACTIVE_TAB_BUILD_DELAY)
+                    .await;
+                let built = this.update(cx, |state, cx| {
+                    if state.idle_build_generation != generation {
+                        return false;
+                    }
+                    state.build_one_inactive_tab(cx)
+                });
+                match built {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Builds one deferred tab's content. Returns whether another remains.
+    fn build_one_inactive_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| !tab.content_ready) else {
+            return false;
+        };
+        self.ensure_tab_content(index, cx);
+        self.tabs.iter().any(|tab| !tab.content_ready)
+    }
+
     /// Makes the tab at `index` the one the views present. The leaving tab's
     /// pending edits are committed first so its draft stays current.
     pub(crate) fn activate_tab(
@@ -5165,12 +5499,26 @@ impl AppState {
         leaving.update(cx, |editor, cx| editor.close_cookies(cx));
         self.close_inspector_for_tab_switch(widgets);
         self.active = index;
+        // The rejected Send belonged to the tab being left.
+        self.clear_variable_error();
+        // A tab the user just chose builds synchronously, before the switch
+        // repaints, so activation never shows an empty or partial pane while
+        // an idle build catches up.
+        self.ensure_tab_content(index, cx);
+        // A selected entry's body may have been evicted while another tab was
+        // active; read it again so the pane never stays on a loading line.
+        if let Some(id) = self.active_tab().selected_history() {
+            self.present_history_entry(id, cx);
+        }
         // The cached revert answer describes the tab that is now shown.
         self.refresh_revert_available();
         // The method menu, preview, and jar dialog belong to the editor that
         // owns them, so the host follows the newly active tab.
         widgets.sync_editor_overlays(self, cx);
         self.schedule_session_write(cx);
+        // Activation took the tab out of the idle queue; the rest keep
+        // building one per turn under a fresh generation.
+        self.schedule_idle_tab_builds(cx);
         cx.notify();
     }
 
@@ -5468,6 +5816,7 @@ impl AppState {
                 self.cookies.clone(),
                 self.workspace.store.clone(),
                 self.preferences.appearance.wrap_long_lines,
+                TabContent::Eager,
             );
             self.tabs.push(blank);
             self.active = 0;
@@ -5475,6 +5824,14 @@ impl AppState {
             self.ensure_blank_number_unique(0);
             self.refresh_variable_catalog(cx);
         }
+        // Closing the active tab shows a neighbour that may have still been
+        // deferred; build it, and present its stored result, before this
+        // close repaints the shell.
+        self.ensure_tab_content(self.active, cx);
+        if let Some(id) = self.active_tab().selected_history() {
+            self.present_history_entry(id, cx);
+        }
+        self.schedule_idle_tab_builds(cx);
         // Removing the active tab activates a neighbour; the cached revert
         // answer belongs to whichever tab is now shown.
         self.refresh_revert_available();
@@ -5501,6 +5858,7 @@ impl AppState {
     /// A run still in flight is detached so its result is recorded in history
     /// when it arrives; the response itself is dropped.
     fn remove_tab(&mut self, index: usize, widgets: &mut ShellWidgets) -> RequestTab {
+        let closing_active = index == self.active;
         let mut tab = self.tabs.remove(index);
         if self.hovered_tab == Some(tab.id) {
             self.hovered_tab = None;
@@ -5533,6 +5891,11 @@ impl AppState {
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len().saturating_sub(1);
         }
+        if closing_active {
+            // A neighbour is presented now; the closed tab's rejected Send
+            // must not describe it.
+            self.clear_variable_error();
+        }
         tab
     }
 
@@ -5549,6 +5912,7 @@ impl AppState {
             self.cookies.clone(),
             self.workspace.store.clone(),
             self.preferences.appearance.wrap_long_lines,
+            TabContent::Eager,
         );
         self.tabs.push(tab);
         self.ensure_blank_number_unique(self.tabs.len() - 1);
@@ -5560,6 +5924,44 @@ impl AppState {
     /// The missing-variable message shown after a rejected Send.
     pub fn variable_error(&self) -> Option<&str> {
         self.variable_error.as_deref()
+    }
+
+    /// Dismisses the missing-variable notice. It also expires on its own; this
+    /// is the explicit path for a reader who is finished with it.
+    pub fn dismiss_variable_error(&mut self, cx: &mut Context<Self>) {
+        if self.variable_error.take().is_some() {
+            self.variable_error_generation = self.variable_error_generation.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    /// Shows why a Send was rejected and starts the notice's expiry timer.
+    fn set_variable_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.variable_error = Some(message);
+        self.variable_error_generation = self.variable_error_generation.wrapping_add(1);
+        let generation = self.variable_error_generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(VARIABLE_ERROR_DURATION)
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if state.variable_error_generation != generation {
+                    return;
+                }
+                state.dismiss_variable_error(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Clears the notice at once, without waiting for the timer. The presented
+    /// request is changing, so a message about the previous one must not stand
+    /// over the new one.
+    fn clear_variable_error(&mut self) {
+        if self.variable_error.take().is_some() {
+            self.variable_error_generation = self.variable_error_generation.wrapping_add(1);
+        }
     }
 
     /// Whether the current draft is stored, edited, or failed to save.
@@ -5799,6 +6201,7 @@ impl AppState {
         self.dismiss_save_picker(widgets);
         if self.expanded_collections.remove(&slug) {
             // Collapsing: select the collection without re-expanding it.
+            self.touch_expansion();
             self.flush_edits(cx);
             self.active_tab_mut().presented_run = None;
             self.shell_mut().select_collection(Some(slug));
@@ -5825,6 +6228,8 @@ impl AppState {
         // Opening anything leaves the welcome screen; this is the shared leaf
         // of the sidebar and recent-list open paths.
         self.content = ContentView::Tabs;
+        // The notice named the request that is being replaced.
+        self.clear_variable_error();
         widgets.overlays.close_tab_menu();
         widgets.dismiss_row_menu();
         self.dismiss_save_picker(widgets);
@@ -5929,6 +6334,7 @@ impl AppState {
         self.recent_requests.retain(|existing| *existing != id);
         self.recent_requests.insert(0, id);
         self.recent_requests.truncate(5);
+        self.recent_requests_revision = self.recent_requests_revision.wrapping_add(1);
     }
 
     /// Appends a fresh blank tab after the existing ones and makes it active.
@@ -5942,9 +6348,13 @@ impl AppState {
             self.cookies.clone(),
             self.workspace.store.clone(),
             self.preferences.appearance.wrap_long_lines,
+            TabContent::Eager,
         );
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        // A new tab is a new request; the previous tab's rejected Send does
+        // not describe it.
+        self.clear_variable_error();
         self.ensure_blank_number_unique(self.active);
         self.refresh_variable_catalog(cx);
         self.schedule_session_write(cx);
@@ -5957,9 +6367,9 @@ impl AppState {
         // The dialog's marks describe the URL Send would use, which needs the
         // active variables, so the editor cannot derive it from the draft.
         let vars = self.workspace.variables_for(self.active_environment());
-        let (resolved, _) = resolve_request_lossy(&draft, &vars);
+        let (resolved_url, _) = resolve_text(&draft.url, &vars);
         self.request_editor().update(cx, |editor, cx| {
-            editor.set_resolved_url(Some(resolved.url), cx)
+            editor.set_resolved_url(Some(resolved_url), cx)
         });
         // The settings number fields take the request's color family from the
         // shell's sync, which reads the same draft on the next notification.
@@ -6019,45 +6429,170 @@ impl AppState {
     /// Returns the saved request this entry was recorded from, when it still
     /// exists and still describes the same request.
     fn linked_spec(&self, entry: &HistoryEntry) -> Option<&RequestSpec> {
-        let source = entry.source_request_id?;
-        let (_, request) = self.workspace.find_request(source)?;
-        let request = request.spec()?;
-        let vars = self.workspace.variables_for(self.active_environment());
-        entry
-            .request
-            .matches_resolved(request, &vars)
-            .then_some(request)
+        let linked = self.resolve_linked_request(entry)?;
+        let (_, request) = self.workspace.find_request(linked.id)?;
+        request.spec()
     }
 
     /// The saved request a history entry links to, if any.
     ///
     /// The returned spec carries the request's current name, so a rename after
-    /// the send is reflected without breaking the link.
+    /// the send is reflected without breaking the link. The navigation model
+    /// reads the memoized name directly, so production has no caller yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn linked_history_request(&self, entry: &HistoryEntry) -> Option<&RequestSpec> {
         self.linked_spec(entry)
     }
 
-    fn linked_request(&self, entry: &HistoryEntry) -> Option<RequestId> {
-        self.linked_spec(entry).map(|request| request.id)
+    /// The current name of the saved request a history row links to, resolved
+    /// through the memo so a filter keystroke does not compare specs again.
+    pub(crate) fn linked_history_name(&self, entry: &HistoryEntry) -> Option<String> {
+        self.resolve_linked_request(entry).map(|linked| linked.name)
     }
 
-    /// Shows the entry's stored outcome in the response viewer.
-    fn show_stored_outcome(&mut self, entry: &HistoryEntry, cx: &mut Context<Self>) {
-        if let HistoryOutcome::Response(stored) = &entry.outcome {
-            let headers = stored.headers.clone();
-            let cookies = stored.cookies.clone();
-            let preview = preview_stored_body(stored);
-            let body = bytes::Bytes::from(stored.body.clone());
-            let method = entry.request.method;
-            self.response_viewer().update(cx, |viewer, cx| {
-                viewer.show_parts(headers, cookies, preview, body, method, cx);
-            });
+    fn linked_request(&self, entry: &HistoryEntry) -> Option<RequestId> {
+        self.resolve_linked_request(entry).map(|linked| linked.id)
+    }
+
+    /// Resolves and memoizes the linked saved request for `entry`.
+    ///
+    /// The memo is keyed by the workspace generation and the active
+    /// environment: a rename, move, delete, variable edit, or environment
+    /// switch recomputes instead of showing a stale link or name.
+    fn resolve_linked_request(&self, entry: &HistoryEntry) -> Option<LinkedRequestRef> {
+        let generation = self.workspace.navigation_generation();
+        let active_environment = self.active_environment.as_deref();
+        {
+            let mut memo = self.linked_requests.borrow_mut();
+            if memo.generation != Some(generation)
+                || memo.active_environment.as_deref() != active_environment
+            {
+                memo.generation = Some(generation);
+                memo.active_environment = active_environment.map(str::to_owned);
+                memo.resolved.clear();
+            }
+            if let Some(linked) = memo.resolved.get(&entry.id) {
+                return linked.clone();
+            }
         }
+        let linked = self.compute_linked_request(entry);
+        #[cfg(test)]
+        self.linked_resolutions
+            .set(self.linked_resolutions.get() + 1);
+        self.linked_requests
+            .borrow_mut()
+            .resolved
+            .insert(entry.id, linked.clone());
+        linked
+    }
+
+    fn compute_linked_request(&self, entry: &HistoryEntry) -> Option<LinkedRequestRef> {
+        let source = entry.source_request_id?;
+        let (_, request) = self.workspace.find_request(source)?;
+        let request = request.spec()?;
+        let vars = self.workspace.variables_for(self.active_environment());
+        if !entry.request.matches_resolved(request, &vars) {
+            return None;
+        }
+        Some(LinkedRequestRef {
+            id: request.id,
+            name: request.name.clone(),
+        })
+    }
+
+    /// Shows the selected entry's stored response when its full entry is
+    /// already cached. Returns whether the entry was present.
+    fn present_cached_history(&mut self, id: HistoryId, cx: &mut Context<Self>) -> bool {
+        self.history.mark_used(id);
+        let Some(entry) = self.history.cached_entry(id) else {
+            return false;
+        };
+        let Some(stored) = entry.outcome.response() else {
+            // A failed, cancelled, or session outcome has no body to hand the
+            // viewer; the response pane renders it from the entry itself.
+            return true;
+        };
+        let headers = stored.headers.clone();
+        let cookies = stored.cookies.clone();
+        let preview = preview_stored_body(stored);
+        let body = Bytes::from(stored.body.clone());
+        let method = entry.request.method;
+        self.response_viewer().update(cx, |viewer, cx| {
+            viewer.show_parts(headers, cookies, preview, body, method, cx);
+        });
+        true
+    }
+
+    /// Presents a selected entry now when cached, otherwise starts its one
+    /// background read. The pane keeps the metadata header and a loading line
+    /// until the read lands; it never shows another entry's body.
+    fn present_history_entry(&mut self, id: HistoryId, cx: &mut Context<Self>) {
+        if !self.present_cached_history(id, cx) {
+            self.ensure_history_entry_loaded(id, cx);
+        }
+    }
+
+    /// Starts the read a click on the row would need, so hovering warms the
+    /// cache. The read is deduplicated with a later selection of the same
+    /// entry: the click joins it or finds its result cached and reads nothing.
+    pub fn prefetch_history(&mut self, id: HistoryId, cx: &mut Context<Self>) {
+        self.ensure_history_entry_loaded(id, cx);
+    }
+
+    /// Starts one deduplicated background read of a full entry.
+    fn ensure_history_entry_loaded(&mut self, id: HistoryId, cx: &mut Context<Self>) {
+        let Some(store) = self.history.store.clone() else {
+            return;
+        };
+        if self.history.index_of(id).is_none() || !self.history.begin_read(id) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.read_entry(id) })
+                .await;
+            this.update(cx, |state, cx| {
+                state.finish_history_read(id, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Applies a finished full-entry read to the list and to every tab that
+    /// presents that entry. A read that lost a race with deletion is dropped.
+    fn finish_history_read(
+        &mut self,
+        id: HistoryId,
+        result: Result<HistoryEntry, StorageError>,
+        cx: &mut Context<Self>,
+    ) {
+        let presented: HashSet<HistoryId> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.selected_history())
+            .collect();
+        if !self.history.finish_read(id, result, &presented) {
+            return;
+        }
+        self.history.mark_used(id);
+        if let Some(entry) = self.history.cached_entry(id) {
+            for tab in &mut self.tabs {
+                if tab.selected_history() == Some(id)
+                    && let HistoryOutcome::Response(stored) = &entry.outcome
+                {
+                    show_stored_body(&tab.response, stored, entry.request.method, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Presents a stored history entry: selects the saved request it came from
     /// when it can be linked, otherwise replays its request snapshot as an
-    /// unsaved draft. Either way the stored response is shown in the viewer.
+    /// unsaved draft. Either way the stored response is shown in the viewer,
+    /// reading its body on demand when it is not cached.
     pub fn select_history(
         &mut self,
         id: HistoryId,
@@ -6067,36 +6602,49 @@ impl AppState {
         self.flush_edits(cx);
         widgets.dismiss_row_menu();
         self.dismiss_save_picker(widgets);
+        let Some(index) = self.history_index(id) else {
+            return;
+        };
         let Some(entry) = self
             .history
             .entries
-            .iter()
-            .find(|entry| entry.id == id)
-            .cloned()
+            .get(index)
+            .filter(|entry| entry.id == id)
         else {
             return;
         };
+        // Metadata is all either path needs from the list; the body is read
+        // from the cache or from disk after the tab is set up.
+        let linked = self.linked_request(entry);
+        let origin = DocumentOrigin::snapshot(entry);
+        let replay = entry.request.replay_spec();
         self.content = ContentView::Tabs;
 
-        if let Some(source) = self.linked_request(&entry) {
+        if let Some(source) = linked {
             self.open_saved_request(source, cx, widgets);
             // The open transition clears the history presentation; the clicked
             // entry stays marked as the run being viewed.
             self.active_tab_mut().presented_run = Some(PresentedRun::Selected(id));
-            self.show_stored_outcome(&entry, cx);
+            self.present_history_entry(id, cx);
             self.schedule_session_write(cx);
             cx.notify();
             return;
         }
 
-        self.open_history_replay(&entry, cx);
+        self.open_history_replay(id, origin, replay, cx);
     }
 
     /// Replays an unlinked history entry as an unsaved draft.
     ///
     /// An untouched blank active tab is reused; otherwise the replay opens in
     /// a new tab, so another tab's work is never replaced.
-    fn open_history_replay(&mut self, entry: &HistoryEntry, cx: &mut Context<Self>) {
+    fn open_history_replay(
+        &mut self,
+        id: HistoryId,
+        origin: DocumentOrigin,
+        draft: RequestSpec,
+        cx: &mut Context<Self>,
+    ) {
         let reusable = {
             let tab = self.active_tab();
             tab.is_untouched_blank(tab.selected_history().is_some(), tab.edited_since_open)
@@ -6108,16 +6656,16 @@ impl AppState {
         self.shell_mut().select_collection(None);
         {
             let tab = self.active_tab_mut();
-            tab.origin = DocumentOrigin::snapshot(entry);
-            tab.presented_run = Some(PresentedRun::Selected(entry.id));
+            tab.origin = origin;
+            tab.presented_run = Some(PresentedRun::Selected(id));
             tab.revert_confirmation_open = false;
             tab.revert_available = false;
             tab.edited_since_open = false;
             tab.save_state = RequestSaveState::NoTarget;
         }
-        self.shell_mut().set_draft(entry.request.replay_spec());
+        self.shell_mut().set_draft(draft);
         self.load_editor(cx);
-        self.show_stored_outcome(entry, cx);
+        self.present_history_entry(id, cx);
         self.schedule_session_write(cx);
         cx.notify();
     }
@@ -6305,9 +6853,9 @@ impl AppState {
             if let Some(value) = previous.get(&key) {
                 vars.insert(key.clone(), value.clone());
             }
-            self.variable_error = Some(i18n::msg(MessageKey::VariableNameInUse, &[&key]));
+            self.set_variable_error(i18n::msg(MessageKey::VariableNameInUse, &[&key]), cx);
         } else {
-            self.variable_error = None;
+            self.clear_variable_error();
         }
         let vars = vars;
         self.workspace
@@ -6340,10 +6888,12 @@ impl AppState {
         for tab in &self.tabs {
             // An environment switch or a variable edit changes what Send would
             // resolve for every tab, so the cookie dialog's URL moves with it.
-            let (resolved, _) = resolve_request_lossy(tab.shell.draft(), &vars);
+            // Only the URL feeds the dialog; resolving the whole draft would
+            // clone and substitute a multi-megabyte body for nothing.
+            let (resolved_url, _) = resolve_text(&tab.shell.draft().url, &vars);
             tab.editor.update(cx, |editor, cx| {
                 editor.set_variable_catalog(catalog.clone(), cx);
-                editor.set_resolved_url(Some(resolved.url.clone()), cx);
+                editor.set_resolved_url(Some(resolved_url), cx);
             });
         }
     }
@@ -6355,9 +6905,9 @@ impl AppState {
             return;
         };
         let vars = self.workspace.variables_for(self.active_environment());
-        let (resolved, _) = resolve_request_lossy(tab.shell.draft(), &vars);
+        let (resolved_url, _) = resolve_text(&tab.shell.draft().url, &vars);
         tab.editor.update(cx, |editor, cx| {
-            editor.set_resolved_url(Some(resolved.url), cx)
+            editor.set_resolved_url(Some(resolved_url), cx)
         });
     }
 
@@ -7108,6 +7658,9 @@ impl AppState {
             tab.editor.clone()
         };
         editor.update(cx, |editor, cx| editor.load(&draft, cx));
+        // The editor now holds the new draft, so a later activation has
+        // nothing left to build.
+        self.tabs[index].content_ready = true;
         self.schedule_session_write(cx);
     }
 
@@ -7618,7 +8171,7 @@ impl AppState {
         if !self.workspace.set_active_environment(slug.clone()) {
             return false;
         }
-        self.variable_error = None;
+        self.clear_variable_error();
         if self.active_environment != slug {
             self.active_environment = slug;
             // Which variables resolve decides whether a history entry still
@@ -7784,6 +8337,7 @@ impl AppState {
         }
         if self.expanded_collections.remove(old) {
             self.expanded_collections.insert(new.to_owned());
+            self.touch_expansion();
         }
         if let Some(destination) = self.save_picker_destination.as_mut()
             && destination.slug == old
@@ -7935,7 +8489,7 @@ impl AppState {
                 if deleted && self.active_environment.as_deref() == Some(slug.as_str()) {
                     self.active_environment = None;
                     self.schedule_session_write(cx);
-                    self.variable_error = None;
+                    self.clear_variable_error();
                     // The panel's environment no longer exists; the table
                     // falls back to the workspace defaults.
                     self.load_environment_panel();
@@ -7995,6 +8549,7 @@ impl AppState {
         self.expanded_collections
             .retain(|slug| workspace.collection(slug).is_some());
         self.prune_expanded_folders();
+        self.touch_expansion();
         if had_affected {
             self.schedule_session_write(cx);
             cx.notify();
@@ -8025,6 +8580,7 @@ impl AppState {
             .flat_map(|entry| entry.folders().iter().map(|folder| folder.id))
             .collect();
         self.expanded_folders.retain(|id| known.contains(id));
+        self.touch_expansion();
     }
 
     /// Sends the draft request, or cancels it when one is already in flight.
@@ -8071,14 +8627,14 @@ impl AppState {
             Err(missing) => {
                 let names = missing.join(", ");
                 let message = i18n::msg(MessageKey::MissingVariables, &[&names]);
-                self.variable_error = Some(message.clone());
+                self.set_variable_error(message.clone(), cx);
                 self.active_tab_mut().ws.fail_local(message);
                 self.schedule_session_write(cx);
                 cx.notify();
                 return;
             }
         };
-        self.variable_error = None;
+        self.clear_variable_error();
 
         if let Err(error) = validate_request(&spec) {
             self.request_editor()
@@ -8243,25 +8799,30 @@ impl AppState {
             Err(missing) => {
                 let names = missing.join(", ");
                 let message = i18n::msg(MessageKey::MissingVariables, &[&names]);
-                self.variable_error = Some(message.clone());
+                self.set_variable_error(message.clone(), cx);
                 self.shell_mut().reject_request(draft.id, message);
                 self.schedule_session_write(cx);
                 cx.notify();
                 return;
             }
         };
-        self.variable_error = None;
+        self.clear_variable_error();
 
-        if let Err(error) = validate_request(&spec) {
-            // The user asked to send, so the reason it cannot go is shown
-            // inline even if neither field was edited yet.
-            self.request_editor()
-                .update(cx, |editor, cx| editor.reveal_validation(cx));
-            self.shell_mut().reject_request(spec.id, error.to_string());
-            self.schedule_session_write(cx);
-            cx.notify();
-            return;
-        }
+        // One composition and validation per Send; the prepared value is what
+        // the executor consumes, so none of this work runs a second time.
+        let prepared = match validate_request(&spec) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // The user asked to send, so the reason it cannot go is shown
+                // inline even if neither field was edited yet.
+                self.request_editor()
+                    .update(cx, |editor, cx| editor.reveal_validation(cx));
+                self.shell_mut().reject_request(spec.id, error.to_string());
+                self.schedule_session_write(cx);
+                cx.notify();
+                return;
+            }
+        };
 
         // Upload paths are read before the network so a missing or unreadable
         // file is a local rejection, not a failed run in history.
@@ -8282,11 +8843,14 @@ impl AppState {
         // A retried send takes the marker back from any failure mark at once.
         self.active_tab_mut().failed_flash = None;
 
-        // A replay draft has no saved request, so it records no source.
+        // A replay draft has no saved request, so it records no source. The
+        // snapshot moves the unresolved draft into the flight: history keeps
+        // placeholders unresolved, and a large body gains no extra copy.
         let source_request_id = self.active_tab().send_source();
         self.active_tab_mut().in_flight = Some(InFlight {
-            spec: spec.clone(),
-            draft,
+            request: spec.id,
+            method: spec.method,
+            snapshot: RequestSnapshot::from_spec_owned(draft),
             started: Instant::now(),
             started_ms: unix_millis_now(),
             source_request_id,
@@ -8309,7 +8873,7 @@ impl AppState {
         let request = spec.id;
         self.runtime.spawn(async move {
             let outcome = executor
-                .execute_streaming(&spec, cancel_rx, |event| match event {
+                .execute_prepared_streaming(prepared, cancel_rx, |event| match event {
                     ResponseEvent::Started { status, headers } => {
                         forward_http_started(
                             &events,
@@ -8353,11 +8917,11 @@ impl AppState {
         }
         if self.tabs[index].shell.cancel_request() {
             if let Some(flight) = self.tabs[index].in_flight.take() {
-                self.record_history(
-                    HistoryEntry::cancelled(
+                self.record_history_deferred(
+                    HistoryEntry::cancelled_from_snapshot(
                         flight.started_ms,
                         elapsed_millis(flight.started),
-                        &flight.draft,
+                        flight.snapshot,
                     )
                     .with_source(flight.source_request_id),
                 );
@@ -8490,6 +9054,9 @@ impl AppState {
 
     /// Records one finished attempt and marks the sidebar's history list stale.
     /// Every history write goes through here.
+    ///
+    /// Written synchronously, for callers without a `Context` (tests).
+    #[cfg(test)]
     fn record_history(&mut self, entry: HistoryEntry) -> HistoryId {
         let id = entry.id;
         let path = self
@@ -8514,12 +9081,68 @@ impl AppState {
         id
     }
 
+    /// Records one finished attempt, trimming the list now and deleting pruned
+    /// files on the background writer.
+    fn record_history_deferred(&mut self, entry: HistoryEntry) -> HistoryId {
+        let id = entry.id;
+        let presented: HashSet<HistoryId> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| tab.selected_history())
+            .collect();
+        let path = self
+            .history
+            .store
+            .as_ref()
+            .map(|store| store.entry_file(id));
+        match path {
+            Some(path) => {
+                self.persistence.schedule(
+                    Document::HistoryEntry { id },
+                    path,
+                    DocumentPayload::HistoryEntry(Box::new(entry.clone())),
+                );
+                let (_, pruned) = self.history.record_staged_deferred(entry, &presented);
+                self.prune_history_files(pruned);
+            }
+            None => {
+                self.history.record(entry);
+            }
+        }
+        self.touch_navigation();
+        id
+    }
+
+    /// Deletes history files that left the retained list, on the background
+    /// writer.
+    ///
+    /// A removal is queued under the entry's own document identity. If that
+    /// entry's write is still pending, the removal replaces it, so the writer
+    /// can never recreate a file that retention just pruned. The synchronous
+    /// writer used by tests deletes inline.
+    fn prune_history_files(&self, ids: Vec<HistoryId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(store) = self.history.store.as_ref() else {
+            return;
+        };
+        for id in ids {
+            let path = store.entry_file(id);
+            self.persistence.schedule(
+                Document::HistoryEntry { id },
+                path.clone(),
+                DocumentPayload::Cookies(CookieWrite::Remove { path }),
+            );
+        }
+    }
+
     /// Records one history entry for a finished WebSocket attempt. The entry
     /// carries the handshake when one arrived, the close information, and the
     /// frame totals, never a payload.
     fn record_ws_outcome(&mut self, index: usize, end: WsEnd) {
         if let Some(entry) = Self::ws_history_entry(&self.tabs[index], &end) {
-            self.record_history(entry);
+            self.record_history_deferred(entry);
         }
     }
 
@@ -8528,7 +9151,7 @@ impl AppState {
     /// from the removal path instead.
     fn record_ws_outcome_for(&mut self, tab: &RequestTab, end: WsEnd) {
         if let Some(entry) = Self::ws_history_entry(tab, &end) {
-            self.record_history(entry);
+            self.record_history_deferred(entry);
         }
     }
 
@@ -8593,7 +9216,7 @@ impl AppState {
         let method = self.tabs[index]
             .in_flight
             .as_ref()
-            .map(|flight| flight.spec.method)
+            .map(|flight| flight.method)
             .unwrap_or_else(|| self.tabs[index].shell.draft().method);
         let viewer = self.tabs[index].response.clone();
         viewer.update(cx, |viewer, cx| {
@@ -8684,7 +9307,7 @@ impl AppState {
                 let Some(position) = self
                     .detached_flights
                     .iter()
-                    .position(|flight| flight.spec.id == request)
+                    .position(|flight| flight.request == request)
                 else {
                     return;
                 };
@@ -8698,20 +9321,26 @@ impl AppState {
         };
         let method = flight
             .as_ref()
-            .map(|flight| flight.spec.method)
+            .map(|flight| flight.method)
             .unwrap_or_else(|| self.tabs[index].shell.draft().method);
 
-        // The history entry and the request and session documents must agree:
-        // wait for the autosaved draft and the captured session before
-        // recording the completed run.
-        self.flush_before_history(cx, index);
-
+        // The flight owns the snapshot the entry needs; pending documents
+        // drain in schedule order instead of blocking the response.
         match outcome {
             Ok(response) => {
                 if let Some(flight) = flight {
-                    let recorded = self.record_history(
-                        HistoryEntry::completed(flight.started_ms, &flight.draft, &response)
-                            .with_source(flight.source_request_id),
+                    // Completed entries keep the response's measured
+                    // duration, exactly as `HistoryEntry::completed` did.
+                    let duration_ms =
+                        u64::try_from(response.duration.as_millis()).unwrap_or(u64::MAX);
+                    let recorded = self.record_history_deferred(
+                        HistoryEntry::completed_from_snapshot(
+                            flight.started_ms,
+                            duration_ms,
+                            flight.snapshot,
+                            &response,
+                        )
+                        .with_source(flight.source_request_id),
                     );
                     self.tabs[index].presented_run = Some(PresentedRun::Recorded(recorded));
                 } else {
@@ -8734,11 +9363,11 @@ impl AppState {
             }
             Err(PosthasteError::Cancelled) => {
                 if let Some(flight) = flight {
-                    self.record_history(
-                        HistoryEntry::cancelled(
+                    self.record_history_deferred(
+                        HistoryEntry::cancelled_from_snapshot(
                             flight.started_ms,
                             elapsed_millis(flight.started),
-                            &flight.draft,
+                            flight.snapshot,
                         )
                         .with_source(flight.source_request_id),
                     );
@@ -8751,11 +9380,11 @@ impl AppState {
             Err(error) => {
                 let message = error.to_string();
                 if let Some(flight) = flight {
-                    self.record_history(
-                        HistoryEntry::failed(
+                    self.record_history_deferred(
+                        HistoryEntry::failed_from_snapshot(
                             flight.started_ms,
                             elapsed_millis(flight.started),
-                            &flight.draft,
+                            flight.snapshot,
                             message.clone(),
                         )
                         .with_source(flight.source_request_id),
@@ -8790,20 +9419,28 @@ impl AppState {
             return;
         };
         let entry = match outcome {
-            Ok(response) => HistoryEntry::completed(flight.started_ms, &flight.draft, &response),
-            Err(PosthasteError::Cancelled) => HistoryEntry::cancelled(
+            Ok(response) => {
+                let duration_ms = u64::try_from(response.duration.as_millis()).unwrap_or(u64::MAX);
+                HistoryEntry::completed_from_snapshot(
+                    flight.started_ms,
+                    duration_ms,
+                    flight.snapshot,
+                    &response,
+                )
+            }
+            Err(PosthasteError::Cancelled) => HistoryEntry::cancelled_from_snapshot(
                 flight.started_ms,
                 elapsed_millis(flight.started),
-                &flight.draft,
+                flight.snapshot,
             ),
-            Err(error) => HistoryEntry::failed(
+            Err(error) => HistoryEntry::failed_from_snapshot(
                 flight.started_ms,
                 elapsed_millis(flight.started),
-                &flight.draft,
+                flight.snapshot,
                 error.to_string(),
             ),
         };
-        self.record_history(entry.with_source(flight.source_request_id));
+        self.record_history_deferred(entry.with_source(flight.source_request_id));
     }
 
     /// Boots on `store` and switches to the tab view. Most tests describe the
@@ -8827,14 +9464,18 @@ impl AppState {
     pub(crate) fn new_with_store_and_preferences(
         cx: &mut Context<Self>,
         store: WorkspaceStore,
-        preferences: PreferencesStore,
+        mut preferences: PreferencesStore,
     ) -> Self {
+        let loaded = preferences.load();
         Self::boot(
             cx,
             WorkspaceStartup::for_test(store),
             None,
             Some(SessionStore::disabled()),
-            Some(preferences),
+            Some(LoadedStartupPreferences {
+                store: preferences,
+                loaded,
+            }),
             None,
         )
         .on_tab_view()
@@ -8866,15 +9507,19 @@ impl AppState {
     pub(crate) fn new_with_store_preferences_and_history(
         cx: &mut Context<Self>,
         store: WorkspaceStore,
-        preferences: PreferencesStore,
+        mut preferences: PreferencesStore,
         history: HistoryStore,
     ) -> Self {
+        let loaded = preferences.load();
         Self::boot(
             cx,
             WorkspaceStartup::for_test(store),
             None,
             Some(SessionStore::disabled()),
-            Some(preferences),
+            Some(LoadedStartupPreferences {
+                store: preferences,
+                loaded,
+            }),
             Some(history),
         )
         .on_tab_view()
@@ -9184,10 +9829,11 @@ impl AppState {
         if self.tabs[index].in_flight.is_none()
             && self.tabs[index].shell.in_flight_request() == Some(request)
         {
-            let spec = self.tabs[index].shell.draft().clone();
+            let draft = self.tabs[index].shell.draft().clone();
             self.tabs[index].in_flight = Some(InFlight {
-                spec: spec.clone(),
-                draft: spec,
+                request: draft.id,
+                method: draft.method,
+                snapshot: RequestSnapshot::from_spec_owned(draft),
                 started: Instant::now(),
                 started_ms: unix_millis_now(),
                 source_request_id: self.tabs[index].send_source(),
@@ -9225,6 +9871,13 @@ mod tests {
         fn test_widgets(&mut self, state: &Entity<AppState>) -> ShellWidgets {
             self.cx.update(|app| ShellWidgets::new_for_test(state, app))
         }
+    }
+
+    /// Wraps a test preferences store the way `main` does: one load, then both
+    /// the store and its result go into boot.
+    fn startup_preferences(mut store: PreferencesStore) -> LoadedStartupPreferences {
+        let loaded = store.load();
+        LoadedStartupPreferences { store, loaded }
     }
 
     impl AppState {
@@ -9555,7 +10208,7 @@ mod tests {
                     WorkspaceStartup::for_test_error(StorageError::NoDataDir),
                     None,
                     Some(SessionStore::disabled()),
-                    Some(PreferencesStore::disabled()),
+                    Some(startup_preferences(PreferencesStore::disabled())),
                     None,
                 )
             })
@@ -9951,10 +10604,11 @@ mod tests {
         // the cancellation entry is built from that record.
         cx.update(|_, app| {
             state.update(app, |state, cx| {
-                let spec = state.shell().draft().clone();
+                let draft = state.shell().draft().clone();
                 state.active_tab_mut().in_flight = Some(InFlight {
-                    spec: spec.clone(),
-                    draft: spec,
+                    request: draft.id,
+                    method: draft.method,
+                    snapshot: RequestSnapshot::from_spec_owned(draft),
                     started: Instant::now(),
                     started_ms: unix_millis_now(),
                     source_request_id: None,
@@ -11731,6 +12385,24 @@ mod tests {
         assert_eq!(resolved.len(), 4, "a deleted request is omitted");
         assert!(!resolved.contains(&deleted));
         assert_eq!(resolved[0], requests[3], "the rest keep their order");
+
+        // A rename reaches the rows on the next navigation generation.
+        let renamed = resolved[0];
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                assert!(
+                    state
+                        .workspace
+                        .rename_request(&collection.id, renamed, "Renamed")
+                );
+            });
+        });
+        let rows = cx.update(|app| state.read(app).recent_requests());
+        assert_eq!(
+            rows[0],
+            (renamed, "Renamed".to_owned(), HttpMethod::Get),
+            "the cached label follows the current name"
+        );
     }
 
     #[gpui::test]
@@ -12194,8 +12866,9 @@ mod tests {
         let draft = state.shell_mut().draft().clone();
         let source_request_id = state.active_tab().send_source();
         state.active_tab_mut().in_flight = Some(InFlight {
-            spec: draft.clone(),
-            draft,
+            request: draft.id,
+            method: draft.method,
+            snapshot: RequestSnapshot::from_spec_owned(draft),
             started: Instant::now(),
             started_ms: 1_000,
             source_request_id,
@@ -13139,10 +13812,11 @@ mod tests {
             state.update(app, |state, cx| {
                 // The send path records the resolved request before any event
                 // arrives; the cancellation entry is built from that record.
-                let spec = state.shell().draft().clone();
+                let draft = state.shell().draft().clone();
                 state.active_tab_mut().in_flight = Some(InFlight {
-                    spec: spec.clone(),
-                    draft: spec,
+                    request: draft.id,
+                    method: draft.method,
+                    snapshot: RequestSnapshot::from_spec_owned(draft),
                     started: Instant::now(),
                     started_ms: unix_millis_now(),
                     source_request_id: None,
@@ -13812,7 +14486,7 @@ mod tests {
                     WorkspaceStartup::for_test_error(StorageError::NoDataDir),
                     None,
                     Some(SessionStore::disabled()),
-                    Some(PreferencesStore::disabled()),
+                    Some(startup_preferences(PreferencesStore::disabled())),
                     None,
                 )
             })
@@ -15362,6 +16036,491 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn history_lookup_stays_correct_through_delete_prune_and_clear(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        use posthaste_core::history::HistoryId;
+
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
+
+        let entry = |name: &str, timestamp_ms: u64| {
+            let mut spec = RequestSpec::new(name);
+            spec.url = format!("https://history.test/{}", name.to_lowercase());
+            HistoryEntry::completed(timestamp_ms, &spec, &response(200, "ok"))
+        };
+        let oldest = entry("Oldest", 1_700_000_000_000);
+        let middle = entry("Middle", 1_700_000_001_000);
+        let newest = entry("Newest", 1_700_000_002_000);
+        let (oldest_id, middle_id, newest_id) = (oldest.id, middle.id, newest.id);
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.record_test_history(middle);
+                state.record_test_history(newest);
+                state.record_test_history(oldest);
+            });
+        });
+
+        let expected = |state: &AppState, id: HistoryId| {
+            state
+                .history()
+                .entries
+                .iter()
+                .position(|entry| entry.id == id)
+                .expect("recorded entry")
+        };
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(state.history().entries.len(), 3);
+            assert_eq!(
+                (
+                    expected(state, newest_id),
+                    expected(state, middle_id),
+                    expected(state, oldest_id)
+                ),
+                (0, 1, 2),
+                "history sorts newest first"
+            );
+        });
+
+        // Selecting a middle entry resolves it through the index.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.select_history(middle_id, cx, &mut widgets)
+            });
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(
+                state.selected_history_entry().map(|entry| entry.id),
+                Some(middle_id),
+                "the selection resolves through the history index"
+            );
+            let middle_index = expected(state, middle_id);
+            let navigation = state.navigation(true, true);
+            assert_eq!(
+                navigation.take_history_reveal(Some(middle_id)),
+                Some(middle_index),
+                "the sidebar reveal uses the cached position"
+            );
+        });
+
+        // Deleting the selected entry resolves to none, and the entries after
+        // it shift to their current positions.
+        cx.update(|app| {
+            state.update(app, |state, cx| state.delete_history(middle_id, cx));
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(state.history().entries.len(), 2);
+            assert!(
+                state.selected_history_entry().is_none(),
+                "a deleted selection does not resolve to a neighbour"
+            );
+            let oldest_index = expected(state, oldest_id);
+            let navigation = state.navigation(true, true);
+            assert_eq!(
+                navigation.take_history_reveal(Some(oldest_id)),
+                Some(oldest_index)
+            );
+        });
+
+        // Retention prunes the oldest entry; a selection stamped with its id
+        // must not resolve to whatever moved into its place.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.select_history(oldest_id, cx, &mut widgets)
+            });
+        });
+        cx.update(|app| state.update(app, |state, _| state.history.set_cap(1)));
+        let latest = entry("Latest", 1_700_000_003_000);
+        let latest_id = latest.id;
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.record_test_history(latest);
+            });
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(state.history().entries.len(), 1, "retention prunes");
+            assert_eq!(state.history().entries[0].id, latest_id);
+            assert!(
+                state.selected_history_entry().is_none(),
+                "a pruned selection resolves to none"
+            );
+        });
+
+        // Selection still resolves the surviving entry.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.select_history(latest_id, cx, &mut widgets)
+            });
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(
+                state.selected_history_entry().map(|entry| entry.id),
+                Some(latest_id)
+            );
+        });
+
+        // Clearing empties both the list and every lookup.
+        cx.update(|app| state.update(app, |state, cx| state.clear_history(cx)));
+        cx.update(|app| {
+            let state = state.read(app);
+            assert!(state.history().entries.is_empty());
+            assert!(state.selected_history_entry().is_none());
+            let navigation = state.navigation(true, true);
+            assert!(navigation.history().is_empty());
+            assert_eq!(navigation.take_history_reveal(Some(latest_id)), None);
+            drop(navigation);
+            assert!(state.navigation_history_ids().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn linked_request_memo_tracks_generation_and_environment(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let archive = store.create_collection("Archive", 1).expect("archive");
+        let request = store
+            .create_request(&collection.id, "Users")
+            .expect("request");
+        let mut saved = request.clone();
+        saved.url = "https://{{host}}/users".to_owned();
+        store.save_request(&collection.id, &saved).expect("save");
+
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.create_environment(cx, "Dev").expect("dev");
+                state.apply_variable_change(
+                    VariableTarget::Environment { slug: "dev".into() },
+                    BTreeMap::from([("host".to_owned(), "dev.test".to_owned())]),
+                    cx,
+                );
+            });
+        });
+
+        let mut resolved = saved.clone();
+        resolved.url = "https://dev.test/users".to_owned();
+        let entry = HistoryEntry::completed(1_700_000_000_000, &resolved, &response(200, "ok"))
+            .with_source(Some(request.id));
+        let entry_id = entry.id;
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.record_test_history(entry);
+            });
+        });
+
+        let linked_name = |cx: &mut gpui::TestAppContext| {
+            cx.update(|app| {
+                let state = state.read(app);
+                let entry = state
+                    .history()
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id == entry_id)
+                    .expect("recorded entry");
+                state.linked_history_name(entry)
+            })
+        };
+        let resolutions =
+            |cx: &mut gpui::TestAppContext| cx.update(|app| state.read(app).linked_resolutions());
+
+        // The first read resolves the link and its name; repeats reuse it.
+        assert_eq!(linked_name(cx).as_deref(), Some("Users"));
+        assert_eq!(resolutions(cx), 1);
+        assert_eq!(linked_name(cx).as_deref(), Some("Users"));
+        assert_eq!(resolutions(cx), 1, "repeated reads reuse the memo");
+
+        // A repaint resolves each row once through the same memo.
+        let search_builds = cx.update(|app| {
+            let state = state.read(app);
+            let navigation = state.navigation(true, true);
+            assert_eq!(navigation.history_count(), 1);
+            drop(navigation);
+            state.navigation_search_builds()
+        });
+        assert_eq!(resolutions(cx), 1, "a repaint reuses the linked memo");
+
+        // A filter keystroke reuses both the search structure and the memo.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.set_sidebar_filter("users".into(), cx)
+            })
+        });
+        let filtered_builds = cx.update(|app| {
+            let state = state.read(app);
+            let navigation = state.navigation(true, true);
+            assert_eq!(navigation.history_count(), 1, "the URL still matches");
+            drop(navigation);
+            state.navigation_search_builds()
+        });
+        assert_eq!(
+            filtered_builds, search_builds,
+            "typing reuses the sorted search structure"
+        );
+        assert_eq!(resolutions(cx), 1, "and the linked memo");
+
+        // A rename bumps the generation and yields the current name.
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                assert!(state.workspace.rename_request(
+                    &collection.id,
+                    request.id,
+                    "Renamed users",
+                ));
+            });
+        });
+        assert_eq!(linked_name(cx).as_deref(), Some("Renamed users"));
+        assert_eq!(resolutions(cx), 2, "a rename recomputes the link");
+
+        // The rename moved the generation, so the first frame after it
+        // rebuilds the search keys once.
+        let renamed_builds = cx.update(|app| {
+            let state = state.read(app);
+            let navigation = state.navigation(true, true);
+            drop(navigation);
+            state.navigation_search_builds()
+        });
+        assert_eq!(
+            renamed_builds,
+            search_builds + 1,
+            "a rename rebuilds the keys once"
+        );
+        assert_eq!(resolutions(cx), 2, "the cached name is reused");
+
+        // The linked name is what the history search reads, and typing reuses
+        // the keys the rename rebuilt.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.set_sidebar_filter("renamed".into(), cx)
+            })
+        });
+        let typed_builds = cx.update(|app| {
+            let state = state.read(app);
+            let navigation = state.navigation(true, true);
+            assert_eq!(
+                navigation.history_count(),
+                1,
+                "the linked name is searchable"
+            );
+            drop(navigation);
+            state.navigation_search_builds()
+        });
+        assert_eq!(typed_builds, renamed_builds, "the filter reuses the keys");
+        assert_eq!(resolutions(cx), 2, "the memo serves the filter's read");
+
+        // A variable edit can break the resolved shape.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.apply_variable_change(
+                    VariableTarget::Environment { slug: "dev".into() },
+                    BTreeMap::from([("host".to_owned(), "other.test".to_owned())]),
+                    cx,
+                );
+            });
+        });
+        assert_eq!(linked_name(cx), None, "the recorded URL no longer resolves");
+        assert_eq!(resolutions(cx), 3, "a variable edit recomputes");
+
+        // Switching to an environment that resolves it links it again.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.create_environment(cx, "Prod").expect("prod");
+                state.apply_variable_change(
+                    VariableTarget::Environment {
+                        slug: "prod".into(),
+                    },
+                    BTreeMap::from([("host".to_owned(), "dev.test".to_owned())]),
+                    cx,
+                );
+            });
+        });
+        assert_eq!(linked_name(cx).as_deref(), Some("Renamed users"));
+        assert_eq!(resolutions(cx), 4, "an environment switch recomputes");
+
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.select_environment(Some("dev".into()), cx)
+            })
+        });
+        assert_eq!(linked_name(cx), None);
+        assert_eq!(resolutions(cx), 5, "switching away recomputes");
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.select_environment(Some("prod".into()), cx)
+            })
+        });
+        assert_eq!(linked_name(cx).as_deref(), Some("Renamed users"));
+        assert_eq!(resolutions(cx), 6, "switching back recomputes");
+
+        // A move changes the collection but not the request shape.
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                assert!(state.workspace.move_request_to(
+                    &collection.id,
+                    request.id,
+                    &archive.id,
+                    None,
+                ));
+            });
+        });
+        assert_eq!(linked_name(cx).as_deref(), Some("Renamed users"));
+        assert_eq!(resolutions(cx), 7, "a move recomputes the link");
+
+        // A delete unlinks the entry.
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                assert!(state.workspace.delete_request(&archive.id, request.id));
+            });
+        });
+        assert_eq!(linked_name(cx), None);
+        assert_eq!(resolutions(cx), 8, "a delete recomputes");
+    }
+
+    #[gpui::test]
+    async fn navigation_cache_reuses_search_keys_until_the_workspace_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let collection = store.create_collection("API", 0).expect("collection");
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let (auth, status) = cx.update(|app| {
+            state.update(app, |state, _| {
+                let auth = state
+                    .workspace
+                    .create_folder(&collection.id, None, "Auth")
+                    .expect("auth");
+                state
+                    .workspace
+                    .create_request_in_folder(&collection.id, "Login", Some(auth.id))
+                    .expect("login");
+                let status = state
+                    .workspace
+                    .create_request(&collection.id, "Status")
+                    .expect("status");
+                (auth, status)
+            })
+        });
+
+        let labels = |cx: &mut gpui::TestAppContext| {
+            cx.update(|app| {
+                let state = state.read(app);
+                let navigation = state.navigation(true, true);
+                drop(navigation);
+                state.navigation_row_labels()
+            })
+        };
+        let counters = |cx: &mut gpui::TestAppContext| {
+            cx.update(|app| {
+                let state = state.read(app);
+                (
+                    state.navigation_search_builds(),
+                    state.navigation_index_builds(),
+                    state.navigation_walks(),
+                )
+            })
+        };
+
+        // The first paint builds the search keys and the flat index once.
+        assert_eq!(labels(cx), vec!["API".to_owned()]);
+        let (search, index, walks) = counters(cx);
+        assert_eq!((search, index, walks), (1, 1, 1));
+
+        // The same inputs repaint without rebuilding anything.
+        assert_eq!(labels(cx), vec!["API".to_owned()]);
+        assert_eq!(counters(cx), (search, index, walks));
+
+        // Expanding a collection changes the rows without rebuilding the
+        // filter-independent keys or resorting the tree.
+        cx.update(|app| state.update(app, |state, _| state.expand_collection(&collection.id)));
+        assert_eq!(
+            labels(cx),
+            vec!["API".to_owned(), "Auth".to_owned(), "Status".to_owned()]
+        );
+        assert_eq!(counters(cx), (search, index + 1, walks + 1));
+
+        // Expanding a folder is another disclosure-only change.
+        cx.update(|app| state.update(app, |state, _| state.expand_folder(auth.id)));
+        assert_eq!(
+            labels(cx),
+            vec![
+                "API".to_owned(),
+                "Auth".to_owned(),
+                "Login".to_owned(),
+                "Status".to_owned()
+            ]
+        );
+        let (search_after_folder, index_after_folder, _) = counters(cx);
+        assert_eq!(
+            search_after_folder, search,
+            "a folder expansion reuses the search keys"
+        );
+        assert_eq!(index_after_folder, index + 2);
+
+        // A filter keystroke reuses the sorted structure too.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.set_sidebar_filter("status".into(), cx)
+            })
+        });
+        assert_eq!(labels(cx), vec!["API".to_owned(), "Status".to_owned()]);
+        assert_eq!(counters(cx).0, search, "typing reuses the search keys");
+
+        // Clearing the filter restores the stored disclosure.
+        cx.update(|app| state.update(app, |state, cx| state.set_sidebar_filter(String::new(), cx)));
+        assert_eq!(
+            labels(cx),
+            vec![
+                "API".to_owned(),
+                "Auth".to_owned(),
+                "Login".to_owned(),
+                "Status".to_owned()
+            ],
+            "the search never changed the stored expansion"
+        );
+
+        // A workspace mutation invalidates the keys exactly once.
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                assert!(
+                    state
+                        .workspace
+                        .rename_request(&collection.id, status.id, "Ping",)
+                );
+            });
+        });
+        assert_eq!(
+            labels(cx),
+            vec![
+                "API".to_owned(),
+                "Auth".to_owned(),
+                "Login".to_owned(),
+                "Ping".to_owned()
+            ]
+        );
+        assert_eq!(
+            counters(cx).0,
+            search + 1,
+            "a mutation rebuilds the search keys once"
+        );
+    }
+
+    #[gpui::test]
     async fn an_unresolvable_saved_request_replays_its_recorded_run(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
         use std::collections::BTreeMap;
@@ -15434,7 +16593,7 @@ mod tests {
                     WorkspaceStartup::for_test_error(StorageError::NoDataDir),
                     None,
                     Some(SessionStore::disabled()),
-                    Some(PreferencesStore::disabled()),
+                    Some(startup_preferences(PreferencesStore::disabled())),
                     None,
                 )
             })
@@ -20223,7 +21382,10 @@ mod tests {
             let state = state.read(app);
             assert!(state.ws_connected(), "the first session is still open");
             assert_eq!(state.ws_rows().len(), 3);
-            assert_eq!(state.ws_rows()[2].payload.as_ref(), b"echo:ping");
+            assert_eq!(
+                state.ws_rows().get(2).expect("third row").payload.as_ref(),
+                b"echo:ping"
+            );
             assert!(state.tabs[1].ws.is_connected());
             assert_eq!(state.tabs[1].ws.transcript().rows().len(), 1);
         });
@@ -20897,6 +22059,153 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn an_inactive_restored_tab_builds_its_content_on_first_activation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        use posthaste_core::history::HistoryStore;
+
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let history_file = HistoryStore::at(dir.path().join("history"));
+        let mut shown_spec = RequestSpec::new("Deferred");
+        shown_spec.url = "https://deferred.test/one".into();
+        let entry = HistoryEntry::completed(
+            1_700_000_000_000,
+            &shown_spec,
+            &response(200, "deferred body"),
+        );
+        history_file.append(&entry).expect("append history");
+
+        let session_dir = tempfile::tempdir().expect("session dir");
+        let path = session_dir.path().join("workspace-test.json");
+        let mut document = SessionDocument {
+            schema_version: SCHEMA_VERSION,
+            workspace_root: String::new(),
+            active_environment: None,
+            // The deferred tab sits first; the second tab is the active one.
+            active_tab: 1,
+            tabs: Vec::new(),
+        };
+        let mut deferred = session_tab(shown_spec.clone());
+        deferred.selected_history = Some(entry.id);
+        document.tabs.push(deferred);
+        document
+            .tabs
+            .push(session_tab(RequestSpec::new("Active tab")));
+        write_session(&path, &document);
+
+        let state = cx.update(|cx| {
+            cx.new(|cx| {
+                AppState::new_with_store_session_and_history(
+                    cx,
+                    store,
+                    SessionStore::at(&path),
+                    history_file,
+                )
+            })
+        });
+
+        cx.update(|app| {
+            let state = state.read(app);
+            assert!(state.tabs[1].content_ready, "the active tab is eager");
+            assert!(!state.tabs[0].content_ready, "the inactive tab is deferred");
+            assert!(
+                state.tabs[0]
+                    .editor
+                    .read(app)
+                    .url_input()
+                    .read(app)
+                    .content()
+                    .is_empty(),
+                "the deferred editor holds no draft yet"
+            );
+        });
+
+        // Activation before any idle turn builds the tab synchronously: the
+        // pane the switch paints already holds the draft and the response.
+        let mut widgets = cx.test_widgets(&state);
+        cx.update(|app| {
+            state.update(app, |state, cx| state.activate_tab(0, cx, &mut widgets));
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(state.active, 0);
+            assert!(state.tabs[0].content_ready);
+            assert_eq!(
+                state.tabs[0]
+                    .editor
+                    .read(app)
+                    .url_input()
+                    .read(app)
+                    .content(),
+                "https://deferred.test/one"
+            );
+            assert!(
+                state.tabs[0].response.read(app).has_response(),
+                "the stored response is presented before the repaint"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn idle_builds_one_deferred_restored_tab_per_turn(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let session_dir = tempfile::tempdir().expect("session dir");
+        let path = session_dir.path().join("workspace-test.json");
+        let mut document = SessionDocument {
+            schema_version: SCHEMA_VERSION,
+            workspace_root: String::new(),
+            active_environment: None,
+            active_tab: 2,
+            tabs: Vec::new(),
+        };
+        for index in 0..3 {
+            let mut draft = RequestSpec::new(format!("Tab {index}"));
+            draft.url = format!("https://idle.test/{index}");
+            document.tabs.push(session_tab(draft));
+        }
+        write_session(&path, &document);
+
+        let state = cx.update(|cx| {
+            cx.new(|cx| AppState::new_with_store_and_session(cx, store, SessionStore::at(&path)))
+        });
+        let ready = |cx: &mut gpui::TestAppContext| {
+            cx.update(|app| {
+                state
+                    .read(app)
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.content_ready)
+                    .count()
+            })
+        };
+        assert_eq!(
+            ready(cx),
+            1,
+            "only the active tab builds before the first frame"
+        );
+
+        cx.executor().advance_clock(INACTIVE_TAB_BUILD_DELAY);
+        assert_eq!(ready(cx), 2, "one inactive tab builds per idle turn");
+
+        cx.executor().advance_clock(INACTIVE_TAB_BUILD_DELAY);
+        assert_eq!(
+            ready(cx),
+            3,
+            "the last deferred tab builds on the next turn"
+        );
+
+        cx.executor().advance_clock(INACTIVE_TAB_BUILD_DELAY);
+        assert_eq!(ready(cx), 3, "the chain stops when nothing is left");
+    }
+
+    #[gpui::test]
     async fn restore_presents_history_responses_failures_and_in_flight_tabs(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -21057,6 +22366,23 @@ mod tests {
             );
         });
 
+        // Inactive restored tabs build their content on demand. Build each one
+        // the way activation does, then check the viewer it would paint.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                for index in 0..state.tabs.len() {
+                    state.ensure_tab_content(index, cx);
+                    if let Some(id) = state.tabs[index].selected_history() {
+                        // `present_history_entry` targets the active tab's
+                        // viewer, so stand on this tab while presenting it.
+                        let previous = state.active;
+                        state.active = index;
+                        state.present_history_entry(id, cx);
+                        state.active = previous;
+                    }
+                }
+            });
+        });
         cx.update(|app| {
             let viewers: Vec<Entity<ResponseViewer>> = {
                 let state = state.read(app);
@@ -22477,7 +23803,9 @@ mod tests {
                     WorkspaceStartup::for_test(store.clone()),
                     None,
                     Some(SessionStore::at(&session_path)),
-                    Some(PreferencesStore::at(preferences_dir.path())),
+                    Some(startup_preferences(PreferencesStore::at(
+                        preferences_dir.path(),
+                    ))),
                     None,
                 )
             })
@@ -22525,7 +23853,9 @@ mod tests {
                     WorkspaceStartup::for_test(store.clone()),
                     None,
                     Some(SessionStore::at(&session_path)),
-                    Some(PreferencesStore::at(preferences_dir.path())),
+                    Some(startup_preferences(PreferencesStore::at(
+                        preferences_dir.path(),
+                    ))),
                     None,
                 )
             })

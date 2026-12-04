@@ -84,7 +84,8 @@ fn main() {
             // frame is already painted in the right palette. System waits for
             // the window's appearance; the shell also observes later changes.
             let mut preferences_store = PreferencesStore::resolve();
-            let preferences = preferences_store.load().preferences;
+            let loaded_preferences = preferences_store.load();
+            let preferences = &loaded_preferences.preferences;
             metrics::set_editor_font_size(preferences.editing.font_size);
             // Register the bundled face first: resolution below can only pick
             // it once the platform text system reports the family. A failed
@@ -111,7 +112,7 @@ fn main() {
                 .map(|display| display.bounds())
                 .collect();
             let options = WindowOptions {
-                window_bounds: Some(window_bounds_for(&preferences, &displays, default_bounds)),
+                window_bounds: Some(window_bounds_for(preferences, &displays, default_bounds)),
                 window_min_size: Some(MIN_WINDOW_SIZE),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Posthaste".into()),
@@ -125,6 +126,12 @@ fn main() {
             };
 
             let workspace = workspace.clone();
+            // The window owns the one document parse this launch performs;
+            // boot reuses it instead of reading `preferences.json` again.
+            let startup_preferences = app::LoadedStartupPreferences {
+                store: preferences_store,
+                loaded: loaded_preferences,
+            };
             let opened = cx.open_window(options, move |window, cx| {
                 theme::set_mode(theme::resolve_theme(theme_choice, window.appearance()));
                 #[cfg(target_os = "windows")]
@@ -132,7 +139,14 @@ fn main() {
                 if smoke_exit {
                     arm_smoke_exit(window, cx);
                 }
-                cx.new(|cx| views::AppShell::new_with_workspace(window, cx, workspace.clone()))
+                cx.new(|cx| {
+                    views::AppShell::new_with_workspace(
+                        window,
+                        cx,
+                        workspace.clone(),
+                        startup_preferences,
+                    )
+                })
             });
             match opened {
                 Ok(opened) => {

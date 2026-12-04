@@ -830,13 +830,30 @@ impl RequestIndexEntry {
         }
     }
 
-    fn fingerprint(&self) -> FileFingerprint {
-        FileFingerprint {
-            file_name: self.file_name.clone(),
-            modified_s: self.modified_s,
-            modified_ns: self.modified_ns,
-            size: self.size,
-        }
+    /// The entry for a just-saved request whose file fingerprint has not been
+    /// read yet.
+    ///
+    /// The fingerprint names no file, so a snapshot written before
+    /// [`RequestIndexEntry::set_fingerprint`] runs cannot be mistaken for a
+    /// valid cache hit; the next load reparses that one request.
+    fn from_pending_spec(request: &RequestSpec) -> Self {
+        Self::from_spec(
+            request,
+            FileFingerprint {
+                file_name: String::new(),
+                modified_s: 0,
+                modified_ns: 0,
+                size: 0,
+            },
+        )
+    }
+
+    /// Records the fingerprint read from the saved request file.
+    fn set_fingerprint(&mut self, fingerprint: &FileFingerprint) {
+        self.file_name.clone_from(&fingerprint.file_name);
+        self.modified_s = fingerprint.modified_s;
+        self.modified_ns = fingerprint.modified_ns;
+        self.size = fingerprint.size;
     }
 
     fn summary(&self) -> RequestSummary {
@@ -850,8 +867,13 @@ impl RequestIndexEntry {
         }
     }
 
+    /// Whether the cached entry describes the scanned file. The stored fields
+    /// are compared directly so no second fingerprint is built.
     fn matches(&self, fingerprint: &FileFingerprint) -> bool {
-        self.fingerprint().matches(fingerprint)
+        self.file_name == fingerprint.file_name
+            && self.modified_s == fingerprint.modified_s
+            && self.modified_ns == fingerprint.modified_ns
+            && self.size == fingerprint.size
     }
 }
 
@@ -860,6 +882,16 @@ impl RequestIndexEntry {
 struct IndexState {
     indexes: HashMap<String, RequestIndex>,
     dirty: HashSet<String>,
+    /// Entries a mutation invalidated whose fingerprint must be read from the
+    /// saved file before the next index write.
+    stale: HashMap<String, HashSet<RequestId>>,
+    /// Old index files a collection rename superseded; the worker removes them
+    /// on its next index write.
+    superseded: HashSet<String>,
+    /// `true` when load-time reconciliation only marks collections dirty. The
+    /// app defers before opening a workspace so startup never waits for an
+    /// index write; a store used directly keeps the synchronous behavior.
+    deferred: bool,
 }
 
 /// Resolves a workspace-relative asset path under `root`.
@@ -887,6 +919,10 @@ pub fn resolve_asset_under(root: &Path, relative: &str) -> Option<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct WorkspaceStore {
     root: PathBuf,
+    /// The canonical root string machine-local documents are keyed by, computed
+    /// once when the store is created. History, the session, and the cookie jar
+    /// all derive their file names from this one value.
+    canonical_root: String,
     /// `<cache>/Posthaste/index/<workspace-key>`, or `None` when caching is
     /// unavailable. The index is always derived, so `None` only costs reads.
     cache_root: Option<PathBuf>,
@@ -1051,13 +1087,14 @@ impl WorkspaceStore {
         data_home: Option<PathBuf>,
     ) -> Self {
         let root = root.into();
+        let canonical = canonical_workspace_path(&root);
         let cache_root = cache_dir.map(|cache_dir| {
             cache_dir
                 .join(paths::PRODUCT_DIR)
                 .join(CACHE_INDEX_DIR)
-                .join(workspace_key(&root).to_string())
+                .join(workspace_key_of(&canonical).to_string())
         });
-        Self::new(root, cache_root, data_home)
+        Self::with_canonical(root, canonical, cache_root, data_home)
     }
 
     /// Creates a store whose request indexes are read from `index_root`
@@ -1068,8 +1105,19 @@ impl WorkspaceStore {
     }
 
     fn new(root: PathBuf, cache_root: Option<PathBuf>, data_home: Option<PathBuf>) -> Self {
+        let canonical = canonical_workspace_path(&root);
+        Self::with_canonical(root, canonical, cache_root, data_home)
+    }
+
+    fn with_canonical(
+        root: PathBuf,
+        canonical: PathBuf,
+        cache_root: Option<PathBuf>,
+        data_home: Option<PathBuf>,
+    ) -> Self {
         Self {
             root,
+            canonical_root: canonical_key(&canonical),
             cache_root,
             data_home,
             memory_secrets: Arc::new(Mutex::new(Secrets::default())),
@@ -1101,6 +1149,14 @@ impl WorkspaceStore {
     /// The workspace root directory.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The canonical workspace root machine-local documents are keyed by.
+    ///
+    /// Computed once when the store is created, so startup can hand the same
+    /// key to the history and session stores instead of canonicalizing again.
+    pub fn canonical_root(&self) -> &str {
+        &self.canonical_root
     }
 
     /// The machine-local document holding this workspace's private values, or
@@ -1965,8 +2021,9 @@ impl WorkspaceStore {
     ///
     /// A cached entry whose filename, modification time, and size all match is
     /// reused without opening the document. Everything else is parsed, and
-    /// cached entries without a matching file are dropped. The refreshed index
-    /// is written when it differs from the previous one.
+    /// cached entries without a matching file are dropped. A refreshed index is
+    /// marked dirty and, unless [`Self::defer_index_writes`] was called, written
+    /// through [`Self::write_index_snapshot`].
     fn load_requests(
         &self,
         slug: &str,
@@ -1993,7 +2050,6 @@ impl WorkspaceStore {
             }
         }
 
-        cleanup_temporary_files(&requests_dir);
         let entries = match fs::read_dir(&requests_dir) {
             Ok(entries) => entries,
             Err(error) => {
@@ -2023,10 +2079,20 @@ impl WorkspaceStore {
                 continue;
             };
 
-            if let Some(fingerprint) = &document.fingerprint
-                && let Some(cached_entry) = cached.remove(&stem_id)
-                && cached_entry.matches(fingerprint)
+            // Take the scanned fingerprint out of the document so a cache hit
+            // can move it into the row instead of cloning it for each owner.
+            let mut fingerprint = document.fingerprint;
+            let cache_hit = match &fingerprint {
+                Some(scanned) => cached
+                    .remove(&stem_id)
+                    .filter(|entry| entry.matches(scanned)),
+                None => None,
+            };
+            if let Some(cached_entry) = cache_hit
+                && let Some(fingerprint) = fingerprint.take()
             {
+                // One summary and one fingerprint feed both the index row and
+                // the sidebar entry; the request document is never opened.
                 let mut summary = cached_entry.summary();
                 if let Some(folder_id) = summary.folder_id
                     && !folder_ids.contains(&folder_id)
@@ -2046,7 +2112,7 @@ impl WorkspaceStore {
                 ));
                 requests.push(RequestEntry::Unloaded {
                     summary,
-                    fingerprint: fingerprint.clone(),
+                    fingerprint,
                 });
                 continue;
             }
@@ -2077,21 +2143,19 @@ impl WorkspaceStore {
                 ));
                 request.folder_id = None;
             }
-            if let Some(fingerprint) = &document.fingerprint {
-                index_entries.push(RequestIndexEntry::from_spec(&request, fingerprint.clone()));
+            if let Some(fingerprint) = fingerprint {
+                index_entries.push(RequestIndexEntry::from_spec(&request, fingerprint));
             }
             requests.push(RequestEntry::Loaded(Box::new(request)));
         }
 
-        requests.sort_by(|a, b| {
-            a.name()
-                .to_lowercase()
-                .cmp(&b.name().to_lowercase())
-                .then_with(|| a.id().cmp(&b.id()))
-        });
+        // Decorate once: `to_lowercase` allocates, so compute each key once
+        // rather than inside every comparison.
+        requests.sort_by_cached_key(|request| (request.name().to_lowercase(), request.id()));
 
         if self.cache_root.is_some() {
-            index_entries.sort_by_key(|a| a.id);
+            // `RequestIndex::new` orders by identifier; sorting here as well
+            // would repeat the same work.
             let index = RequestIndex::new(slug, index_entries);
             self.remember_reconciled_index(slug, index, previous.as_ref());
         }
@@ -2146,9 +2210,13 @@ impl WorkspaceStore {
         write_document_atomic(&path, index).map(|_| ())
     }
 
-    /// Keeps a freshly reconciled index in memory and persists it when it
-    /// differs from the file that was read. A failed write stays dirty and is
-    /// retried on the next flush.
+    /// Keeps a freshly reconciled index in memory and marks it dirty.
+    ///
+    /// A store in the default mode writes the reconciled index immediately, so
+    /// a caller that loads and then reads its cache sees the current snapshot.
+    /// After [`Self::defer_index_writes`], reconciliation only records the
+    /// snapshot and marks the collection dirty; the app queues it on the
+    /// persistence worker once the window exists.
     fn remember_reconciled_index(
         &self,
         slug: &str,
@@ -2156,7 +2224,7 @@ impl WorkspaceStore {
         previous: Option<&RequestIndex>,
     ) {
         let changed = previous != Some(&index);
-        {
+        let deferred = {
             let mut state = self.lock_indexes();
             state.indexes.insert(slug.to_owned(), index);
             if changed {
@@ -2164,28 +2232,50 @@ impl WorkspaceStore {
             } else {
                 state.dirty.remove(slug);
             }
-        }
-        if changed {
+            state.deferred
+        };
+        if changed && !deferred {
             self.flush_index(slug);
         }
     }
 
+    /// Stops load-time reconciliation from writing indexes inline.
+    ///
+    /// The app defers before opening a workspace so the first frame does not
+    /// wait for one cache write per collection; it drains
+    /// [`Self::dirty_index_slugs`] onto the persistence worker afterwards. A
+    /// store used directly keeps the synchronous behavior, so a load followed
+    /// by a cache read still finds the index.
+    pub fn defer_index_writes(&self) {
+        self.lock_indexes().deferred = true;
+    }
+
+    /// The collections whose in-memory index has not reached the cache yet.
+    pub fn dirty_index_slugs(&self) -> Vec<String> {
+        let mut slugs: Vec<String> = self.lock_indexes().dirty.iter().cloned().collect();
+        slugs.sort();
+        slugs
+    }
+
     /// Replaces one collection's index from the current in-memory entries.
     ///
-    /// Loaded entries contribute a fresh fingerprint; unloaded entries keep the
-    /// fingerprint that was validated at load time. The write happens on the
-    /// next [`Self::flush_indexes`] call.
-    pub fn update_collection_index(&self, slug: &str, requests: &[RequestEntry]) {
+    /// This is the fallback when an entry cannot be updated in place, so it is
+    /// never used by a mutation that knows which request changed. Loaded
+    /// entries are recorded as stale and their fingerprints are read from the
+    /// saved files when [`Self::write_index_snapshot`] runs, after any queued
+    /// request writes ahead of it; unloaded entries keep the fingerprint
+    /// validated at load time.
+    pub fn rebuild_collection_index(&self, slug: &str, requests: &[RequestEntry]) {
         if self.cache_root.is_none() {
             return;
         }
         let mut entries = Vec::with_capacity(requests.len());
+        let mut stale = HashSet::new();
         for request in requests {
             match request {
                 RequestEntry::Loaded(spec) => {
-                    if let Some(fingerprint) = self.request_fingerprint(slug, spec.id) {
-                        entries.push(RequestIndexEntry::from_spec(spec, fingerprint));
-                    }
+                    entries.push(RequestIndexEntry::from_pending_spec(spec));
+                    stale.insert(spec.id);
                 }
                 RequestEntry::Unloaded {
                     summary,
@@ -2198,33 +2288,188 @@ impl WorkspaceStore {
                 }
             }
         }
-        entries.sort_by_key(|a| a.id);
         let index = RequestIndex::new(slug, entries);
         let mut state = self.lock_indexes();
         state.indexes.insert(slug.to_owned(), index);
+        if stale.is_empty() {
+            state.stale.remove(slug);
+        } else {
+            state.stale.insert(slug.to_owned(), stale);
+        }
         state.dirty.insert(slug.to_owned());
     }
 
-    /// Flushes every dirty index, silently ignoring failures.
+    /// Updates one collection's cached entry for `request`.
+    ///
+    /// Returns `false` when the collection has no in-memory index, so the
+    /// caller can rebuild that collection once. A loaded entry's fingerprint is
+    /// recorded as stale and read from the saved file by
+    /// [`Self::write_index_snapshot`], which runs after the request write on
+    /// the persistence worker.
+    pub fn upsert_index_entry(&self, slug: &str, request: &RequestEntry) -> bool {
+        if self.cache_root.is_none() {
+            return true;
+        }
+        let (entry, needs_fingerprint) = match request {
+            RequestEntry::Loaded(spec) => (RequestIndexEntry::from_pending_spec(spec), true),
+            RequestEntry::Unloaded {
+                summary,
+                fingerprint,
+            } => (
+                RequestIndexEntry::from_summary(summary, fingerprint.clone()),
+                false,
+            ),
+        };
+        let id = entry.id;
+        let mut state = self.lock_indexes();
+        let Some(index) = state.indexes.get_mut(slug) else {
+            return false;
+        };
+        match index.entries.binary_search_by_key(&id, |entry| entry.id) {
+            Ok(position) => index.entries[position] = entry,
+            Err(position) => index.entries.insert(position, entry),
+        }
+        if needs_fingerprint {
+            state.stale.entry(slug.to_owned()).or_default().insert(id);
+        } else {
+            let empty = match state.stale.get_mut(slug) {
+                Some(stale) => {
+                    stale.remove(&id);
+                    stale.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                state.stale.remove(slug);
+            }
+        }
+        state.dirty.insert(slug.to_owned());
+        true
+    }
+
+    /// Removes one request's cached entry.
+    ///
+    /// Returns `false` when the collection has no in-memory index, so the
+    /// caller can rebuild that collection once.
+    pub fn remove_index_entry(&self, slug: &str, id: RequestId) -> bool {
+        if self.cache_root.is_none() {
+            return true;
+        }
+        let mut state = self.lock_indexes();
+        let Some(index) = state.indexes.get_mut(slug) else {
+            return false;
+        };
+        index.entries.retain(|entry| entry.id != id);
+        let empty = match state.stale.get_mut(slug) {
+            Some(stale) => {
+                stale.remove(&id);
+                stale.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            state.stale.remove(slug);
+        }
+        state.dirty.insert(slug.to_owned());
+        true
+    }
+
+    /// Writes one collection's current index snapshot to the cache.
+    ///
+    /// Runs on the persistence worker. Fingerprints a mutation left stale are
+    /// read from the request files first, so the cached metadata matches the
+    /// bytes that were saved. A missing or unwritable cache leaves the
+    /// collection dirty for a later retry and never surfaces as a save failure.
+    pub fn write_index_snapshot(&self, slug: &str) -> Result<(), StorageError> {
+        if self.cache_root.is_none() {
+            return Ok(());
+        }
+        self.discard_superseded_indexes();
+        let index = loop {
+            let stale = {
+                let mut state = self.lock_indexes();
+                if !state.dirty.contains(slug) {
+                    return Ok(());
+                }
+                let stale: Vec<RequestId> = state
+                    .stale
+                    .remove(slug)
+                    .map(|ids| ids.into_iter().collect())
+                    .unwrap_or_default();
+                if stale.is_empty() {
+                    let Some(index) = state.indexes.get(slug).cloned() else {
+                        state.dirty.remove(slug);
+                        return Ok(());
+                    };
+                    break index;
+                }
+                stale
+            };
+            for id in stale {
+                self.refresh_index_entry_fingerprint(slug, id);
+            }
+        };
+        match self.write_index(slug, &index) {
+            Ok(()) => {
+                let mut state = self.lock_indexes();
+                if state.indexes.get(slug) == Some(&index) {
+                    state.dirty.remove(slug);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reads one saved request's fingerprint into its cached entry. A request
+    /// that no longer exists is removed from the index.
+    fn refresh_index_entry_fingerprint(&self, slug: &str, id: RequestId) {
+        let fingerprint = self.request_fingerprint(slug, id);
+        let mut state = self.lock_indexes();
+        let Some(index) = state.indexes.get_mut(slug) else {
+            return;
+        };
+        match fingerprint {
+            Some(fingerprint) => {
+                if let Some(entry) = index.entries.iter_mut().find(|entry| entry.id == id) {
+                    entry.set_fingerprint(&fingerprint);
+                }
+            }
+            None => index.entries.retain(|entry| entry.id != id),
+        }
+    }
+
+    /// Removes index files a collection rename superseded. Failures are
+    /// ignored because the index is derived.
+    fn discard_superseded_indexes(&self) {
+        let superseded: Vec<String> = {
+            let mut state = self.lock_indexes();
+            state.superseded.drain().collect()
+        };
+        for slug in superseded {
+            let Some(path) = self.index_file(&slug) else {
+                continue;
+            };
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Writes every dirty index now, silently ignoring failures.
+    ///
+    /// Used by callers with no persistence worker (tests and a store used
+    /// directly); the app queues [`Self::write_index_snapshot`] instead.
     pub fn flush_indexes(&self) {
-        let dirty: Vec<String> = self.lock_indexes().dirty.iter().cloned().collect();
-        for slug in dirty {
-            self.flush_index(&slug);
+        for slug in self.dirty_index_slugs() {
+            let _ = self.write_index_snapshot(&slug);
         }
     }
 
     fn flush_index(&self, slug: &str) {
-        if self.cache_root.is_none() {
-            return;
-        }
-        let index = self.lock_indexes().indexes.get(slug).cloned();
-        let Some(index) = index else {
-            self.lock_indexes().dirty.remove(slug);
-            return;
-        };
-        if self.write_index(slug, &index).is_ok() {
-            self.lock_indexes().dirty.remove(slug);
-        }
+        let _ = self.write_index_snapshot(slug);
     }
 
     /// Removes one collection's cached index, if present. Failures are
@@ -2234,6 +2479,8 @@ impl WorkspaceStore {
             let mut state = self.lock_indexes();
             state.indexes.remove(slug);
             state.dirty.remove(slug);
+            state.stale.remove(slug);
+            state.superseded.remove(slug);
         }
         if let Some(path) = self.index_file(slug) {
             match fs::remove_file(&path) {
@@ -2244,38 +2491,41 @@ impl WorkspaceStore {
         }
     }
 
-    /// Moves one collection's cached index to a new slug, if there is one.
-    /// Failures are ignored because the index is derived.
+    /// Moves one collection's cached index to a new slug in memory, if there
+    /// is one.
+    ///
+    /// The old cache file is removed and the new index written when the
+    /// persistence worker drains the collection. Failures are ignored because
+    /// the index is derived.
     pub fn rename_index(&self, from: &str, to: &str) {
-        let Some(from_path) = self.index_file(from) else {
-            return;
-        };
-        if self.index_file(to).is_none() {
+        if self.cache_root.is_none() {
             return;
         }
-        let mut index = {
+        let (mut index, stale) = {
             let mut state = self.lock_indexes();
+            let stale = state.stale.remove(from);
             state.dirty.remove(from);
-            state.indexes.remove(from)
+            (state.indexes.remove(from), stale)
         };
         if index.is_none() {
             index = self.read_index(from).ok();
         }
-        let _ = fs::remove_file(&from_path);
-        let Some(mut index) = index else {
-            return;
-        };
-        index.collection_id = to.to_owned();
-        index.entries.sort_by_key(|a| a.id);
-        {
-            let mut state = self.lock_indexes();
-            state.indexes.insert(to.to_owned(), index.clone());
-            state.dirty.insert(to.to_owned());
+        let mut state = self.lock_indexes();
+        state.superseded.insert(from.to_owned());
+        state.dirty.insert(to.to_owned());
+        if let Some(stale) = stale {
+            state.stale.insert(to.to_owned(), stale);
         }
-        self.flush_index(to);
+        if let Some(mut index) = index {
+            index.collection_id = to.to_owned();
+            index.entries.sort_by_key(|a| a.id);
+            state.indexes.insert(to.to_owned(), index);
+        }
     }
 
     fn request_fingerprint(&self, slug: &str, id: RequestId) -> Option<FileFingerprint> {
+        #[cfg(test)]
+        fingerprint_stats::record();
         FileFingerprint::from_path(&self.request_file(slug, id).ok()?)
     }
 
@@ -3036,20 +3286,21 @@ impl Versioned for Environment {
 }
 
 /// Reads one JSON document and rejects a newer `schema_version`.
+///
+/// The text is parsed once. `schema_version` is read from that value and
+/// checked before the typed document is decoded, so a document from a newer
+/// build reports "unsupported schema" even when its shape is undecodable here.
 pub(crate) fn read_versioned<T: DeserializeOwned + Versioned>(
     path: &Path,
 ) -> Result<T, StorageError> {
     let contents = fs::read_to_string(path).map_err(|error| io_error(path, error))?;
-    // Read the version before the shape: a document from a newer build may
-    // carry fields this build cannot decode, and "unsupported schema" is the
-    // answer the user can act on.
-    let peek: serde_json::Value =
+    let parsed: serde_json::Value =
         serde_json::from_str(&contents).map_err(|error| StorageError::Parse {
             path: path.to_path_buf(),
             format: "JSON",
             message: error.to_string(),
         })?;
-    if let Some(found) = peek
+    if let Some(found) = parsed
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
         && found > u64::from(SCHEMA_VERSION)
@@ -3060,7 +3311,10 @@ pub(crate) fn read_versioned<T: DeserializeOwned + Versioned>(
             supported: SCHEMA_VERSION,
         });
     }
-    let value: T = serde_json::from_str(&contents).map_err(|error| StorageError::Parse {
+    // Decode from the value already parsed. The typed-shape error text loses
+    // the line and column that `from_str` adds, but the variant and path stay
+    // the same, so the message still names the document.
+    let value: T = serde_json::from_value(parsed).map_err(|error| StorageError::Parse {
         path: path.to_path_buf(),
         format: "JSON",
         message: error.to_string(),
@@ -3296,6 +3550,13 @@ fn is_decimal(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// Whether `path` names atomic-write residue, by its [`TEMP_SUFFIX`].
+fn is_temporary_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(TEMP_SUFFIX))
+}
+
 /// Removes atomic-write residue from a directory the app owns.
 ///
 /// Only files whose name ends with [`TEMP_SUFFIX`] are removed; every other
@@ -3308,11 +3569,7 @@ pub(crate) fn cleanup_temporary_files(directory: &Path) {
     };
     for entry in read_dir.flatten() {
         let path = entry.path();
-        let is_residue = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(TEMP_SUFFIX));
-        if is_residue && path.is_file() {
+        if is_temporary_path(&path) && path.is_file() {
             let _ = fs::remove_file(&path);
         }
     }
@@ -3370,6 +3627,10 @@ struct ScannedRequest {
 
 /// Lists one request document per `.json` file stem. Each carries the
 /// fingerprint used for cache reuse.
+///
+/// Atomic-write residue is removed during this same enumeration and skipped;
+/// a failed removal is silent so it is retried on the next load. Files are
+/// returned in file-stem order, which keeps issue order deterministic.
 fn scan_request_documents(
     read_dir: fs::ReadDir,
     dir: &Path,
@@ -3385,6 +3646,12 @@ fn scan_request_documents(
             }
         };
         let path = entry.path();
+        if is_temporary_path(&path) {
+            if path.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
         let is_file = match entry.file_type() {
             Ok(file_type) => file_type.is_file(),
             Err(error) => {
@@ -3419,9 +3686,13 @@ fn scan_request_documents(
     documents
 }
 
-/// The UUID v5 key that isolates one workspace's cached metadata.
-fn workspace_key(root: &Path) -> Uuid {
-    let canonical = match fs::canonicalize(root) {
+/// The canonical form of a workspace root, computed best-effort.
+///
+/// A workspace that does not exist yet is keyed by its resolved path: the
+/// parent is canonicalized and the final component kept as given. This matches
+/// the history and session documents, so one workspace cannot mint two keys.
+fn canonical_workspace_path(root: &Path) -> PathBuf {
+    match fs::canonicalize(root) {
         Ok(canonical) => canonical,
         Err(_) => match (root.parent(), root.file_name()) {
             (Some(parent), Some(name)) => match fs::canonicalize(parent) {
@@ -3430,11 +3701,37 @@ fn workspace_key(root: &Path) -> Uuid {
             },
             _ => root.to_path_buf(),
         },
-    };
+    }
+}
+
+/// The canonical root string machine-local documents are keyed by.
+///
+/// Windows case is folded so the same directory cannot mint two documents.
+fn canonical_key(canonical: &Path) -> String {
+    let key = canonical.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
+/// The UUID v5 key that isolates one workspace's cached metadata, derived from
+/// an already canonical path.
+fn workspace_key_of(canonical: &Path) -> Uuid {
     Uuid::new_v5(
         &WORKSPACE_KEY_NAMESPACE,
         canonical.to_string_lossy().as_bytes(),
     )
+}
+
+/// The UUID v5 key that isolates one workspace's cached metadata.
+///
+/// Production derives both keys from the one canonicalization the store
+/// performs; tests use this convenience over an arbitrary path.
+#[cfg(test)]
+fn workspace_key(root: &Path) -> Uuid {
+    workspace_key_of(&canonical_workspace_path(root))
 }
 
 /// A workspace folder that cannot be created for the requested name.
@@ -3603,6 +3900,29 @@ pub(crate) fn remove_document(path: &Path) -> Result<(), StorageError> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error(path, error)),
+    }
+}
+
+/// Counts fingerprint reads per test thread so a test can assert that a save
+/// touched exactly one request file.
+#[cfg(test)]
+mod fingerprint_stats {
+    use std::cell::Cell;
+
+    thread_local! {
+        static READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        READS.with(|reads| reads.set(reads.get() + 1));
+    }
+
+    pub(super) fn reset() {
+        READS.with(|reads| reads.set(0));
+    }
+
+    pub(super) fn reads() -> usize {
+        READS.with(Cell::get)
     }
 }
 
@@ -6264,6 +6584,59 @@ mod tests {
     }
 
     #[test]
+    fn the_request_scan_removes_residue_and_keeps_every_other_entry_semantics() {
+        let (_dir, store) = store();
+        store.load().unwrap();
+        let collection = store.create_collection("Demo", 0).unwrap();
+        let good = store.create_request(&collection.id, "Good").unwrap();
+        let bad = store.create_request(&collection.id, "Bad").unwrap();
+        let requests = store.requests_dir(&collection.id).unwrap();
+        let residue = requests.join(format!(".posthaste-interrupted{TEMP_SUFFIX}"));
+        fs::write(&residue, "{\"half\": ").unwrap();
+        fs::write(requests.join("notes.txt"), "ignore").unwrap();
+        fs::create_dir(requests.join("nested")).unwrap();
+        let bad_path = store.request_file(&collection.id, bad.id).unwrap();
+        fs::write(&bad_path, b"not: [valid").unwrap();
+
+        let loaded = store.load().unwrap();
+
+        assert!(!residue.exists(), "the scan removes atomic-write residue");
+        assert_eq!(loaded.collections[0].requests.len(), 1);
+        assert_eq!(loaded.collections[0].requests[0].spec(), Some(&good));
+        assert_eq!(loaded.issues.len(), 1, "{:?}", loaded.issues);
+        assert_eq!(loaded.issues[0].path, bad_path);
+        assert!(loaded.issues[0].message.contains("invalid JSON"));
+    }
+
+    #[test]
+    fn corrupt_request_issues_follow_file_stem_order() {
+        let (_dir, store) = store();
+        store.load().unwrap();
+        let collection = store.create_collection("Demo", 0).unwrap();
+        let mut paths: Vec<PathBuf> = ["Alpha", "Bravo", "Charlie"]
+            .into_iter()
+            .map(|name| {
+                let request = store.create_request(&collection.id, name).unwrap();
+                store.request_file(&collection.id, request.id).unwrap()
+            })
+            .collect();
+        for path in &paths {
+            fs::write(path, b"not: [valid").unwrap();
+        }
+        paths.sort_by(|left, right| left.file_stem().cmp(&right.file_stem()));
+
+        let loaded = store.load().unwrap();
+
+        assert_eq!(loaded.issues.len(), paths.len(), "{:?}", loaded.issues);
+        let reported: Vec<PathBuf> = loaded
+            .issues
+            .iter()
+            .map(|issue| issue.path.clone())
+            .collect();
+        assert_eq!(reported, paths, "issues keep file-stem order");
+    }
+
+    #[test]
     fn save_all_restores_changed_in_memory_state() {
         let (_dir, store) = store();
         store.load().unwrap();
@@ -6391,6 +6764,69 @@ mod tests {
             matches!(error, StorageError::UnsupportedSchema { .. }),
             "got {error:?}"
         );
+    }
+
+    #[test]
+    fn a_valid_versioned_document_loads_from_its_parsed_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonStore::in_dir(dir.path(), "sample.json");
+        fs::write(
+            store.path(),
+            format!(r#"{{"schema_version":{},"value":7}}"#, SCHEMA_VERSION),
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.load::<VersionedSample>().unwrap(),
+            LoadOutcome::Loaded(VersionedSample {
+                schema_version: SCHEMA_VERSION,
+                value: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn a_newer_schema_is_rejected_before_the_typed_shape_is_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonStore::in_dir(dir.path(), "future.json");
+        // `value` cannot decode as `u32`, so decoding the shape first would
+        // report a parse error instead of the actionable schema error.
+        fs::write(
+            store.path(),
+            format!(
+                r#"{{"schema_version":{},"value":"not a number"}}"#,
+                SCHEMA_VERSION + 1
+            ),
+        )
+        .unwrap();
+
+        let error = store.load::<VersionedSample>().unwrap_err();
+
+        assert!(
+            matches!(error, StorageError::UnsupportedSchema { .. }),
+            "got {error:?}"
+        );
+        assert_eq!(error.path(), Some(store.path()));
+    }
+
+    #[test]
+    fn a_malformed_typed_document_still_names_its_path_in_the_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonStore::in_dir(dir.path(), "malformed.json");
+        fs::write(
+            store.path(),
+            format!(
+                r#"{{"schema_version":{},"value":"not a number"}}"#,
+                SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+
+        let error = store.load::<VersionedSample>().unwrap_err();
+
+        assert!(matches!(error, StorageError::Parse { .. }), "got {error:?}");
+        assert_eq!(error.path(), Some(store.path()));
+        assert!(error.detail().contains("invalid JSON"));
     }
 
     #[test]
@@ -7278,6 +7714,71 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_hit_keeps_the_index_and_request_order_unchanged() {
+        let (root, cache, store) = cached_store();
+        let _ = (root, cache);
+        store.load().unwrap();
+        let collection = store.create_collection("Demo", 0).unwrap();
+        let mut zulu = store.create_request(&collection.id, "Zulu").unwrap();
+        zulu.url = "https://example.com/items".to_owned();
+        zulu.query = vec![crate::model::KeyValue::new("page", "2")];
+        store.save_request(&collection.id, &zulu).unwrap();
+        store.create_request(&collection.id, "alpha").unwrap();
+
+        // The first load parses every document and writes the index.
+        let full = store.load().unwrap();
+        let index_path = store.index_file(&collection.id).unwrap();
+        let index_before = fs::read(&index_path).unwrap();
+
+        // The second load is all cache hits, including the composed URL.
+        let cached = store.load().unwrap();
+
+        assert_eq!(
+            fs::read(&index_path).unwrap(),
+            index_before,
+            "an unchanged workspace rewrites no index bytes"
+        );
+        let full_rows: Vec<_> = full.collections[0]
+            .requests
+            .iter()
+            .map(|request| {
+                (
+                    request.id(),
+                    request.name().to_owned(),
+                    request.search_url().into_owned(),
+                )
+            })
+            .collect();
+        let cached_rows: Vec<_> = cached.collections[0]
+            .requests
+            .iter()
+            .map(|request| {
+                (
+                    request.id(),
+                    request.name().to_owned(),
+                    request.search_url().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(cached_rows, full_rows, "cache hits keep the sidebar order");
+        assert_eq!(
+            cached_rows
+                .iter()
+                .map(|(_, name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "Zulu"],
+            "names still sort case-insensitively"
+        );
+        assert!(
+            cached.collections[0]
+                .requests
+                .iter()
+                .all(|request| request.spec().is_none()),
+            "every request came from the index"
+        );
+    }
+
+    #[test]
     fn cached_metadata_carries_every_query_parameter_for_search() {
         let (root, cache, store) = cached_store();
         let _ = (root, cache);
@@ -7382,6 +7883,280 @@ mod tests {
         let index = store.read_index(&collection.id).unwrap();
         assert_eq!(index.entries.len(), 1);
         assert_eq!(index.entries[0].id, good.id);
+    }
+
+    #[test]
+    fn one_save_updates_one_entry_and_stats_only_the_saved_file() {
+        let (root, cache, store) = cached_store();
+        let _ = (root, cache);
+        store.load().unwrap();
+        let collection = store.create_collection("Demo", 0).unwrap();
+        let first = store.create_request(&collection.id, "First").unwrap();
+        let second = store.create_request(&collection.id, "Second").unwrap();
+        store.load().unwrap();
+
+        let mut renamed = first.clone();
+        renamed.name = "First renamed".to_owned();
+        store.save_request(&collection.id, &renamed).unwrap();
+
+        fingerprint_stats::reset();
+        let entry = RequestEntry::Loaded(Box::new(renamed));
+        assert!(store.upsert_index_entry(&collection.id, &entry));
+        assert_eq!(
+            fingerprint_stats::reads(),
+            0,
+            "recording the entry reads no file"
+        );
+        store.flush_indexes();
+
+        assert_eq!(
+            fingerprint_stats::reads(),
+            1,
+            "one save stats only the saved request"
+        );
+        let index = store.read_index(&collection.id).unwrap();
+        assert_eq!(index.entries.len(), 2);
+        let path = store.request_file(&collection.id, first.id).unwrap();
+        let fingerprint = FileFingerprint::from_path(&path).unwrap();
+        let saved = index
+            .entries
+            .iter()
+            .find(|entry| entry.id == first.id)
+            .expect("saved entry");
+        assert_eq!(saved.name, "First renamed");
+        assert_eq!(saved.file_name, fingerprint.file_name);
+        assert_eq!(saved.modified_s, fingerprint.modified_s);
+        assert_eq!(saved.modified_ns, fingerprint.modified_ns);
+        assert_eq!(saved.size, fingerprint.size);
+        assert!(index.entries.iter().any(|entry| entry.id == second.id));
+    }
+
+    #[test]
+    fn targeted_updates_upsert_remove_and_fall_back_without_an_index() {
+        let (root, cache, store) = cached_store();
+        store.load().unwrap();
+        let collection = store.create_collection("Demo", 0).unwrap();
+        let first = store.create_request(&collection.id, "First").unwrap();
+        store.load().unwrap();
+
+        // Created after the index loaded, so only the targeted upsert puts it
+        // in the cache.
+        let second = store.create_request(&collection.id, "Second").unwrap();
+        let second_path = store.request_file(&collection.id, second.id).unwrap();
+        assert!(store.upsert_index_entry(&collection.id, &unloaded_entry(&second, &second_path)));
+        store.flush_indexes();
+        let index = store.read_index(&collection.id).unwrap();
+        assert_eq!(index.entries.len(), 2);
+        assert!(
+            index.entries.windows(2).all(|pair| pair[0].id < pair[1].id),
+            "an upsert keeps the entries sorted"
+        );
+
+        // An identifier the index does not hold is a no-op that still reports
+        // the index was present.
+        assert!(store.remove_index_entry(&collection.id, RequestId::new()));
+        store.flush_indexes();
+        assert_eq!(store.read_index(&collection.id).unwrap().entries.len(), 2);
+
+        assert!(store.remove_index_entry(&collection.id, first.id));
+        store.flush_indexes();
+        let index = store.read_index(&collection.id).unwrap();
+        assert_eq!(
+            index
+                .entries
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![second.id]
+        );
+
+        // A store that never loaded the index cannot update it; the caller
+        // rebuilds the collection once.
+        let reopened = WorkspaceStore::at_cached(root.path(), cache.path());
+        assert!(!reopened.remove_index_entry(&collection.id, second.id));
+        assert!(
+            !reopened.upsert_index_entry(&collection.id, &unloaded_entry(&second, &second_path))
+        );
+    }
+
+    #[test]
+    fn a_pending_entry_fingerprint_is_read_when_the_index_is_written() {
+        let (root, cache, store) = cached_store();
+        let _ = (root, cache);
+        store.load().unwrap();
+        let collection = store.create_collection("Demo", 0).unwrap();
+        let request = store.create_request(&collection.id, "First").unwrap();
+        store.load().unwrap();
+
+        // The app records the entry when it queues the index behind the request
+        // write, so the file may still hold the previous bytes at this point.
+        let mut renamed = request.clone();
+        renamed.name = "Renamed after the index job was queued".to_owned();
+        let entry = RequestEntry::Loaded(Box::new(renamed.clone()));
+        assert!(store.upsert_index_entry(&collection.id, &entry));
+        store.save_request(&collection.id, &renamed).unwrap();
+        store.flush_indexes();
+
+        let path = store.request_file(&collection.id, request.id).unwrap();
+        let fingerprint = FileFingerprint::from_path(&path).unwrap();
+        let index = store.read_index(&collection.id).unwrap();
+        let saved = index
+            .entries
+            .iter()
+            .find(|entry| entry.id == request.id)
+            .expect("saved entry");
+        assert_eq!(saved.name, renamed.name);
+        assert_eq!(saved.file_name, fingerprint.file_name);
+        assert_eq!(saved.size, fingerprint.size);
+        assert_eq!(saved.modified_s, fingerprint.modified_s);
+        assert_eq!(saved.modified_ns, fingerprint.modified_ns);
+    }
+
+    #[test]
+    fn a_missing_index_rebuilds_one_collection_silently() {
+        let (root, cache, store) = cached_store();
+        store.load().unwrap();
+        let collection = store.create_collection("Demo", 0).unwrap();
+        store.create_request(&collection.id, "First").unwrap();
+        store.create_request(&collection.id, "Second").unwrap();
+        let loaded = store.load().unwrap();
+        let entries = loaded.collections[0].requests.clone();
+        let documents: Vec<_> = tree_files(root.path())
+            .into_iter()
+            .map(|path| {
+                let bytes = fs::read(&path).expect("read document");
+                (path, bytes)
+            })
+            .collect();
+
+        // A fresh store has no in-memory index, which is the fallback path.
+        let reopened = WorkspaceStore::at_cached(root.path(), cache.path());
+        let mut rebuilds = 0;
+        for request in &entries {
+            if !reopened.upsert_index_entry(&collection.id, request) {
+                rebuilds += 1;
+                reopened.rebuild_collection_index(&collection.id, &entries);
+            }
+        }
+        assert_eq!(rebuilds, 1, "the collection rebuilds once, not per entry");
+        reopened.flush_indexes();
+
+        let index = reopened.read_index(&collection.id).unwrap();
+        assert_eq!(index.entries.len(), 2);
+        let after: Vec<_> = tree_files(root.path())
+            .into_iter()
+            .map(|path| {
+                let bytes = fs::read(&path).expect("read document");
+                (path, bytes)
+            })
+            .collect();
+        assert_eq!(after, documents, "no workspace document was modified");
+    }
+
+    #[test]
+    fn a_deferred_load_marks_indexes_dirty_without_writing() {
+        let root = tempfile::tempdir().expect("workspace dir");
+        let cache = tempfile::tempdir().expect("cache dir");
+        let plain = WorkspaceStore::at(root.path());
+        plain.load().unwrap();
+        let collection = plain.create_collection("Demo", 0).unwrap();
+        plain.create_request(&collection.id, "Ping").unwrap();
+
+        let store = WorkspaceStore::at_cached(root.path(), cache.path());
+        store.defer_index_writes();
+        let loaded = store.load().unwrap();
+
+        assert!(loaded.issues.is_empty());
+        assert_eq!(loaded.collections[0].requests.len(), 1);
+        let path = store.index_file(&collection.id).unwrap();
+        assert!(!path.exists(), "the deferred load wrote no cache file");
+        assert_eq!(store.dirty_index_slugs(), vec![collection.id.clone()]);
+
+        store.flush_indexes();
+
+        assert!(path.is_file(), "the queued snapshot is written on demand");
+        assert!(store.dirty_index_slugs().is_empty());
+        let index = store.read_index(&collection.id).unwrap();
+        assert_eq!(index.entries.len(), 1);
+        assert_eq!(index.collection_id, collection.id);
+    }
+
+    #[test]
+    fn a_failed_index_write_stays_dirty_for_retry() {
+        let (root, cache, store) = cached_store();
+        let _ = (root, cache);
+        store.load().unwrap();
+        let collection = store.create_collection("Demo", 0).unwrap();
+        let request = store.create_request(&collection.id, "Ping").unwrap();
+        store.load().unwrap();
+        let path = store.index_file(&collection.id).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        let mut renamed = request.clone();
+        renamed.name = "Renamed".to_owned();
+        store.save_request(&collection.id, &renamed).unwrap();
+        let entry = RequestEntry::Loaded(Box::new(renamed));
+        assert!(store.upsert_index_entry(&collection.id, &entry));
+        store.flush_indexes();
+
+        assert_eq!(
+            store.dirty_index_slugs(),
+            vec![collection.id.clone()],
+            "a failed cache write keeps the collection queued"
+        );
+
+        fs::remove_dir(&path).unwrap();
+        store.flush_indexes();
+
+        assert!(store.dirty_index_slugs().is_empty(), "the retry clears it");
+        let index = store.read_index(&collection.id).unwrap();
+        assert_eq!(index.entries[0].name, "Renamed");
+    }
+
+    #[test]
+    fn a_corrupt_index_is_rebuilt_by_the_next_load_without_a_storage_error() {
+        let (root, cache, store) = cached_store();
+        let _ = (root, cache);
+        store.load().unwrap();
+        let collection = store.create_collection("Demo", 0).unwrap();
+        let request = store.create_request(&collection.id, "Ping").unwrap();
+        store.load().unwrap();
+        let path = store.index_file(&collection.id).unwrap();
+        fs::write(&path, b"{not an index").unwrap();
+
+        let loaded = store.load().unwrap();
+
+        assert!(loaded.issues.is_empty(), "{:?}", loaded.issues);
+        assert_eq!(loaded.collections[0].requests[0].spec(), Some(&request));
+        let index = store.read_index(&collection.id).unwrap();
+        assert_eq!(index.entries.len(), 1);
+        assert_eq!(index.entries[0].id, request.id);
+    }
+
+    #[test]
+    fn a_renamed_collection_replaces_its_cached_index_on_flush() {
+        let (root, cache, store) = cached_store();
+        let _ = (root, cache);
+        store.load().unwrap();
+        let collection = store.create_collection("Demo", 0).unwrap();
+        store.create_request(&collection.id, "Ping").unwrap();
+        store.load().unwrap();
+        let old_path = store.index_file(&collection.id).unwrap();
+        let new_slug = "renamed-demo";
+
+        store.rename_index(&collection.id, new_slug);
+        store.flush_indexes();
+
+        assert!(!old_path.exists(), "the superseded cache file is removed");
+        let index = store.read_index(new_slug).unwrap();
+        assert_eq!(index.collection_id, new_slug);
+        assert_eq!(index.entries.len(), 1);
+        assert!(
+            store
+                .index_file(new_slug)
+                .is_some_and(|path| path.is_file())
+        );
     }
 
     #[test]

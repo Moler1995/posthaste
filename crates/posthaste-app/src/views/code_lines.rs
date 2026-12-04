@@ -7,8 +7,10 @@
 //! through a `uniform_list`, which measures one row, lays out only the rows
 //! near the viewport, and paints only what it laid out.
 
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use gpui::{
     AnyElement, App, Bounds, DispatchPhase, FocusHandle, Font, Hsla, InteractiveElement,
@@ -49,7 +51,7 @@ struct WordBreak {
 /// rows share one allocation and splitting never copies the body.
 #[derive(Clone)]
 pub(crate) struct CodeLines {
-    text: String,
+    text: Arc<String>,
     /// Characters allowed on one display row before it is split, in display
     /// cells rather than characters, so a wide cluster counts two. A view that
     /// wraps long lines sets a smaller budget than the response body, whose
@@ -72,6 +74,59 @@ pub(crate) struct CodeLines {
     /// Row the list measures for its content width. Display width is only
     /// estimated; the measured row supplies the real width.
     widest: usize,
+    /// Byte ranges of the physical (unwrapped) lines. Search scans these so a
+    /// query's count does not depend on how the text is wrapped.
+    physical_lines: Arc<Vec<Range<usize>>>,
+    /// Lazily built presentation data shared by every row paint.
+    cache: RefCell<RowCache>,
+    #[cfg(debug_assertions)]
+    row_views_built: Cell<usize>,
+    #[cfg(debug_assertions)]
+    row_tokenizations: Cell<usize>,
+    #[cfg(debug_assertions)]
+    gutter_measures: Cell<usize>,
+}
+
+/// Per-row paint data, built once and reused across repaints. Shared strings
+/// and selectors are handed out by cheap handle clones; selectors are keyed by
+/// the list id, so switching a row list to another id starts a fresh cache.
+#[derive(Clone, Default)]
+struct RowCache {
+    id: &'static str,
+    rows: Vec<Option<Arc<RowView>>>,
+    gutter: Option<GutterCache>,
+}
+
+#[derive(Clone)]
+struct GutterCache {
+    line_count: usize,
+    font: Font,
+    size: f32,
+    width: Pixels,
+}
+
+struct RowView {
+    selector: String,
+    gutter_selector: String,
+    code_selector: String,
+    number: SharedString,
+    text: SharedString,
+    /// Token kinds of the row. A mutex, not a `RefCell`, because the rows live
+    /// behind `Arc` and a background-built [`CodeLines`] must be `Send`; the
+    /// lock is uncontended because only the UI thread paints.
+    tokens: Mutex<TokenCache>,
+}
+
+/// Token kinds of one row, shared by the cache and the paint.
+type RowTokens = Arc<Vec<(Range<usize>, TokenKind)>>;
+
+/// Token kinds of a row. The kinds are computed once per row and row shape;
+/// theme colors are applied at paint time, so a theme change never retokenizes.
+#[derive(Clone, Default)]
+struct TokenCache {
+    syntax: bool,
+    computed: bool,
+    tokens: Option<RowTokens>,
 }
 
 impl CodeLines {
@@ -83,8 +138,15 @@ impl CodeLines {
     /// that soft-wraps passes the number of columns its box can show; the
     /// split is presentation only, so copying still yields the original text.
     pub(crate) fn new_wrapped(text: impl Into<String>, max_columns: usize) -> Self {
+        Self::from_shared_wrapped(Arc::new(text.into()), max_columns)
+    }
+
+    /// Builds the rows from text that callers already share. Background wrap
+    /// jobs pass the body without copying it.
+    pub(crate) fn from_shared_wrapped(text: Arc<String>, max_columns: usize) -> Self {
+        let physical_lines = Arc::new(physical_line_ranges(&text));
         let mut lines = Self {
-            text: text.into(),
+            text,
             max_columns: max_columns.max(1),
             rows: Vec::new(),
             lines: Vec::new(),
@@ -92,6 +154,14 @@ impl CodeLines {
             columns: Vec::new(),
             line_count: 1,
             widest: 0,
+            physical_lines,
+            cache: RefCell::new(RowCache::default()),
+            #[cfg(debug_assertions)]
+            row_views_built: Cell::new(0),
+            #[cfg(debug_assertions)]
+            row_tokenizations: Cell::new(0),
+            #[cfg(debug_assertions)]
+            gutter_measures: Cell::new(0),
         };
         lines.split_from(0, 1, true, ScanState::Outside);
         lines
@@ -106,7 +176,15 @@ impl CodeLines {
         if more.is_empty() {
             return;
         }
-        self.text.push_str(more);
+        let physical_start = self
+            .physical_lines
+            .last()
+            .map(|range| range.start)
+            .unwrap_or(0);
+        Arc::make_mut(&mut self.text).push_str(more);
+        let physical = Arc::make_mut(&mut self.physical_lines);
+        physical.pop();
+        physical_line_ranges_from(&self.text, physical_start, physical);
         // The last row is the open end of the text: more characters extend it,
         // and a line break closes it. Re-split from its start, keeping the
         // physical line it belongs to and whether it opens that line.
@@ -128,6 +206,7 @@ impl CodeLines {
         self.lines.truncate(last);
         self.states.truncate(last);
         self.columns.truncate(last);
+        self.cache.get_mut().rows.truncate(last);
         if self.widest >= self.rows.len() {
             self.recompute_widest();
         }
@@ -281,7 +360,9 @@ impl CodeLines {
         self.lines[index]
     }
 
-    /// Number of physical lines in the text.
+    /// Number of physical lines in the text. Test-only; the gutter reads the
+    /// field directly.
+    #[cfg(test)]
     pub(crate) fn line_count(&self) -> usize {
         self.line_count
     }
@@ -299,58 +380,187 @@ impl CodeLines {
     }
 
     /// JSON lexical state at the start of the display row at `index`, so a row
-    /// that continues a string can be colored as that string.
+    /// that continues a string can be colored as that string. Test-only; the
+    /// token cache reads the state directly.
+    #[cfg(test)]
     pub(crate) fn row_state(&self, index: usize) -> ScanState {
         self.states[index]
     }
 
     /// The text the rows were split from.
     pub(crate) fn text(&self) -> &str {
-        &self.text
+        self.text.as_str()
     }
 
-    fn row_text(&self, index: usize) -> SharedString {
-        // The body itself stays in one allocation; only the rows that are
-        // actually painted get an owned slice.
-        SharedString::from(self.text[self.rows[index].clone()].to_owned())
+    /// A handle to the text, so a background search or wrap job scans the body
+    /// without copying it.
+    pub(crate) fn shared_text(&self) -> Arc<String> {
+        self.text.clone()
     }
 
-    /// Every non-overlapping instance of `query`, matched without regard to
-    /// ASCII case and reported in row order. Stops after `limit` instances;
-    /// the flag reports that more exist. Counting instances rather than rows
-    /// keeps the total independent of how the text is split into display rows,
-    /// so Pretty and Raw report the same number for the same body. Instances
-    /// never cross a row boundary, which is also what the highlighter can
-    /// paint.
-    pub(crate) fn matching_instances(&self, query: &str, limit: usize) -> MatchInstances {
-        let mut matches = MatchInstances::default();
-        if query.is_empty() {
-            return matches;
+    /// Byte ranges of the physical lines, shared with background search jobs.
+    pub(crate) fn physical_line_ranges(&self) -> Arc<Vec<Range<usize>>> {
+        self.physical_lines.clone()
+    }
+
+    /// The display row holding `offset`, used to scroll a source-offset match
+    /// into view after wrapping or a mode switch.
+    pub(crate) fn row_for_offset(&self, offset: usize) -> Option<usize> {
+        if self.rows.is_empty() {
+            return None;
         }
-        for (index, range) in self.rows.iter().enumerate() {
-            let row = &self.text[range.clone()];
-            let mut cursor = 0;
-            while let Some(found) = find_ascii_ci(&row[cursor..], query) {
-                if matches.matches.len() == limit {
-                    matches.truncated = true;
-                    return matches;
-                }
-                let start = cursor + found;
-                matches.matches.push(MatchInstance { row: index, start });
-                cursor = start + query.len();
+        let index = self.rows.partition_point(|range| range.end <= offset);
+        Some(index.min(self.rows.len() - 1))
+    }
+
+    /// Width of the line-number gutter, cached until the line count or code
+    /// font changes. The digits are measured with the same display-width rule
+    /// as the rows, so the gutter and the text share one grid.
+    pub(crate) fn gutter_width(&self, window: &mut Window) -> Pixels {
+        let font = role_font(type_role::CODE);
+        let size = resolve_type_role(type_role::CODE).size();
+        let size = f32::from(size);
+        if let Some(cache) = self.cache.borrow().gutter.as_ref()
+            && cache.line_count == self.line_count
+            && cache.font == font
+            && cache.size == size
+        {
+            return cache.width;
+        }
+        #[cfg(debug_assertions)]
+        self.gutter_measures.set(self.gutter_measures.get() + 1);
+        let width = gutter_width(window, self.line_count);
+        self.cache.borrow_mut().gutter = Some(GutterCache {
+            line_count: self.line_count,
+            font,
+            size,
+            width,
+        });
+        width
+    }
+
+    /// Presentation data for one row. Selectors, the line-number text, and the
+    /// row text are built once and handed out as cheap handles.
+    fn row_view(&self, index: usize, id: &'static str) -> Arc<RowView> {
+        let mut cache = self.cache.borrow_mut();
+        if cache.id != id {
+            cache.id = id;
+            cache.rows.clear();
+        }
+        if cache.rows.len() < self.rows.len() {
+            cache.rows.resize(self.rows.len(), None);
+        }
+        if let Some(view) = &cache.rows[index] {
+            return view.clone();
+        }
+        #[cfg(debug_assertions)]
+        self.row_views_built.set(self.row_views_built.get() + 1);
+        let text = SharedString::from(self.text[self.rows[index].clone()].to_owned());
+        let view = Arc::new(RowView {
+            selector: format!("{id}-line-{index}"),
+            gutter_selector: format!("{id}-gutter-{index}"),
+            code_selector: format!("{id}-code-{index}"),
+            number: SharedString::from(
+                self.row_line(index)
+                    .map(|line| line.to_string())
+                    .unwrap_or_default(),
+            ),
+            text,
+            tokens: Mutex::new(TokenCache::default()),
+        });
+        cache.rows[index] = Some(view.clone());
+        view
+    }
+
+    /// Token kinds for a row, computed once per row shape and syntax flag. A
+    /// dense row past [`MAX_ROW_TOKENS`] reports no tokens and paints plain.
+    fn row_tokens(&self, index: usize, view: &RowView, syntax: bool) -> Option<RowTokens> {
+        let mut cache = view
+            .tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.computed && cache.syntax == syntax {
+            return cache.tokens.clone();
+        }
+        let tokens = if syntax {
+            let text = &self.text[self.rows[index].clone()];
+            let tokens = json_syntax::tokenize_from(text, self.states[index]);
+            if !tokens.is_empty() && tokens.len() <= MAX_ROW_TOKENS {
+                #[cfg(debug_assertions)]
+                self.row_tokenizations.set(self.row_tokenizations.get() + 1);
+                Some(Arc::new(tokens))
+            } else {
+                None
             }
-        }
-        matches
+        } else {
+            None
+        };
+        cache.syntax = syntax;
+        cache.computed = true;
+        cache.tokens = tokens.clone();
+        tokens
+    }
+
+    /// Base color segments of a row before search washes. The token kinds are
+    /// cached; only the mapping from kinds to theme colors happens here.
+    fn row_segments(
+        &self,
+        index: usize,
+        view: &RowView,
+        syntax: bool,
+        tones: RowTones,
+    ) -> Vec<(Range<usize>, Rgba)> {
+        let tokens = self.row_tokens(index, view, syntax);
+        base_segments(&view.text, tokens.as_deref().map(Vec::as_slice), tones)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_views_built(&self) -> usize {
+        self.row_views_built.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_tokenizations(&self) -> usize {
+        self.row_tokenizations.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gutter_measures(&self) -> usize {
+        self.gutter_measures.get()
     }
 }
 
-/// One occurrence of the search query inside a display row.
+/// Byte ranges of every physical line, including the empty line after a final
+/// newline.
+fn physical_line_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    physical_line_ranges_from(text, 0, &mut ranges);
+    ranges
+}
+
+/// Appends the physical line ranges that start at or after `start`. `ranges`
+/// must end at the line containing `start`, which is popped and rescanned.
+fn physical_line_ranges_from(text: &str, start: usize, ranges: &mut Vec<Range<usize>>) {
+    let mut line_start = start;
+    for (offset, ch) in text[start..].char_indices() {
+        if ch == '\n' {
+            let end = start + offset;
+            ranges.push(line_start..end);
+            line_start = end + 1;
+        }
+    }
+    ranges.push(line_start..text.len());
+}
+
+/// One occurrence of the search query in the body. The offset is relative to
+/// the unwrapped text, so it survives a change of wrap and can be mapped to
+/// whichever display rows show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MatchInstance {
-    /// Display row holding the occurrence.
-    pub row: usize,
-    /// Byte offset of the occurrence within that row's text.
-    pub start: usize,
+    /// Byte offset of the occurrence in the source text.
+    pub offset: usize,
+    /// Byte length of the occurrence.
+    pub len: usize,
 }
 
 /// Matching occurrences for a search, plus whether the cap hid some.
@@ -358,6 +568,40 @@ pub(crate) struct MatchInstance {
 pub(crate) struct MatchInstances {
     pub matches: Vec<MatchInstance>,
     pub truncated: bool,
+}
+
+/// Every non-overlapping instance of `query` in the source text, matched
+/// without regard to ASCII case and reported in byte order. Scans the
+/// unwrapped physical lines, so a match broken by a wrap break still counts
+/// once, and Pretty/Raw/Wrap report the same count for the same body. Stops
+/// after `limit` instances; the flag reports that more exist.
+pub(crate) fn scan_matches(
+    text: &str,
+    physical_lines: &[Range<usize>],
+    query: &str,
+    limit: usize,
+) -> MatchInstances {
+    let mut matches = MatchInstances::default();
+    if query.is_empty() {
+        return matches;
+    }
+    for range in physical_lines {
+        let line = &text[range.clone()];
+        let mut cursor = 0;
+        while let Some(found) = find_ascii_ci(&line[cursor..], query) {
+            if matches.matches.len() == limit {
+                matches.truncated = true;
+                return matches;
+            }
+            let start = cursor + found;
+            matches.matches.push(MatchInstance {
+                offset: range.start + start,
+                len: query.len(),
+            });
+            cursor = start + query.len();
+        }
+    }
+    matches
 }
 
 /// Byte index of `needle` in `haystack`, folding ASCII letters only. Other
@@ -379,11 +623,38 @@ pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
 /// Search state one code view uses to highlight its visible rows.
 #[derive(Clone)]
 pub(crate) struct CodeSearch {
-    pub query: Rc<str>,
-    /// The occurrence treated as current, so its wash differs from the other
-    /// occurrences of the same row.
-    pub current: Option<MatchInstance>,
+    /// Body-offset matches for the active source and query.
+    pub matches: Arc<Vec<MatchInstance>>,
+    /// Index of the occurrence treated as current, so its wash differs from
+    /// the other occurrences.
+    pub current: Option<usize>,
     pub accent: Rgba,
+}
+
+impl CodeSearch {
+    /// The parts of matches that fall inside one display row, in row-local
+    /// bytes. A match split by a wrap break contributes a piece to each row it
+    /// covers; `self.current` marks both pieces as current.
+    fn matches_in_row(&self, row: Range<usize>) -> Vec<(Range<usize>, bool)> {
+        let mut found = Vec::new();
+        let first = self
+            .matches
+            .partition_point(|instance| instance.offset + instance.len <= row.start);
+        for (index, instance) in self.matches.iter().enumerate().skip(first) {
+            if instance.offset >= row.end {
+                break;
+            }
+            let start = instance.offset.max(row.start);
+            let end = (instance.offset + instance.len).min(row.end);
+            if start < end {
+                found.push((
+                    start - row.start..end - row.start,
+                    Some(index) == self.current,
+                ));
+            }
+        }
+        found
+    }
 }
 
 /// Leading labels for a view whose rows form clickable blocks, keyed by display
@@ -397,15 +668,21 @@ pub(crate) struct RowLabels {
 }
 
 impl RowLabels {
-    pub(crate) fn new(labels: Vec<usize>) -> Self {
-        Self {
-            labels: Rc::new(labels),
-        }
+    /// Reuses a label list the caller already keeps, so a repeated row-label
+    /// lookup does not clone the whole vector.
+    pub(crate) fn from_shared(labels: Rc<Vec<usize>>) -> Self {
+        Self { labels }
     }
 
     /// Byte length of the label at the start of one display row.
     pub(crate) fn get(&self, row: usize) -> usize {
         self.labels.get(row).copied().unwrap_or(0)
+    }
+
+    /// The shared list, so a test can verify a repaint reuses the allocation.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> Rc<Vec<usize>> {
+        self.labels.clone()
     }
 }
 
@@ -532,7 +809,7 @@ pub(crate) fn code_view_with(
     let row_scroll = scroll.clone();
 
     let list = uniform_list(id, count, move |range, window, _cx| {
-        let gutter = gutter_width(window, lines.line_count());
+        let gutter = lines.gutter_width(window);
         let offset_x = row_scroll
             .0
             .try_borrow()
@@ -612,7 +889,7 @@ pub(crate) fn code_view_with(
                 }
                 // The gutter is pinned above the scrolling text, so a press in
                 // its strip must not select the bytes hidden beneath it.
-                let gutter = gutter_width(window, press_lines.line_count());
+                let gutter = press_lines.gutter_width(window);
                 if event.position.x - bounds.left() < gutter {
                     return;
                 }
@@ -638,7 +915,7 @@ pub(crate) fn code_view_with(
                     if !bounds.contains(&event.position) {
                         return;
                     }
-                    let gutter = gutter_width(window, right_press_lines.line_count());
+                    let gutter = right_press_lines.gutter_width(window);
                     if event.position.x - bounds.left() < gutter {
                         return;
                     }
@@ -697,7 +974,7 @@ pub(crate) fn offset_for_point(
     let index = ((y / row_height).floor() as usize).min(lines.rows.len() - 1);
     let range = lines.row_range(index);
     let row = &lines.text[range.clone()];
-    let gutter = gutter_width(window, lines.line_count());
+    let gutter = lines.gutter_width(window);
     // The gutter is pinned, so a pointer over it maps to the text hidden
     // beneath; clamp to the first column the scrolled text actually shows.
     let x = (position.x - bounds.left() - offset.x - gutter).max(-offset.x);
@@ -770,14 +1047,12 @@ fn row(
     ink: Rgba,
     window: &mut Window,
 ) -> AnyElement {
-    let selector = format!("{id}-line-{index}");
-    let gutter_selector = format!("{id}-gutter-{index}");
-    let code_selector = format!("{id}-code-{index}");
-    let number = lines
-        .row_line(index)
-        .map(|line| line.to_string())
-        .unwrap_or_default();
-    let text = lines.row_text(index);
+    let view = lines.row_view(index, id);
+    let selector = view.selector.clone();
+    let gutter_selector = view.gutter_selector.clone();
+    let code_selector = view.code_selector.clone();
+    let number = view.number.clone();
+    let text = view.text.clone();
 
     // The selected part of this row, in row-local bytes. The gutter is never
     // part of the wash, so a selected line does not look numbered.
@@ -857,17 +1132,15 @@ fn row(
         .text_color(tones.body)
         .whitespace_nowrap();
 
-    let current = search
-        .and_then(|search| search.current)
-        .filter(|current| current.row == index)
-        .map(|current| current.start);
-    let segments = base_segments(&text, lines.row_state(index), syntax, tones);
+    let matches = search
+        .map(|search| search.matches_in_row(lines.row_range(index)))
+        .unwrap_or_default();
+    let segments = lines.row_segments(index, &view, syntax, tones);
     let runs = composed_runs(
         &text,
         &segments,
-        search.map(|search| search.query.as_ref()),
+        &matches,
         search.map(|search| search.accent),
-        current,
         tones.body,
     );
     let code = match runs {
@@ -930,23 +1203,19 @@ struct RowTones {
 }
 
 /// Base color segments of a row before search washes are applied. A Pretty row
-/// is segmented by its JSON tokens, a labelled row by its label boundary, and
-/// every other row is one body segment.
+/// is segmented by its cached JSON token kinds, a labelled row by its label
+/// boundary, and every other row is one body segment.
 fn base_segments(
     text: &str,
-    state: ScanState,
-    syntax: bool,
+    tokens: Option<&[(Range<usize>, TokenKind)]>,
     tones: RowTones,
 ) -> Vec<(Range<usize>, Rgba)> {
-    if syntax {
-        let tokens = json_syntax::tokenize_from(text, state);
-        if !tokens.is_empty() && tokens.len() <= MAX_ROW_TOKENS {
-            return tokens
-                .into_iter()
-                .filter(|(range, _)| range.start < range.end)
-                .map(|(range, kind)| (range, token_color(kind)))
-                .collect();
-        }
+    if let Some(tokens) = tokens {
+        return tokens
+            .iter()
+            .filter(|(range, _)| range.start < range.end)
+            .map(|(range, kind)| (range.clone(), token_color(*kind)))
+            .collect();
     }
 
     let boundary = tones.label.min(text.len());
@@ -974,8 +1243,9 @@ fn token_color(kind: TokenKind) -> Rgba {
 
 /// Splits the row's base segments at every search-match boundary and adds the
 /// wash to the overlapping pieces, so a match over a token keeps the token's
-/// tone. Returns `None` when the row is one plain body run and has no match, so
-/// the common unpainted row stays one unstyled string.
+/// tone. `matches` are row-local ranges with a flag marking the current
+/// occurrence. Returns `None` when the row is one plain body run and has no
+/// match, so the common unpainted row stays one unstyled string.
 ///
 /// The runs carry [`code_font`] rather than the window's ambient style: they
 /// decide how `StyledText` lays the row out, and the selection wash and pointer
@@ -985,22 +1255,10 @@ fn token_color(kind: TokenKind) -> Rgba {
 fn composed_runs(
     text: &str,
     segments: &[(Range<usize>, Rgba)],
-    query: Option<&str>,
+    matches: &[(Range<usize>, bool)],
     accent: Option<Rgba>,
-    current: Option<usize>,
     body: Rgba,
 ) -> Option<Vec<TextRun>> {
-    let query = query.filter(|query| !query.is_empty());
-    let mut matches: Vec<Range<usize>> = Vec::new();
-    if let Some(query) = query {
-        let mut cursor = 0;
-        while let Some(found) = find_ascii_ci(&text[cursor..], query) {
-            let start = cursor + found;
-            matches.push(start..start + query.len());
-            cursor = start + query.len();
-        }
-    }
-
     let is_plain = segments.len() <= 1
         && segments.first().is_none_or(|(range, color)| {
             range.start == 0 && range.end == text.len() && *color == body
@@ -1014,7 +1272,7 @@ fn composed_runs(
         cuts.push(range.start);
         cuts.push(range.end);
     }
-    for found in &matches {
+    for (found, _) in matches {
         cuts.push(found.start);
         cuts.push(found.end);
     }
@@ -1038,9 +1296,9 @@ fn composed_runs(
             .unwrap_or(body);
         let background = matches
             .iter()
-            .find(|found| found.start <= start && found.end >= end)
-            .map(|found| {
-                if current == Some(found.start) {
+            .find(|(found, _)| found.start <= start && found.end >= end)
+            .map(|(_, current)| {
+                if *current {
                     Hsla::from(theme::accent::match_wash(accent))
                 } else {
                     Hsla::from(theme::status::warning_subtle())
@@ -1359,6 +1617,12 @@ mod tests {
         theme::accent::base()
     }
 
+    /// Scans the body the way the viewer's background search does.
+    fn scan(lines: &CodeLines, query: &str, limit: usize) -> MatchInstances {
+        let ranges = lines.physical_line_ranges();
+        scan_matches(lines.text(), ranges.as_slice(), query, limit)
+    }
+
     #[test]
     fn finds_ascii_matches_without_regard_to_case() {
         assert_eq!(find_ascii_ci("Hello World", "world"), Some(6));
@@ -1380,22 +1644,22 @@ mod tests {
     fn matching_instances_counts_every_hit_and_marks_a_capped_scan() {
         let lines = CodeLines::new("alpha\nbeta\nALPHA\nGamma");
         assert_eq!(
-            lines.matching_instances("alpha", 10).matches,
+            scan(&lines, "alpha", 10).matches,
             [
-                MatchInstance { row: 0, start: 0 },
-                MatchInstance { row: 2, start: 0 }
+                MatchInstance { offset: 0, len: 5 },
+                MatchInstance { offset: 11, len: 5 }
             ]
         );
 
         // Two hits on one row count twice, which keeps the total independent of
         // how the text was split into display rows.
-        assert_eq!(lines.matching_instances("a", 10).matches.len(), 7);
+        assert_eq!(scan(&lines, "a", 10).matches.len(), 7);
 
-        let capped = lines.matching_instances("a", 2);
+        let capped = scan(&lines, "a", 2);
         assert_eq!(capped.matches.len(), 2);
         assert!(capped.truncated);
 
-        assert_eq!(lines.matching_instances("", 10), MatchInstances::default());
+        assert_eq!(scan(&lines, "", 10), MatchInstances::default());
     }
 
     #[test]
@@ -1405,12 +1669,128 @@ mod tests {
         let lines = CodeLines::new(text);
         assert_eq!(lines.rows.len(), 2);
         assert_eq!(
-            lines.matching_instances("NEEDLE", 10).matches,
-            [MatchInstance { row: 1, start: 0 }]
+            scan(&lines, "NEEDLE", 10).matches,
+            [MatchInstance {
+                offset: MAX_DISPLAY_COLUMNS,
+                len: 6
+            }]
         );
-        // A match does not span the chunk boundary, so the highlighter can paint
-        // every reported instance inside its row.
-        assert!(lines.matching_instances("xneedle", 10).matches.is_empty());
+        // The match starts before the chunk boundary. Scanning physical lines
+        // reports it once even though the display split cuts it in two.
+        assert_eq!(
+            scan(&lines, "xneedle", 10).matches,
+            [MatchInstance {
+                offset: MAX_DISPLAY_COLUMNS - 1,
+                len: 7
+            }]
+        );
+    }
+
+    #[test]
+    fn match_counts_do_not_depend_on_wrapping() {
+        let text = "one two one\none\nONE";
+        let raw = CodeLines::new(text);
+        let wrapped = CodeLines::new_wrapped(text, 4);
+        assert_ne!(
+            raw.row_count(),
+            wrapped.row_count(),
+            "the views split differently"
+        );
+        for query in ["one", "o", "one two", "two one"] {
+            assert_eq!(
+                scan(&raw, query, 100).matches,
+                scan(&wrapped, query, 100).matches,
+                "query {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_match_split_by_a_wrap_break_washes_both_rows() {
+        let lines = CodeLines::new_wrapped("xneedle tail", 4);
+        let matches = scan(&lines, "xneedle", 10);
+        assert_eq!(matches.matches, [MatchInstance { offset: 0, len: 7 }]);
+        let search = CodeSearch {
+            matches: Arc::new(matches.matches),
+            current: Some(0),
+            accent: accent(),
+        };
+        // The occurrence starts on the first row and continues on the second;
+        // each row paints its own piece and both pieces count as current.
+        assert_eq!(
+            search.matches_in_row(lines.row_range(0)),
+            vec![(0..4, true)]
+        );
+        assert_eq!(
+            search.matches_in_row(lines.row_range(1)),
+            vec![(0..3, true)]
+        );
+        assert!(search.matches_in_row(lines.row_range(2)).is_empty());
+    }
+
+    #[test]
+    fn row_views_are_rebuilt_only_for_a_new_list_id_or_row_shape() {
+        let mut lines = CodeLines::new("alpha\nbeta");
+        let first = lines.row_view(0, "raw-body");
+        assert_eq!(lines.row_views_built(), 1);
+        let again = lines.row_view(0, "raw-body");
+        assert!(Arc::ptr_eq(&first, &again), "the cached view is reused");
+        assert_eq!(lines.row_views_built(), 1);
+        // A second list id owns its own selectors and gets its own cache.
+        let _ = lines.row_view(0, "pretty-body");
+        assert_eq!(lines.row_views_built(), 2);
+        // Appending truncates the open last row, so that row is rebuilt while
+        // the untouched row above it keeps its cached view.
+        lines.append("!");
+        let _ = lines.row_view(0, "pretty-body");
+        let _ = lines.row_view(1, "pretty-body");
+        assert_eq!(lines.row_views_built(), 3);
+    }
+
+    #[test]
+    fn token_kinds_are_computed_once_per_row_and_syntax() {
+        let lines = CodeLines::new(r#"{"name": "posthaste"}"#);
+        let view = lines.row_view(0, "pretty-body");
+        assert!(lines.row_tokens(0, &view, true).is_some());
+        assert_eq!(lines.row_tokenizations(), 1);
+        assert!(lines.row_tokens(0, &view, true).is_some());
+        assert_eq!(lines.row_tokenizations(), 1, "the cache serves the row");
+        // A Raw paint needs no kinds, and returning to Pretty reuses them.
+        assert!(lines.row_tokens(0, &view, false).is_none());
+        assert!(lines.row_tokens(0, &view, true).is_some());
+        assert_eq!(lines.row_tokenizations(), 1);
+        // Painting with different palette tones only re-maps kinds to colors.
+        let _ = lines.row_segments(0, &view, true, plain());
+        let _ = lines.row_segments(
+            0,
+            &view,
+            true,
+            RowTones {
+                label: 0,
+                label_color: theme::syntax::key(),
+                body: theme::text::secondary(),
+            },
+        );
+        assert_eq!(lines.row_tokenizations(), 1);
+    }
+
+    #[test]
+    fn row_for_offset_maps_a_source_byte_to_its_display_row() {
+        let lines = CodeLines::new_wrapped("abcdef", 2);
+        assert_eq!(
+            (0..=6)
+                .map(|offset| lines.row_for_offset(offset))
+                .collect::<Vec<_>>(),
+            [
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(2),
+                Some(2),
+                Some(2)
+            ]
+        );
     }
 
     /// The tones of a row that is drawn as one body of text.
@@ -1478,15 +1858,13 @@ mod tests {
     fn composed(
         text: &str,
         segments: &[(Range<usize>, Rgba)],
-        query: Option<&str>,
-        current: Option<usize>,
+        matches: &[(Range<usize>, bool)],
     ) -> Option<Vec<TextRun>> {
         composed_runs(
             text,
             segments,
-            query,
+            matches,
             Some(accent()),
-            current,
             theme::text::primary(),
         )
     }
@@ -1496,8 +1874,7 @@ mod tests {
         let runs = composed(
             "one two one",
             &[(0..11, theme::text::primary())],
-            Some("one"),
-            None,
+            &[(0..3, false), (8..11, false)],
         )
         .expect("row has matches");
         // The unmatched text between the two matches is one run.
@@ -1512,25 +1889,16 @@ mod tests {
 
     #[test]
     fn a_row_without_a_match_keeps_one_plain_run() {
-        assert!(
-            composed(
-                "nothing",
-                &[(0..7, theme::text::primary())],
-                Some("one"),
-                None
-            )
-            .is_none()
-        );
-        assert!(composed("nothing", &[(0..7, theme::text::primary())], Some(""), None).is_none());
+        assert!(composed("nothing", &[(0..7, theme::text::primary())], &[]).is_none());
     }
 
     #[test]
     fn only_the_current_occurrence_uses_the_accent_wash() {
         let segments = [(0..11, theme::text::primary())];
-        let ordinary =
-            composed("one two one", &segments, Some("one"), None).expect("row has matches");
-        let two =
-            composed("one two one", &segments, Some("one"), Some(8)).expect("row has matches");
+        let ordinary = composed("one two one", &segments, &[(0..3, false), (8..11, false)])
+            .expect("row has matches");
+        let two = composed("one two one", &segments, &[(0..3, false), (8..11, true)])
+            .expect("row has matches");
         // Both occurrences are washed, but only the current one wears the
         // accent: the other gets the quieter warning wash.
         assert_ne!(ordinary[0].background_color, two[2].background_color);
@@ -1545,7 +1913,7 @@ mod tests {
     fn a_washed_token_keeps_its_tone() {
         // "abc" is one token (key tone) and the rest is body tone.
         let segments = [(0..3, theme::json_key()), (3..7, theme::text::primary())];
-        let runs = composed("abc def", &segments, Some("bc"), None).expect("row has a match");
+        let runs = composed("abc def", &segments, &[(1..3, false)]).expect("row has a match");
         assert_eq!(
             runs.iter().map(|run| run.len).collect::<Vec<_>>(),
             [1, 2, 4]
@@ -1567,8 +1935,8 @@ mod tests {
             label_color: theme::syntax::key(),
             body: theme::text::secondary(),
         };
-        let segments = base_segments("ake payload", ScanState::Outside, false, tones);
-        let runs = composed("ake payload", &segments, Some("y"), None).expect("row has a match");
+        let segments = base_segments("ake payload", None, tones);
+        let runs = composed("ake payload", &segments, &[(6..7, false)]).expect("row has a match");
 
         // The label stops at the boundary even though the match comes later,
         // and the washed run keeps the body tone instead of flattening it.
@@ -1582,7 +1950,7 @@ mod tests {
         assert_eq!(runs[2].color, theme::text::secondary().into());
 
         // A match inside the label keeps the label tone.
-        let inside = composed("ake payload", &segments, Some("k"), None).expect("row has a match");
+        let inside = composed("ake payload", &segments, &[(1..2, false)]).expect("row has a match");
         assert_eq!(inside[0].color, theme::syntax::key().into());
         let washed = inside
             .iter()
@@ -1595,7 +1963,9 @@ mod tests {
     fn syntax_segments_continue_a_string_from_the_row_above() {
         // The row opens inside a string, so the continuation keeps the string
         // tone and the rest is tokenized normally.
-        let segments = base_segments("cd\", 1, \"x\"", ScanState::InString, true, plain());
+        let text = "cd\", 1, \"x\"";
+        let tokens = json_syntax::tokenize_from(text, ScanState::InString);
+        let segments = base_segments(text, Some(&tokens), plain());
         assert_eq!(segments[0].1, theme::json_string());
         assert_eq!(segments[0].0, 0..3);
         assert!(
@@ -1608,7 +1978,8 @@ mod tests {
     #[test]
     fn a_pretty_row_reports_the_token_tones_and_a_raw_row_stays_plain() {
         let text = r#"{"name": "posthaste", "count": 2, "ok": true}"#;
-        let colors: Vec<Rgba> = base_segments(text, ScanState::Outside, true, plain())
+        let tokens = json_syntax::tokenize(text);
+        let colors: Vec<Rgba> = base_segments(text, Some(&tokens), plain())
             .into_iter()
             .map(|(_, color)| color)
             .collect();
@@ -1620,7 +1991,7 @@ mod tests {
 
         // The same row in Raw is one body run, whatever its content parses to.
         assert_eq!(
-            base_segments(text, ScanState::Outside, false, plain()),
+            base_segments(text, None, plain()),
             vec![(0..text.len(), theme::text::primary())]
         );
     }
@@ -1630,8 +2001,9 @@ mod tests {
         // No search bar means no query and no accent; the row must still be
         // shaped as token runs rather than one plain string.
         let text = r#"{"name": "posthaste", "count": 2}"#;
-        let segments = base_segments(text, ScanState::Outside, true, plain());
-        let runs = composed_runs(text, &segments, None, None, None, theme::text::primary())
+        let tokens = json_syntax::tokenize(text);
+        let segments = base_segments(text, Some(&tokens), plain());
+        let runs = composed_runs(text, &segments, &[], None, theme::text::primary())
             .expect("a highlighted row still shapes runs");
         assert!(
             runs.iter().any(|run| run.color == theme::json_key().into()),
@@ -1651,12 +2023,12 @@ mod tests {
         // that fall back to the window's ambient style would lay the glyphs out
         // in another face, so the wash no longer covers the selected word.
         let text = r#"{"name": "posthaste", "count": 2}"#;
-        let segments = base_segments(text, ScanState::Outside, true, plain());
+        let tokens = json_syntax::tokenize(text);
+        let segments = base_segments(text, Some(&tokens), plain());
         let runs = composed_runs(
             text,
             &segments,
-            Some("posthaste"),
-            None,
+            &[(10..19, false)],
             None,
             theme::text::primary(),
         )
@@ -1667,7 +2039,10 @@ mod tests {
     #[test]
     fn a_dense_row_falls_back_to_one_plain_run() {
         let text = "1,".repeat(MAX_ROW_TOKENS);
-        let segments = base_segments(&text, ScanState::Outside, true, plain());
+        let lines = CodeLines::new(&text);
+        let view = lines.row_view(0, "pretty-body");
+        assert!(lines.row_tokens(0, &view, true).is_none());
+        let segments = lines.row_segments(0, &view, true, plain());
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].1, theme::text::primary());
     }

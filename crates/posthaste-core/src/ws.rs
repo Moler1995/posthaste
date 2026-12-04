@@ -19,7 +19,7 @@
 //!   end is reported as [`WsEvent::Failed`], including a connection that ends
 //!   without a close frame.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::{ClientRequestBuilder, IntoClientRequest as _};
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 use url::Url;
 
 use crate::cookies::{CookieJar, describe_response_cookies, has_manual_cookie_header};
@@ -251,6 +252,39 @@ pub fn check_outgoing_size(len: usize) -> Result<(), String> {
     }
 }
 
+/// The TLS configuration shared by every `wss` connection attempt.
+///
+/// The trust roots are loaded once per process: the platform store plus the
+/// bundled webpki roots, matching the default connector this replaced. A
+/// later change to the platform store is deliberately not picked up.
+fn tls_config() -> &'static Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        let native = rustls_native_certs::load_native_certs();
+        if !native.errors.is_empty() {
+            tracing::warn!(
+                errors = ?native.errors,
+                "some native root CA certificates could not be loaded"
+            );
+        }
+        let (added, ignored) = roots.add_parsable_certificates(native.certs);
+        tracing::debug!(added, ignored, "loaded native root CA certificates");
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    })
+}
+
+/// The connector for one attempt. Only the thin [`Connector`] is rebuilt; the
+/// configuration and its trust roots behind it are shared.
+fn tls_connector() -> Connector {
+    Connector::Rustls(tls_config().clone())
+}
+
 /// Opens `handshake` and runs the session until it ends.
 ///
 /// Only the opening handshake is bounded by `timeout`. Every step is reported
@@ -279,10 +313,17 @@ pub async fn run_session(
         }
     };
 
+    // A plain `ws://` URL keeps the unencrypted path; only `wss://` needs the
+    // shared rustls connector. Building the roots is part of the attempt, so
+    // the timeout still bounds the whole opening handshake.
+    let use_tls = handshake.url.scheme() == "wss";
     let connected = tokio::select! {
         biased;
         _ = &mut cancel => return,
-        result = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(request)) => result,
+        result = tokio::time::timeout(timeout, async move {
+            let connector = use_tls.then(tls_connector);
+            connect_async_tls_with_config(request, None, false, connector).await
+        }) => result,
     };
 
     let (socket, response) = match connected {

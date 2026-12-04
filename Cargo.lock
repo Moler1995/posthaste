@@ -4129,6 +4129,8 @@ dependencies = [
  "mime_guess",
  "percent-encoding",
  "reqwest",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
@@ -4138,6 +4140,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

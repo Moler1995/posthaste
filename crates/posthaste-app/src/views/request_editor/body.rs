@@ -15,6 +15,8 @@ pub(super) struct BodyView<'a> {
     pub(super) accent: Rgba,
     pub(super) input: &'a Entity<TextArea>,
     pub(super) error: Option<&'a str>,
+    pub(super) checking: bool,
+    pub(super) formatting: bool,
     pub(super) file: FileView<'a>,
     pub(super) generation: u64,
 }
@@ -26,6 +28,8 @@ impl<'a> BodyView<'a> {
             accent: theme::protocol_accent(editor.protocol, editor.method),
             input: &editor.body_input,
             error: editor.body_error(),
+            checking: editor.body_checking_json(),
+            formatting: editor.json_formatting,
             file: FileView {
                 path: &editor.file_path,
                 status: editor.file_status(),
@@ -142,6 +146,20 @@ impl RequestEditor {
                     .items_center()
                     .gap(space::S8)
                     .child(super::ui::segmented_control(false, accent).children(mode_segments))
+                    .children(view.formatting.then(|| {
+                        div()
+                            .debug_selector(|| "request-body-formatting".to_owned())
+                            .text_role(type_role::MICRO)
+                            .text_color(theme::text::tertiary())
+                            .child(i18n::t(Key::BodyFormattingJson))
+                    }))
+                    .children((view.checking && !view.formatting).then(|| {
+                        div()
+                            .debug_selector(|| "request-body-checking".to_owned())
+                            .text_role(type_role::MICRO)
+                            .text_color(theme::text::tertiary())
+                            .child(i18n::t(Key::BodyCheckingJson))
+                    }))
                     .child(div().flex_1())
                     .children(format_button),
             )
@@ -841,15 +859,26 @@ mod tests {
         cx.update(|_, app| assert_eq!(body.read(app).content(), "{\"a\":1,\"b\":[2,3]}"));
     }
 
+    /// One keystroke into a 1 MiB body hands the draft a shared handle: its
+    /// `apply_to` is the only owned copy, and a placeholder-free body is
+    /// validated without resolving the text.
     #[gpui::test]
-    async fn one_keystroke_copies_the_body_fewer_times_than_the_baseline(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    async fn one_keystroke_copies_the_body_once_into_the_draft(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
         let (editor, cx) = editor_view(cx);
         let body = cx.update(|_, app| editor.read(app).body_input());
         let large = "x".repeat(1024 * 1024);
+        let draft = Rc::new(RefCell::new(RequestSpec::new("Draft")));
         cx.update(|window, app| {
+            let draft = draft.clone();
             editor.update(app, |editor, cx| {
+                // Stand in for the app's draft: it owns the one copy every
+                // reported change takes.
+                editor.set_on_change(move |change, _, _| {
+                    change.apply_to(&mut draft.borrow_mut());
+                });
                 editor.url = "https://example.test".into();
                 editor.set_tab(RequestTab::Body, cx);
                 editor.set_body_mode(BodyMode::Text, window, cx);
@@ -863,13 +892,33 @@ mod tests {
         paint_twice(cx);
 
         crate::draft::take_body_bytes_copied();
+        let resolutions = cx.update(|_, app| editor.read(app).body_resolutions.get());
+        let validations = cx.update(|_, app| editor.read(app).body_validations.get());
         cx.simulate_input("y");
         let copied = crate::draft::take_body_bytes_copied();
-        let baseline = crate::draft::KEYSTROKE_COPY_BASELINE * large.len();
-        assert!(copied > 0, "the counter saw the keystroke");
+        let edited_len = large.len() + 1;
+        assert!(copied > 0, "the draft took the one owned copy");
         assert!(
-            copied <= baseline,
-            "one keystroke copied {copied} body bytes; the baseline is {baseline}"
+            copied <= edited_len,
+            "one keystroke copied {copied} body bytes; at most one full body \
+             ({edited_len}) may be copied into the draft"
+        );
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(
+                editor.body_resolutions.get(),
+                resolutions,
+                "a placeholder-free body must not be resolved"
+            );
+            assert!(
+                editor.body_validations.get() > validations,
+                "the keystroke still validated the body"
+            );
+        });
+        assert_eq!(
+            draft.borrow().body,
+            RequestBody::Text(format!("{large}y")),
+            "the draft took the text the editor shows"
         );
     }
 

@@ -14,7 +14,7 @@ use posthaste_core::model::{RequestId, ResponseRecord};
 use super::response_viewer::{ResponseViewer, StreamingMeta, format_bytes, format_bytes_exact};
 use super::shortcuts;
 use super::ui::{EmptyStateScale, empty_state};
-use crate::app::{AppState, ExecutionState, ShellState};
+use crate::app::{AppState, ExecutionState, HistoryEntryLoad, ShellState};
 use crate::assets;
 use crate::history::format_timestamp_ms;
 use crate::i18n::{self, Key, MessageKey};
@@ -321,6 +321,7 @@ pub fn render(
     shell: &ShellState,
     viewer: Entity<ResponseViewer>,
     history: Option<&HistoryEntry>,
+    history_load: HistoryEntryLoad,
     streaming: Option<&StreamingMeta>,
     has_previous: bool,
 ) -> impl IntoElement {
@@ -329,12 +330,21 @@ pub fn render(
     let roles = theme::accent_roles(accent);
     let header = response_header(&view, roles);
     let content: AnyElement = match view {
-        ResponseView::History { outcome, .. } => match outcome {
-            HistoryOutcomeView::Response { .. } | HistoryOutcomeView::Session { .. } => {
-                viewer.into_any_element()
-            }
-            HistoryOutcomeView::Failed { message } => failure_body(state.clone(), message, roles),
-            HistoryOutcomeView::Cancelled => cancelled_body(state.clone(), roles),
+        // The selected entry's metadata header is already above. Until its
+        // stored body arrives, the body area says so; it never shows a body
+        // belonging to another entry.
+        ResponseView::History { outcome, .. } => match history_load {
+            HistoryEntryLoad::Loading => history_loading_body(),
+            HistoryEntryLoad::Unavailable(message) => history_unavailable_body(message),
+            HistoryEntryLoad::Ready => match outcome {
+                HistoryOutcomeView::Response { .. } | HistoryOutcomeView::Session { .. } => {
+                    viewer.into_any_element()
+                }
+                HistoryOutcomeView::Failed { message } => {
+                    failure_body(state.clone(), message, roles)
+                }
+                HistoryOutcomeView::Cancelled => cancelled_body(state.clone(), roles),
+            },
         },
         // The header already says no response exists yet, so the body says it
         // once, centered. The command bar owns the Send button; the hints name
@@ -601,6 +611,41 @@ fn state_body(content: impl IntoElement) -> AnyElement {
         .px(layout::PANE_PADDING)
         .child(content)
         .into_any_element()
+}
+
+/// The low-key line that stands in for the body while a selected entry's
+/// stored response is read. The entry's metadata header stays above it.
+fn history_loading_body() -> AnyElement {
+    state_body(
+        div()
+            .debug_selector(|| "response-history-loading".to_owned())
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_role(type_role::META)
+            .text_color(theme::text::tertiary())
+            .child(i18n::t(Key::HistoryLoadingResponse))
+            .into_any_element(),
+    )
+}
+
+/// The body area when the selected entry's full record could not be read. The
+/// same message is raised through the history alert; this keeps the pane from
+/// going blank or showing another entry's body.
+fn history_unavailable_body(message: String) -> AnyElement {
+    state_body(
+        div()
+            .debug_selector(|| "response-history-unavailable".to_owned())
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_role(type_role::META)
+            .text_color(theme::status::danger())
+            .child(message)
+            .into_any_element(),
+    )
 }
 
 /// A ghost action that starts the draft exactly as the command bar's Send

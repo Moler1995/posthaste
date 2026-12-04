@@ -19,8 +19,7 @@ use url::form_urlencoded;
 use crate::cookies::CookieJar;
 use crate::http::{
     ComposedHeader, HTTP_SCHEMES, HeaderOrigin, WS_SCHEMES, body_length,
-    compose_canonical_lenient_inspected_with_schemes, resolve_upload_path, validate_header,
-    validate_json_body,
+    compose_lenient_display_with_schemes, resolve_upload_path, validate_header, validate_json_body,
 };
 use crate::model::{
     ApiKeyLocation, MultipartPart, RequestAuth, RequestBody, RequestProtocol, RequestSpec,
@@ -166,11 +165,10 @@ impl Inspection {
                 probe
             }
         };
-        let (canonical, composed, _notice) = compose_canonical_lenient_inspected_with_schemes(
-            &probe,
-            schemes,
-            assets_root.as_deref(),
-        );
+        // The inspector reads the URL and header rows only; this composition
+        // stops before cloning the draft's body into a canonical request.
+        let (display_target, composed, _notice) =
+            compose_lenient_display_with_schemes(&probe, schemes, assets_root.as_deref());
 
         let mut problems = Vec::new();
         if probe.url.trim().is_empty() {
@@ -209,13 +207,13 @@ impl Inspection {
             })
             .collect();
         let display_url = mask_private_placeholders(
-            &mask_query_credential(&canonical.url, &resolved.auth),
+            &mask_query_credential(&display_target, &resolved.auth),
             &private_vars,
         );
         let jar_role = if has_manual_cookie_header(&probe) {
             JarRole::Suppressed
         } else {
-            let names = jar.matching_names(&canonical.url);
+            let names = jar.matching_names(&display_target);
             if names.is_empty() {
                 JarRole::None
             } else {
