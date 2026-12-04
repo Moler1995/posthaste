@@ -207,9 +207,9 @@ pub enum RequestBody {
     Form(Vec<KeyValue>),
     /// A single file, sent as its raw bytes.
     ///
-    /// `path` is relative to the workspace root with forward slashes; documents
-    /// written before this variant may still hold an absolute path, which is
-    /// used as given. Only the path is stored, never the contents.
+    /// `path` is the file's absolute path when it lives outside the workspace,
+    /// or its path relative to the workspace root with forward slashes when it
+    /// lives inside it. Only the path is stored, never the contents.
     File {
         path: String,
     },

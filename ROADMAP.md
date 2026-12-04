@@ -2,7 +2,7 @@
 
 Status legend: ✅ done · 🚧 in progress · ⬜ planned · 💤 deferred
 
-Last updated: 2026-11-23
+Last updated: 2026-12-04
 
 ## Principles
 
@@ -52,7 +52,8 @@ Delivered so far:
 - An in-app title bar with workspace switching and recents, a settings dialog,
   dark/light/system themes, and an English/简体中文 interface.
 - Cross-platform CI, a tag-driven release workflow, contributor and issue
-  templates, a changelog, and an unsigned portable Windows build.
+  templates, a changelog, an unsigned portable Windows build, and a per-user
+  installer published next to it.
 - Runtime launch checks on Linux (Xvfb with a software Vulkan driver) and macOS
   in CI, font families resolved from what the host has installed, and a
   [platform status page](docs/platform-support.md) with a manual checklist.
@@ -74,7 +75,8 @@ Delivered so far:
 - [ ] Crash/error reporting that stays local (no telemetry).
 - [ ] Non-Windows release artifacts (Linux/macOS); Windows remains the only
       shipped platform.
-- [ ] An installer; the shipped artifact is the portable zip.
+- [x] A per-user Windows installer published next to the portable zip, with
+      silent install/uninstall verification in the release workflow.
 
 ## Backlog
 

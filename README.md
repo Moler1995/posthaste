@@ -93,14 +93,26 @@ the app writes under the platform cache directory by design.
 
 ## Download
 
-Prebuilt archives are attached to [GitHub Releases](https://github.com/Moler1995/posthaste/releases).
+Prebuilt downloads are attached to [GitHub Releases](https://github.com/Moler1995/posthaste/releases).
 No release has been published yet; until the first one, build from source below.
 
-The release archive is a portable Windows x86_64 zip containing
-`posthaste.exe`, `README.md`, `OFL.txt` (the bundled font's licence), and
-`SHA256SUMS`. It needs no installer. The
-executable is currently unsigned, so Windows SmartScreen may warn on first
-launch; see [Signing status](CONTRIBUTING.md#signing-status).
+Each release offers two Windows x86_64 downloads:
+
+- `posthaste-<version>-windows-x86_64-setup.exe` — a per-user installer. It
+  installs under `%LOCALAPPDATA%\Programs\Posthaste` without administrator
+  rights, creates a Start Menu shortcut and an Add/Remove Programs entry, and
+  upgrades in place. Running it with `/S` installs silently; the installed
+  `Uninstall.exe` with `/S` uninstalls silently and leaves workspaces and
+  machine-local data untouched.
+- `posthaste-<version>-windows-x86_64.zip` — the portable archive containing
+  `posthaste.exe`, `README.md`, `OFL.txt` (the bundled font's licence), and its
+  own `SHA256SUMS`. It needs no installer.
+
+The release also publishes a release-level `SHA256SUMS` listing both downloads;
+verify them with `sha256sum -c SHA256SUMS` in Git Bash or by comparing
+`Get-FileHash` output on PowerShell. The executable and the installer are
+currently unsigned, so Windows SmartScreen may warn on first launch or install;
+see [Signing status](CONTRIBUTING.md#signing-status).
 
 ## Build from source
 
@@ -116,8 +128,10 @@ cargo run -p posthaste-app
 ```
 
 The first build compiles several hundred crates and takes roughly 5–10 minutes.
-To build the distributable archive instead, run
-`pwsh scripts/build-dist.ps1`; see [Building a release](docs/release.md).
+To build the release artifacts instead, run `pwsh scripts/build-dist.ps1` for
+the portable archive and `pwsh scripts/build-installer.ps1` for the per-user
+installer; the installer build needs NSIS 3, and the release prerequisites are
+in [Building a release](docs/release.md).
 
 ## Documentation
 
@@ -126,7 +140,7 @@ To build the distributable archive instead, run
 | [User guide](docs/guide.md) | Workspaces, storage, preferences, imports, variables, cookies, WebSocket sessions, response viewer, history, layout |
 | [Contributing](CONTRIBUTING.md) | Prerequisites, commands, pull requests, required checks, release process, design tokens |
 | [Platform support](docs/platform-support.md) | Per-platform status, the automated launch check, and the manual verification checklist |
-| [Building a release](docs/release.md) | Portable archive, checksum verification, shader shim, icon regeneration |
+| [Building a release](docs/release.md) | Portable archive, per-user installer, checksum verification, shader shim, icon regeneration |
 | [Changelog](CHANGELOG.md) | Released and unreleased changes |
 | [Roadmap](ROADMAP.md) | Current state and planned work |
 | [Security policy](SECURITY.md) | Supported versions and private vulnerability reporting |
@@ -140,8 +154,8 @@ crates/
   posthaste-core/   # UI-free domain model, HTTP/WebSocket executor, storage
   posthaste-app/    # gpui views and the `posthaste` binary
 docs/               # user guide, platform status, release build, gpui checklist
-resources/          # brand assets, application icons, window glyphs
-scripts/            # release archive, icon packers, startup benchmark
+resources/          # brand assets, application icons, installer script, window glyphs
+scripts/            # release archive and installer, icon packers, startup benchmark
 tools/fxc-shim/     # shader compiler for builds without the Windows SDK
 ```
 

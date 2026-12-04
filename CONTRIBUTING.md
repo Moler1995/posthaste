@@ -52,6 +52,11 @@ rustup toolchain install 1.99.1-x86_64-pc-windows-gnu --profile minimal --compon
 cargo +1.99.1-x86_64-pc-windows-gnu build
 ```
 
+A release build also needs NSIS 3 for the per-user installer. Install it with
+`winget install NSIS.NSIS` (or `choco install nsis`); `scripts/build-installer.ps1`
+finds `makensis` on `PATH` or in the default `%ProgramFiles(x86)%\NSIS`
+installation.
+
 ### Linux
 
 gpui's Linux backend links against system libraries. CI installs these on
@@ -226,8 +231,9 @@ updates. An upgrade:
 
 Releases are driven by a version tag. `release.yml` verifies that the tag
 names the workspace package version, builds the portable archive with
-`scripts/build-dist.ps1`, and publishes a GitHub Release containing the zip and
-`SHA256SUMS`.
+`scripts/build-dist.ps1` and the per-user installer with
+`scripts/build-installer.ps1`, then publishes a GitHub Release containing the
+zip, the installer, and a release-level `SHA256SUMS` covering both downloads.
 
 To cut a release:
 
@@ -243,34 +249,43 @@ To cut a release:
    ```
 
 5. Watch the **Release** workflow. A matching tag publishes the release with
-   generated notes plus the archive and checksum; a mismatched tag fails
-   before building, and a failed build publishes nothing.
+   generated notes plus the archive, the installer, and the release checksum; a
+   mismatched tag fails before building, and a failed build publishes nothing.
+   The workflow also silently installs and uninstalls the built installer
+   before publishing, so a package that cannot complete that cycle fails the
+   release.
 6. Re-running the workflow for an existing release replaces its assets
    (`gh release upload --clobber`); it never creates a second release.
 
-To build and inspect the same archive locally (Windows, with MinGW on `PATH`):
+To build and inspect the same artifacts locally (Windows, with MinGW on `PATH`
+and NSIS installed):
 
 ```powershell
 pwsh scripts/build-dist.ps1
+pwsh scripts/build-installer.ps1
 ```
 
-This writes `dist/posthaste-<version>-windows-x86_64.zip` containing
-`posthaste.exe`, `README.md`, and `SHA256SUMS`, and leaves the same files in
-`target/dist-staging` for the release workflow to upload. Prerequisites,
-archive contents, checksum verification, the shader shim, and icon
+The first command writes `dist/posthaste-<version>-windows-x86_64.zip`
+containing `posthaste.exe`, `README.md`, `OFL.txt`, and the archive's
+`SHA256SUMS`, and leaves the same files in `target/dist-staging`. The second
+consumes that staging directory and writes
+`dist/posthaste-<version>-windows-x86_64-setup.exe` plus the release-level
+`dist/SHA256SUMS` listing the zip and the installer. Prerequisites, archive and
+installer contents, checksum verification, the shader shim, and icon
 regeneration are covered in [Building a release](docs/release.md).
 
 ### Signing status
 
-The distributed Windows executable is **unsigned**. Windows SmartScreen may
-warn on first launch, especially for a file downloaded from the browser; the
-project does not provide a way to bypass that warning.
+The distributed Windows executable and the installer are **unsigned**. Windows
+SmartScreen may warn on first launch or install, especially for a file
+downloaded from the browser; the project does not provide a way to bypass that
+warning.
 
 Signing would require an Authenticode code-signing certificate (OV or EV) from
 a public certificate authority, a `signtool` signing step with a timestamp
-server before the zip is created, and the certificate or its secret stored as a
-repository secret for the release workflow. That is not configured, and it is
-not part of the current scope.
+server before the zip and the installer are packaged, and the certificate or
+its secret stored as a repository secret for the release workflow. That is not
+configured, and it is not part of the current scope.
 
 ## Changelog
 

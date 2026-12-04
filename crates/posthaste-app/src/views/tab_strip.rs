@@ -7,11 +7,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, AppContext as _, Entity, FocusHandle, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, PathBuilder, Pixels, Render, Rgba, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Transformation, Window, canvas, div,
-    percentage, point, px, svg,
+    Animation, AnimationExt, AnyElement, AppContext as _, Bounds, Entity, FocusHandle,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder, Pixels, Point,
+    Render, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Transformation,
+    Window, canvas, div, percentage, point, px, svg,
 };
+use posthaste_core::model::{HttpMethod, RequestProtocol};
 
 use crate::app::{AppState, RequestSaveState, TabActivity, TabId, TabSaveAction, TabSummary};
 use crate::i18n::{self, Key, MessageKey};
@@ -39,6 +40,44 @@ pub(super) const SCROLL_STEP: Pixels = px(240.);
 const GLIDE_FRAME: Duration = Duration::from_millis(16);
 const GLIDE_FRAMES: u32 = 10;
 
+/// How often the drag auto-scroll advances, and how far. Sixteen pixels a
+/// frame is roughly a chip a second at 60 Hz: fast enough to reach the end of
+/// a long strip while held, slow enough to drop on a chip that passes by.
+const DRAG_SCROLL_FRAME: Duration = Duration::from_millis(16);
+pub(super) const DRAG_SCROLL_STEP: Pixels = px(16.);
+
+/// Display cells a drag ghost's title may use before it is cut short.
+const GHOST_TITLE_CELLS: usize = 28;
+
+/// The payload carried while a chip is dragged. The landing gap lives on
+/// `AppState`, not in the payload, because it changes on every drag move.
+#[derive(Clone, Copy)]
+pub(crate) struct TabDrag {
+    pub(crate) id: TabId,
+}
+
+/// The gap a pointer over a chip's bounds selects.
+///
+/// The leading half selects the gap before the chip; the trailing half selects
+/// the gap after it, named by `next` (the chip that follows in strip order), or
+/// the end of the strip when the chip is last. A pointer outside the bounds
+/// selects nothing: the gaps between chips keep the previous landing point.
+pub(crate) fn gap_for_pointer(
+    pointer: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    id: TabId,
+    next: Option<TabId>,
+) -> Option<Option<TabId>> {
+    if !bounds.contains(&pointer) {
+        return None;
+    }
+    if pointer.x < bounds.center().x {
+        Some(Some(id))
+    } else {
+        Some(next)
+    }
+}
+
 /// Renders the strip: every open tab in order, then the add control. The
 /// scroll handle is owned by the shell so its offset survives across frames.
 pub(crate) fn render(
@@ -50,12 +89,21 @@ pub(crate) fn render(
     glide: Rc<Cell<u64>>,
 ) -> impl IntoElement {
     let summaries = app.tab_summaries();
+    let count = summaries.len();
+    // The id of the chip after each one, in strip order: a trailing half names
+    // that chip's gap, and the last chip's trailing half names the strip's end.
+    let next_ids: Vec<Option<TabId>> = (0..count)
+        .map(|index| summaries.get(index + 1).map(|summary| summary.id))
+        .collect();
+    let drag = app.tab_drag();
     let hovered = app.hovered_tab();
     let menu = widgets.tab_menu();
     let menu_focus = widgets.tab_menu_focus.clone();
     // `max_offset` describes the previous frame's layout, which is all the
     // hint needs: it appears once the strip actually overflows.
     let overflowing = scroll.max_offset().width > px(0.);
+    let drag_state = state.clone();
+    let drag_scroll = scroll.clone();
     let scroller = div()
         .id("request-tab-strip-scroll")
         .debug_selector(|| "request-tab-strip-scroll".to_owned())
@@ -72,7 +120,20 @@ pub(crate) fn render(
         // leading inset gives up, and the last slot keeps its flare inside the
         // clip.
         .overflow_x_scroll()
-        .track_scroll(scroll);
+        .track_scroll(scroll)
+        // A held pointer at either end keeps advancing the strip while a chip
+        // is dragged; a mouse move only states where the pointer is, so the
+        // timer this starts carries the scroll between moves.
+        .on_drag_move::<TabDrag>(move |event, window, cx| {
+            track_drag_edge_scroll(
+                &drag_state,
+                &drag_scroll,
+                event.bounds,
+                event.event.position,
+                window,
+                cx,
+            );
+        });
     let scroller = if overflowing {
         scroller.tooltip(|_, cx| {
             cx.new(|_| TabTooltip {
@@ -99,17 +160,37 @@ pub(crate) fn render(
         .relative()
         .flex_shrink()
         .min_w(px(0.))
-        .child(scroller.children(summaries.into_iter().map(|summary| {
-            let menu_open = menu == Some(summary.id);
-            slot(chip(
-                state.clone(),
-                shell.clone(),
-                summary,
-                hovered,
-                menu_open,
-                menu_focus.clone(),
-            ))
-        })))
+        .child(
+            scroller.children(summaries.into_iter().zip(next_ids).enumerate().map(
+                |(index, (summary, next))| {
+                    let menu_open = menu == Some(summary.id);
+                    // The recorded gap names the chip to insert before, or the
+                    // end of the strip; the line sits on that slot's edge, so
+                    // it scrolls with the chip it belongs to.
+                    let gap = drag.and_then(|drag| {
+                        if drag.before == Some(summary.id) {
+                            Some(GapSide::Leading)
+                        } else if drag.before.is_none() && index + 1 == count {
+                            Some(GapSide::Trailing)
+                        } else {
+                            None
+                        }
+                    });
+                    slot(
+                        chip(
+                            state.clone(),
+                            shell.clone(),
+                            summary,
+                            hovered,
+                            menu_open,
+                            menu_focus.clone(),
+                            next,
+                        ),
+                        gap,
+                    )
+                },
+            )),
+        )
         .children((scrolled > px(0.)).then(|| {
             scroll_edge(
                 scroll,
@@ -358,6 +439,123 @@ fn glide_to(
         .detach();
 }
 
+/// Which of the viewport's edge zones the pointer is in, if any.
+///
+/// The zones are as wide as the fade arrows at either end. A pointer outside
+/// the viewport vertically belongs to no zone: the drag has left the strip even
+/// if it passes over another row.
+fn drag_edge_at(bounds: Bounds<Pixels>, pointer: Point<Pixels>) -> Option<Edge> {
+    if !bounds.contains(&pointer) {
+        return None;
+    }
+    let leading_end = bounds.origin.x + px(EDGE_WIDTH);
+    let trailing_start = bounds.origin.x + bounds.size.width - px(EDGE_WIDTH);
+    if pointer.x < leading_end {
+        Some(Edge::Leading)
+    } else if pointer.x >= trailing_start {
+        Some(Edge::Trailing)
+    } else {
+        None
+    }
+}
+
+/// Starts or stops the drag auto-scroll from the pointer's position.
+///
+/// The timer runs one edge at a time: repeated moves inside the same zone leave
+/// the running timer alone, a move to the other zone starts its replacement,
+/// and leaving the zones — or reaching the strip's end — cancels it. The timer
+/// advances the same handle the arrows and the active-chip tracking use.
+fn track_drag_edge_scroll(
+    state: &Entity<AppState>,
+    scroll: &ScrollHandle,
+    bounds: Bounds<Pixels>,
+    pointer: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let Some(edge) = drag_edge_at(bounds, pointer) else {
+        state.update(cx, |state, _| state.stop_tab_drag_scroll());
+        return;
+    };
+    let trailing = edge == Edge::Trailing;
+    let scrolled = px(0.) - scroll.offset().x;
+    let max_offset = scroll.max_offset().width;
+    let has_room = if trailing {
+        scrolled < max_offset
+    } else {
+        scrolled > px(0.)
+    };
+    if !has_room {
+        state.update(cx, |state, _| state.stop_tab_drag_scroll());
+        return;
+    }
+    let generation = state.update(cx, |state, _| state.begin_tab_drag_scroll(trailing));
+    let Some(generation) = generation else {
+        return;
+    };
+    let timer_state = state.clone();
+    let timer_scroll = scroll.clone();
+    window
+        .spawn(cx, async move |cx| {
+            loop {
+                cx.background_executor().timer(DRAG_SCROLL_FRAME).await;
+                let advanced = cx.update(|window, app| {
+                    let keep_going = timer_state.update(app, |state, _| {
+                        edge_scroll_step(state, &timer_scroll, generation, trailing)
+                    });
+                    if keep_going {
+                        window.refresh();
+                    }
+                    keep_going
+                });
+                if !matches!(advanced, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+}
+
+/// Advances the strip one auto-scroll frame toward `trailing`.
+///
+/// The timer's generation is checked first, so a drop, Escape, a pointer that
+/// left the edge, or a newer edge timer turns this frame into a no-op. Reaching
+/// either end — or two rounded offsets within a step of each other — stops the
+/// timer instead of spinning against the clamp.
+pub(super) fn edge_scroll_step(
+    state: &mut AppState,
+    scroll: &ScrollHandle,
+    generation: u64,
+    trailing: bool,
+) -> bool {
+    if !state.tab_drag_scroll_is_current(generation, trailing) {
+        return false;
+    }
+    let scrolled = px(0.) - scroll.offset().x;
+    let max_offset = scroll.max_offset().width;
+    let target = if trailing {
+        scrolled + DRAG_SCROLL_STEP
+    } else {
+        scrolled - DRAG_SCROLL_STEP
+    }
+    .clamp(px(0.), max_offset);
+    if target == scrolled {
+        state.finish_tab_drag_scroll(generation);
+        return false;
+    }
+    let y = scroll.offset().y;
+    scroll.set_offset(point(px(0.) - target, y));
+    true
+}
+
+/// Which side of a slot the insertion line is painted on: the gap before the
+/// chip (leading) or the gap after it (trailing).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GapSide {
+    Leading,
+    Trailing,
+}
+
 /// One chip's slot: half a tab gap of room on either side, clipped at those
 /// boundaries.
 ///
@@ -365,15 +563,32 @@ fn glide_to(
 /// narrower than two reaches. Clipping each slot at half the gap lets the feet
 /// meet at the gap's midpoint instead of painting over each other, which is how
 /// a browser draws the seam between two tabs without opening the row up.
-fn slot(chip: AnyElement) -> AnyElement {
+///
+/// The slot is also where the drag's insertion line is painted: inside the
+/// scroller, so it scrolls with the chips and stays in the gap it names.
+fn slot(chip: AnyElement, gap: Option<GapSide>) -> AnyElement {
     let half_gap = px(f32::from(layout::TAB_GAP) / 2.);
-    div()
+    let mut slot = div()
+        .relative()
         .flex_none()
         .overflow_hidden()
         .pl(half_gap)
         .pr(half_gap)
-        .child(chip)
-        .into_any_element()
+        .child(chip);
+    if let Some(gap) = gap {
+        let line = div()
+            .debug_selector(|| "request-tab-drop-indicator".to_owned())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(2.))
+            .bg(theme::accent::base());
+        slot = match gap {
+            GapSide::Leading => slot.child(line.left_0()),
+            GapSide::Trailing => slot.child(line.right_0()),
+        };
+    }
+    slot.into_any_element()
 }
 
 /// One tab chip.
@@ -388,6 +603,7 @@ fn chip(
     hovered: Option<TabId>,
     menu_open: bool,
     menu_focus: Option<FocusHandle>,
+    next: Option<TabId>,
 ) -> AnyElement {
     let selector = format!("request-tab-chip-{}", summary.id);
     let id = summary.id;
@@ -398,6 +614,14 @@ fn chip(
     let can_close_to_right = summary.can_close_to_right;
     let can_close_to_left = summary.can_close_to_left;
     let hover_state = state.clone();
+    let drag_state = state.clone();
+    let gap_state = state.clone();
+    let drop_state = state.clone();
+    let ghost = TabDragGhost {
+        title: summary.title.clone(),
+        method: summary.method,
+        protocol: summary.protocol,
+    };
     let right_click_shell = shell.clone();
     let menu_shell = shell.clone();
     let click_shell = shell.clone();
@@ -479,7 +703,12 @@ fn chip(
         // is muted on an inactive tab so it does not compete with the open
         // tab's accent line, which states the same color at full strength.
         .child(status_marker(&summary, active))
-        .child(div().flex_1().min_w(px(0.)).truncate().child(summary.title))
+        .child(super::ui::clipped_label(
+            div().flex_1().min_w(px(0.)).truncate(),
+            SharedString::from(format!("request-tab-title-{id}")),
+            summary.title.clone(),
+            type_role::META,
+        ))
         .child(close_control(close_shell, id))
         // The accent is a transparent overlay carrying only a top border, so it
         // follows the chip's rounded corners instead of poking past them the way a
@@ -524,6 +753,31 @@ fn chip(
                 state.update(cx, |state, cx| state.focus_active_editor(window, cx));
             });
         })
+        // A press that moves beyond the drag threshold starts the reorder and
+        // suppresses the click above, so one gesture is either a click or a
+        // drag. The ghost states the tab's title and method, but not its save
+        // state: a drag is about where the tab lands, not what it holds.
+        .on_drag(TabDrag { id }, move |drag, _, _, cx| {
+            drag_state.update(cx, |state, cx| state.begin_tab_drag(drag.id, cx));
+            cx.new(|_| ghost.clone())
+        })
+        // Every chip receives the move in the capture phase and checks the
+        // pointer against its own bounds, so the chip under the pointer names
+        // the gap. The gaps between chips select nothing and keep the last
+        // landing point.
+        .on_drag_move::<TabDrag>(move |event, _, cx| {
+            if let Some(before) = gap_for_pointer(event.event.position, event.bounds, id, next) {
+                gap_state.update(cx, |state, cx| state.set_tab_drag_gap(before, cx));
+            }
+        })
+        // gpui delivers the drop only to the hovered chip and clears the active
+        // drag first, so this always ends the transient state; the recorded gap
+        // decides whether the order actually changes.
+        .on_drop::<TabDrag>(move |drag, _, cx| {
+            drop_state.update(cx, |state, cx| {
+                state.finish_tab_drag(drag.id, cx);
+            });
+        })
         .children(menu_open.then(|| {
             tab_menu(
                 menu_shell,
@@ -536,6 +790,67 @@ fn chip(
             )
         }))
         .into_any_element()
+}
+
+/// What follows the pointer while a chip is dragged: the tab's title and method
+/// dot at the chip's compact height.
+///
+/// The title is captured when the drag starts, so the ghost keeps naming the
+/// tab the user grabbed even if the strip repaints around it.
+#[derive(Clone)]
+struct TabDragGhost {
+    title: String,
+    method: HttpMethod,
+    protocol: RequestProtocol,
+}
+
+impl Render for TabDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        // gpui 0.2.2's ellipsis can corrupt a multi-byte run, so the title is
+        // cut to display cells before the shaper sees it, the way the cells
+        // and table fields do.
+        let title = if super::text_width::display_width(&self.title) <= GHOST_TITLE_CELLS {
+            self.title.clone()
+        } else {
+            let mut title: String =
+                super::text_width::truncate_to_cells(&self.title, GHOST_TITLE_CELLS - 1).to_owned();
+            title.push('…');
+            title
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(layout::CONTROL_COMPACT)
+            .px(space::S6)
+            .rounded(radius::CONTROL)
+            .border_1()
+            .border_color(theme::border::default())
+            .bg(theme::surface::overlay())
+            .shadow(vec![gpui::BoxShadow {
+                color: theme::surface::floating_shadow().into(),
+                offset: point(px(0.), px(6.)),
+                blur_radius: px(16.),
+                spread_radius: px(0.),
+            }])
+            .text_role(type_role::META)
+            .text_color(theme::text::primary())
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(8.))
+                    .h(px(8.))
+                    .rounded_full()
+                    .bg(theme::protocol_accent(self.protocol, self.method)),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(title),
+            )
+    }
 }
 
 /// The chip's leading marker: the draft's method color, and a glyph that states

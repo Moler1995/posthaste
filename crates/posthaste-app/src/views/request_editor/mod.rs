@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, Render, Rgba, ScrollHandle, ScrollStrategy, SharedString,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, ExternalPaths,
+    FocusHandle, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, Rgba, ScrollHandle, ScrollStrategy, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, WeakEntity,
     Window, actions, div, point, px, svg,
 };
@@ -44,6 +44,7 @@ use super::scrollbar::{ScrollSource, Scrollbars, scroll_frame};
 use super::text_area::{Syntax, TextArea};
 use super::text_input::TextInput;
 use super::text_input::variable_assist::PlaceholderSpans;
+use super::ui::drop_highlight;
 use crate::draft::DraftChange;
 use crate::i18n::{self, Key, MessageKey, counted};
 use crate::metrics::{TypeRole, TypeStyle as _, layout, radius, space, type_role};
@@ -587,6 +588,47 @@ fn encoded_form_length(body: &RequestBody) -> Option<u64> {
         .and_then(|header| header.value.parse().ok())
 }
 
+/// Where a completed file drop lands.
+#[derive(Clone, Copy)]
+enum DropTarget {
+    /// The File body card, which accepts exactly one file.
+    Body,
+    /// A multipart file row, named by its id at drop time.
+    Multipart(u64),
+}
+
+/// Why a dropped batch could not be attached.
+enum DropImportError {
+    /// A path is a directory, not a regular file.
+    Folder,
+    /// The workspace could not record a file; carries the storage error's text.
+    Import(String),
+}
+
+/// Checks every dropped path is a regular file before recording any of them,
+/// then records them in order. A directory rejects the whole batch before the
+/// first file is recorded, so a drop never records only part of itself.
+fn import_dropped_files(
+    workspace: &WorkspaceStore,
+    paths: &[PathBuf],
+) -> Result<Vec<String>, DropImportError> {
+    for path in paths {
+        if let Ok(metadata) = std::fs::metadata(path)
+            && !metadata.is_file()
+        {
+            return Err(DropImportError::Folder);
+        }
+    }
+    paths
+        .iter()
+        .map(|path| {
+            workspace
+                .record_file(path)
+                .map_err(|error| DropImportError::Import(error.to_string()))
+        })
+        .collect()
+}
+
 /// Editable state for the request pane.
 pub struct RequestEditor {
     /// The selected request's method and protocol. The draft owns them; these
@@ -611,6 +653,9 @@ pub struct RequestEditor {
     /// Bumped when anything the body half reads changes: the body mode, text,
     /// form or multipart rows, file path, file facts, catalog, or a load.
     body_revision: u64,
+    /// Bumped when the draft is replaced, so a background outcome captured
+    /// under the previous draft is discarded instead of landing in this one.
+    draft_generation: u64,
     /// The URL half's last outcome, reused while `url_revision` holds.
     url_validation: Option<UrlValidation>,
     /// The body half's last outcome, reused while `body_revision` holds.
@@ -1034,6 +1079,7 @@ impl RequestEditor {
             generated: Vec::new(),
             url_revision: 0,
             body_revision: 0,
+            draft_generation: 0,
             url_validation: None,
             body_validation: None,
             json_check: None,
@@ -1123,9 +1169,9 @@ impl RequestEditor {
         editor
     }
 
-    /// Points the editor at the workspace upload paths resolve against and
-    /// picked files are imported into. Switching workspaces opens a new window,
-    /// so one editor never sees two stores.
+    /// Points the editor at the workspace recorded upload paths resolve against.
+    /// Switching workspaces opens a new window, so one editor never sees two
+    /// stores.
     pub fn set_workspace(&mut self, workspace: Option<WorkspaceStore>, cx: &mut Context<Self>) {
         self.workspace = workspace;
         // The draft may have loaded before the store was known, so a relative
@@ -1540,6 +1586,7 @@ impl RequestEditor {
         // The previous draft's outcomes say nothing about this one.
         self.url_revision = self.url_revision.wrapping_add(1);
         self.body_revision = self.body_revision.wrapping_add(1);
+        self.draft_generation = self.draft_generation.wrapping_add(1);
         let mut spec = spec.clone();
         spec.normalize_query();
         let spec = &spec;
@@ -2305,8 +2352,8 @@ impl RequestEditor {
         cx.notify();
     }
 
-    /// The File mode's **Choose…** action: import the picked file into the
-    /// workspace's `files/` directory and record the relative path it returns.
+    /// The File mode's **Choose…** action: record the picked file's path and
+    /// make it the File body.
     pub fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The test platform has no open-file dialog. Tests call `import_upload`
         // with a concrete source path instead.
@@ -2336,19 +2383,18 @@ impl RequestEditor {
         .detach();
     }
 
-    /// Imports `source` into the workspace and makes the stored copy the File
-    /// body. A failed import is only a muted notice; Send reports the missing
-    /// file, so no red error appears here.
+    /// Records `source` as the File body. A failed import is only a muted
+    /// notice; Send reports the missing file, so no red error appears here.
     pub fn import_upload(&mut self, source: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.clone() else {
             self.file_notice = Some(i18n::t(Key::EditorMissingFile).to_owned());
             cx.notify();
             return;
         };
-        match workspace.import_file(source) {
-            Ok(relative) => {
+        match workspace.record_file(source) {
+            Ok(recorded) => {
                 self.file_notice = None;
-                self.set_file_body(relative, window, cx);
+                self.set_file_body(recorded, window, cx);
             }
             Err(error) => {
                 self.file_notice = Some(i18n::msg(MessageKey::ImportFailed, &[&error]));
@@ -2357,9 +2403,9 @@ impl RequestEditor {
         }
     }
 
-    /// Records `relative` as the File body and switches the mode to File.
-    pub fn set_file_body(&mut self, relative: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.file_path = relative;
+    /// Records `path` as the File body and switches the mode to File.
+    pub fn set_file_body(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_path = path;
         self.body_mode = BodyMode::File;
         self.body_input
             .update(cx, |input, cx| input.set_syntax(Syntax::Plain, cx));
@@ -2396,8 +2442,8 @@ impl RequestEditor {
         .detach();
     }
 
-    /// Imports `source` and points a multipart file row's value cell at the
-    /// stored relative path.
+    /// Records `source` and points a multipart file row's value cell at the
+    /// recorded path.
     pub fn import_row_file(
         &mut self,
         id: u64,
@@ -2410,14 +2456,143 @@ impl RequestEditor {
             cx.notify();
             return;
         };
-        match workspace.import_file(source) {
-            Ok(relative) => {
+        match workspace.record_file(source) {
+            Ok(recorded) => {
                 self.file_notice = None;
-                self.set_row_value(RowKind::Multipart, id, relative, window, cx);
+                self.set_row_value(RowKind::Multipart, id, recorded, window, cx);
             }
             Err(error) => {
                 self.file_notice = Some(i18n::msg(MessageKey::ImportFailed, &[&error]));
                 cx.notify();
+            }
+        }
+    }
+
+    /// Handles files dropped on the File body card. The body takes exactly one
+    /// file, so a zero- or multi-file drop is refused before anything is
+    /// recorded; the one file is recorded off the UI thread.
+    pub fn drop_files_on_body(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.len() != 1 {
+            self.file_notice = Some(i18n::t(Key::EditorDropOneFile).to_owned());
+            cx.notify();
+            return;
+        }
+        self.spawn_drop_import(DropTarget::Body, paths, window, cx);
+    }
+
+    /// Handles files dropped on a multipart file row. Every path becomes a file
+    /// part, in drop order, with the first replacing the row's own value.
+    pub fn drop_files_on_multipart(
+        &mut self,
+        row_id: u64,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        self.spawn_drop_import(DropTarget::Multipart(row_id), paths, window, cx);
+    }
+
+    /// Records the dropped paths off the UI thread, then applies the result only
+    /// if the draft is still the one it started in.
+    fn spawn_drop_import(
+        &mut self,
+        target: DropTarget,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.clone() else {
+            self.file_notice = Some(i18n::t(Key::EditorMissingFile).to_owned());
+            cx.notify();
+            return;
+        };
+        let generation = self.draft_generation;
+        let paths = paths.to_vec();
+        cx.spawn_in(window, async move |this, cx| {
+            let imported = cx
+                .background_spawn(async move { import_dropped_files(&workspace, &paths) })
+                .await;
+            let _ = this.update_in(cx, |editor, window, cx| {
+                editor.apply_file_drop(target, generation, imported, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Applies a completed drop. A result from a draft that has since been
+    /// replaced is discarded, as is one whose multipart target row is gone.
+    fn apply_file_drop(
+        &mut self,
+        target: DropTarget,
+        generation: u64,
+        result: Result<Vec<String>, DropImportError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.draft_generation {
+            return;
+        }
+        let imported = match result {
+            Ok(imported) => imported,
+            Err(error) => {
+                self.file_notice = Some(match error {
+                    DropImportError::Folder => i18n::t(Key::EditorDropFolderRefused).to_owned(),
+                    DropImportError::Import(error) => {
+                        i18n::msg(MessageKey::ImportFailed, &[&error])
+                    }
+                });
+                cx.notify();
+                return;
+            }
+        };
+        match target {
+            DropTarget::Body => {
+                let Some(recorded) = imported.into_iter().next() else {
+                    return;
+                };
+                self.file_notice = None;
+                self.set_file_body(recorded, window, cx);
+            }
+            DropTarget::Multipart(row_id) => {
+                self.apply_multipart_drop(row_id, imported, window, cx);
+            }
+        }
+    }
+
+    /// Writes a dropped batch to its multipart row: the first file takes the
+    /// row's value, and each remaining file becomes a new file row directly
+    /// after the rows already applied. A deleted or retargeted row discards the
+    /// whole batch.
+    fn apply_multipart_drop(
+        &mut self,
+        row_id: u64,
+        imported: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .multipart_rows
+            .iter()
+            .position(|row| row.id == row_id && row.file)
+        else {
+            return;
+        };
+        self.file_notice = None;
+        for (offset, recorded) in imported.into_iter().enumerate() {
+            if offset == 0 {
+                self.set_row_value(RowKind::Multipart, row_id, recorded, window, cx);
+            } else {
+                let mut row = self.make_row(RowKind::Multipart, String::new(), recorded, true, cx);
+                row.file = true;
+                self.splice_row_at(RowKind::Multipart, index + offset, row, window, cx);
             }
         }
     }
@@ -2457,9 +2632,9 @@ impl RequestEditor {
     }
 
     /// Splices a prepared row into `kind` at `index`, projects the Query URL,
-    /// refreshes validation, reports the rows, and puts the caret in the new
-    /// key cell. Adding and duplicating share this so the two cannot drift.
-    fn insert_row_at(
+    /// refreshes validation, and reports the rows. A drop uses this so it can
+    /// append rows without moving the caret.
+    fn splice_row_at(
         &mut self,
         kind: RowKind,
         index: usize,
@@ -2476,6 +2651,23 @@ impl RequestEditor {
         }
         self.refresh_rows_validation(kind);
         self.emit_rows(kind, window, cx);
+        id
+    }
+
+    /// Splices a prepared row into `kind` at `index`, reports it, and puts the
+    /// caret in the new key cell. Adding and duplicating share this so the two
+    /// cannot drift.
+    fn insert_row_at(
+        &mut self,
+        kind: RowKind,
+        index: usize,
+        row: Row,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = row.id;
+        let index = index.min(self.rows(kind).len());
+        self.splice_row_at(kind, index, row, window, cx);
         // A new row is always followed by naming it, so the caret lands in the
         // new key cell instead of leaving the empty row behind the keyboard.
         // For a long table this also scrolls the row into view before focus.
@@ -4841,6 +5033,26 @@ mod tests {
             );
             assert_eq!(body.read(app).missing_spans(), editor.body_spans.missing);
         });
+    }
+
+    /// A replacement draft must not accept an outcome started under the old
+    /// one; the generation advances on every load.
+    #[gpui::test]
+    async fn loading_a_draft_advances_the_generation(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        let before = cx.update(|_, app| editor.read(app).draft_generation);
+        let mut spec = RequestSpec::new("Loaded");
+        spec.url = "https://example.test".to_owned();
+        cx.update(|_, app| editor.update(app, |editor, cx| editor.load(&spec, cx)));
+        let after = cx.update(|_, app| editor.read(app).draft_generation);
+        assert_eq!(after, before.wrapping_add(1), "a load replaces the draft");
+
+        cx.update(|_, app| editor.update(app, |editor, cx| editor.load(&spec, cx)));
+        assert_eq!(
+            cx.update(|_, app| editor.read(app).draft_generation),
+            after.wrapping_add(1),
+            "every load advances the generation again"
+        );
     }
 
     /// A quiet load indexes the body it installs: the stored spans describe

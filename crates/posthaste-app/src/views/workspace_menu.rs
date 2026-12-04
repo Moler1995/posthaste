@@ -87,7 +87,7 @@ pub(crate) fn render(
                 }
             }
         })
-        .child(
+        .child(super::ui::clipped_label(
             div()
                 .max_w(px(NAME_MAX_WIDTH))
                 .overflow_hidden()
@@ -96,9 +96,11 @@ pub(crate) fn render(
                 .text_color(theme::text::secondary())
                 .group_hover("workspace-control", |style| {
                     style.text_color(theme::text::primary())
-                })
-                .child(name),
-        )
+                }),
+            "workspace-control-name",
+            name,
+            type_role::META,
+        ))
         .child(
             svg()
                 .path(assets::CHEVRON_DOWN)
@@ -265,16 +267,18 @@ fn recent_row(shell: WeakEntity<AppShell>, index: usize, path: PathBuf, open: bo
                         .bg(theme::accent::base())
                 })),
         )
-        .child(
+        .child(super::ui::clipped_label(
             div()
                 .min_w(px(0.))
                 .w_full()
                 .overflow_hidden()
                 .text_ellipsis()
                 .text_role(type_role::MICRO)
-                .text_color(theme::text::tertiary())
-                .child(full),
-        )
+                .text_color(theme::text::tertiary()),
+            SharedString::from(format!("workspace-recent-path-{index}")),
+            full,
+            type_role::MICRO,
+        ))
         // Shift opens the workspace beside this one without asking; a plain
         // click asks where it should open, as the menu's own actions do.
         .on_click(move |event, window, cx| {

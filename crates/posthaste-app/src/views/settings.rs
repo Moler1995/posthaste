@@ -14,7 +14,7 @@ use crate::i18n::{self, Key, Lang};
 use crate::metrics::{TypeStyle as _, layout, space, type_role};
 use crate::theme;
 
-use super::scrollbar::{ScrollSource, Scrollbars, scroll_frame};
+use super::scrollbar::{SCROLLBAR_THICKNESS, ScrollSource, Scrollbars, scroll_frame};
 use super::text_input::TextInput;
 use super::ui;
 
@@ -69,6 +69,10 @@ pub(crate) fn settings_modal(
                 .flex()
                 .flex_col()
                 .gap(layout::SECTION_GAP)
+                // The bar floats over the content's trailing edge; without a
+                // reserved gutter the segmented controls and number units run
+                // underneath it.
+                .pr(SCROLLBAR_THICKNESS + space::S8)
                 .overflow_y_scroll()
                 .track_scroll(app.settings_scroll())
                 .child(appearance_section(section_state.clone(), &preferences))

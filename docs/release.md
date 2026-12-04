@@ -1,11 +1,12 @@
 # Building a release
 
 Releases are published automatically: pushing a `v*` tag that matches the
-workspace package version builds the portable Windows x86_64 zip and creates a
-GitHub Release containing the archive and `SHA256SUMS`. The tag steps are in
+workspace package version builds the portable Windows x86_64 zip and the
+per-user installer, and creates a GitHub Release containing both artifacts and
+a release-level `SHA256SUMS`. The tag steps are in
 [Releasing](../CONTRIBUTING.md#releasing).
 
-This page covers the same archive built locally, its contents, checksum
+This page covers the same artifacts built locally, their contents, checksum
 verification, the unsigned-binary status, and regenerating the icon.
 
 ## Prerequisites
@@ -20,6 +21,16 @@ verification, the unsigned-binary status, and regenerating the icon.
   ```powershell
   $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
   ```
+
+- NSIS 3 for the installer, with `makensis` on `PATH` or in the default
+  `%ProgramFiles(x86)%\NSIS` installation:
+
+  ```powershell
+  winget install NSIS.NSIS
+  ```
+
+  `choco install nsis` works too. The release workflow installs NSIS with
+  Chocolatey when the runner does not already provide `makensis`.
 
 ## Build the archive
 
@@ -47,8 +58,53 @@ OFL.txt
 SHA256SUMS
 ```
 
-`SHA256SUMS` lists every file except itself, one per line, in the standard
-`<lowercase-sha256>  <name>` form.
+The archive's `SHA256SUMS` lists `posthaste.exe` and `OFL.txt`, one per line,
+in the standard `<lowercase-sha256>  <name>` form. It is an archive member, not
+the release-level checksum described below.
+
+## Build the installer
+
+The installer is compiled from the staging directory that `build-dist.ps1`
+leaves at `target/dist-staging`, so build the archive first. From the
+repository root:
+
+```powershell
+pwsh scripts/build-dist.ps1
+pwsh scripts/build-installer.ps1
+```
+
+`build-installer.ps1`:
+
+1. resolves `makensis` from `PATH`, then `%ProgramFiles(x86)%\NSIS`;
+2. reads the package version from `Cargo.toml` via `cargo metadata`;
+3. copies the project `LICENSE` into `target/dist-staging` and compiles
+   `resources/installer/posthaste.nsi` with that version and
+   `resources/icons/posthaste.ico`;
+4. writes `dist/posthaste-<version>-windows-x86_64-setup.exe` and the
+   release-level `dist/SHA256SUMS`.
+
+The installer is a per-user installation: it requests no administrator rights
+and puts `posthaste.exe`, `README.md`, `LICENSE`, `OFL.txt`, and
+`Uninstall.exe` under `%LOCALAPPDATA%\Programs\Posthaste`. It creates a Start
+Menu shortcut and one Add/Remove Programs entry named **Posthaste** showing the
+package version and application icon. Running a newer installer over an
+existing installation replaces the files and updates that entry in place, so
+only one `Posthaste` entry remains.
+
+```powershell
+.\posthaste-<version>-windows-x86_64-setup.exe /S
+& "$env:LOCALAPPDATA\Programs\Posthaste\Uninstall.exe" /S
+```
+
+The first command installs silently and the second uninstalls silently. If
+`posthaste.exe` is running, the installer reports that it must be closed and
+does not modify the installation; the silent flow exits non-zero instead.
+Uninstalling removes the installed files, the Start Menu shortcut, and the
+Add/Remove Programs entry. It does not touch the workspace under
+`%APPDATA%\Posthaste`, machine-local secrets, the cookie jar, preferences,
+history, or cache data, so reinstalling finds them unchanged.
+
+The installer is unsigned; see [Unsigned binaries](#unsigned-binaries).
 
 ## Shader compilation without the Windows SDK
 
@@ -62,8 +118,10 @@ to use it instead.
 
 ## Verify the download
 
-Extract the zip into an empty folder, then check the executable against
-`SHA256SUMS` with Git Bash:
+Download the portable zip, the installer, and the release-level `SHA256SUMS`
+into one folder. That file lists both downloads; it is not the same file as the
+`SHA256SUMS` inside the zip, which covers the extracted archive members. With
+Git Bash:
 
 ```bash
 sha256sum -c SHA256SUMS
@@ -73,28 +131,38 @@ On PowerShell, compare the values manually:
 
 ```powershell
 Get-Content .\SHA256SUMS
-Get-FileHash .\posthaste.exe -Algorithm SHA256
+Get-FileHash .\posthaste-<version>-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash .\posthaste-<version>-windows-x86_64-setup.exe -Algorithm SHA256
 ```
 
-Run `posthaste.exe` from that folder. It needs only Windows system DLLs and does
-not write a workspace next to the executable; the workspace lives under
+Check the archive's own checksum after extracting it:
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+Either extract the zip and run `posthaste.exe` from that folder, or run the
+installer. The executable needs only Windows system DLLs and does not write a
+workspace next to itself; the workspace lives under
 `%APPDATA%\Posthaste\workspace` unless `POSTHASTE_WORKSPACE` is set.
 
-## Unsigned binary
+## Unsigned binaries
 
-The executable is not code-signed. Windows SmartScreen may warn on first
-launch, especially after downloading the zip, and the project provides no way
-to bypass that warning. Signing would need an Authenticode code-signing
-certificate from a public certificate authority, a `signtool` step with a
-timestamp server before the zip is created, and the certificate stored as a
-release secret. None of that is configured; see
+The executable and the installer are not code-signed. Windows SmartScreen may
+warn on first launch or install, especially after downloading a file from the
+browser, and the project provides no way to bypass that warning. Signing would
+need an Authenticode code-signing certificate from a public certificate
+authority, a `signtool` step with a timestamp server before the zip and the
+installer are packaged, and the certificate stored as a release secret. None of
+that is configured; see
 [Signing status](../CONTRIBUTING.md#signing-status).
 
 ## Regenerate the icon
 
 `resources/icons/posthaste.ico` is committed, so building does not require
-Python. To repack it after a change to the brand ladder, install Pillow and run
-the packer:
+Python. The installer uses the same icon for its executable, the Start Menu
+shortcut, and the Add/Remove Programs entry. To repack it after a change to the
+brand ladder, install Pillow and run the packer:
 
 ```powershell
 python -m pip install pillow

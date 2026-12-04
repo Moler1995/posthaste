@@ -5,8 +5,8 @@ use std::cell::Cell;
 use async_channel::{Receiver, Sender, TrySendError};
 use bytes::Bytes;
 use gpui::{
-    AppContext as _, Context, Entity, FocusHandle, Pixels, Point, Rgba, ScrollHandle, Task,
-    WeakEntity, Window, point, px,
+    AppContext as _, Bounds, Context, CursorStyle, Entity, FocusHandle, Pixels, Point, Rgba,
+    ScrollHandle, Task, UniformListScrollHandle, WeakEntity, Window, point, px,
 };
 use posthaste_core::cookies::{CookieJar, CookieWrite, has_manual_cookie_header};
 use posthaste_core::error::PosthasteError;
@@ -64,11 +64,12 @@ use crate::persistence::{Document, DocumentPayload, FlushOutcome, Persistence, W
 use crate::shell_widgets::{SavePickerCreateEdit, SavePickerCreateKind, ShellWidgets};
 use crate::theme::{self, Mode};
 use crate::views::AppShell;
-use crate::views::navigation::NavigationModel;
+use crate::views::navigation::{NavigationModel, SidebarItem, SidebarRows};
 use crate::views::request_editor::RequestEditor;
 use crate::views::response_pane::preview_stored_body;
 use crate::views::response_viewer::{ResponsePresentation, ResponseViewer};
 use crate::views::script_preview::JarCookieNote;
+use crate::views::sidebar;
 use crate::views::text_area::TextArea;
 use crate::views::text_input::TextInput;
 use crate::views::tree::Reveal;
@@ -667,6 +668,90 @@ pub struct TabSummary {
     pub can_close_to_left: bool,
 }
 
+/// The transient state of a tab drag.
+///
+/// The landing gap is the id of the chip the dragged tab would be inserted
+/// before, or `None` for the end of the strip. An id rather than an index keeps
+/// the gap valid after the dragged tab is removed from the order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TabDragState {
+    pub(crate) id: TabId,
+    pub(crate) before: Option<TabId>,
+}
+
+/// The payload carried while a sidebar request or folder is dragged. The
+/// collection is named separately from the target's slug so the pair can be
+/// checked for agreement at the drop, and the target is the same value the
+/// **Move to…** picker uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SidebarDrag {
+    pub(crate) collection: String,
+    pub(crate) target: MoveTarget,
+}
+
+/// The transient state of a sidebar drag: which flat tree row is under the
+/// pointer and whether the dragged item may land there. `row` is `None` while
+/// the pointer is outside the tree or over no row, which paints no target and
+/// leaves the cursor neutral.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SidebarDragState {
+    pub(crate) row: Option<usize>,
+    pub(crate) valid: bool,
+}
+
+/// The tree bounds and pointer position seen at the last drag move. The
+/// auto-scroll timer remaps the row under a stationary pointer from them, and
+/// the drop maps the release position.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SidebarDragPointer {
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) pointer: Point<Pixels>,
+}
+
+/// What one drag move found under the pointer. The caller uses the whole value
+/// to drive the cursor and the two drag timers; only the row and validity are
+/// stored for painting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SidebarDragObservation {
+    pub(crate) row: Option<usize>,
+    pub(crate) valid: bool,
+    /// A collapsed folder the pointer has stayed over, which starts the dwell
+    /// timer.
+    pub(crate) dwell: Option<SidebarDragDwell>,
+    /// The viewport edge the pointer is in, which starts or keeps the
+    /// auto-scroll timer.
+    pub(crate) edge: Option<SidebarDragEdge>,
+}
+
+impl SidebarDragObservation {
+    /// The cursor an active drag shows: forbidden over a row that rejects the
+    /// item, neutral elsewhere, including outside the tree.
+    pub(crate) fn cursor_style(&self) -> CursorStyle {
+        if self.row.is_some() && !self.valid {
+            CursorStyle::OperationNotAllowed
+        } else {
+            CursorStyle::Arrow
+        }
+    }
+}
+
+/// A collapsed folder row under the drag pointer, named with the row it sits at
+/// so a timer started for it goes stale when either the row or the folder
+/// changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SidebarDragDwell {
+    pub(crate) row: usize,
+    pub(crate) slug: String,
+    pub(crate) id: FolderId,
+}
+
+/// Which end of the tree viewport the drag auto-scroll moves toward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SidebarDragEdge {
+    Leading,
+    Trailing,
+}
+
 impl RequestTab {
     /// Clears the pending-save flag and returns the draft to write. The draft
     /// is read and cloned here, at write time; the keystroke path only sets the
@@ -966,6 +1051,27 @@ fn import_notice(outcome: &ImportOutcome) -> TransferNotice {
     TransferNotice {
         failed: false,
         lines,
+    }
+}
+
+/// Why a dropped document did not become bytes to import.
+enum DropImportError {
+    /// The dropped path names a directory, not a regular file.
+    Directory,
+    /// The file could not be read; carries the reader's error.
+    Read(std::io::Error),
+}
+
+/// Checks a dropped path is a regular file, then reads it.
+///
+/// The stat and the read both need the file system, so the drop handler runs
+/// this on the background executor. A path whose metadata cannot be read falls
+/// through to the read, so its error reaches the existing import-failure
+/// notice.
+fn read_dropped_file(path: &Path) -> Result<Vec<u8>, DropImportError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => Err(DropImportError::Directory),
+        _ => std::fs::read(path).map_err(DropImportError::Read),
     }
 }
 
@@ -2063,6 +2169,41 @@ pub struct AppState {
     /// The chip the pointer is over, if any. Only that chip's close control
     /// reacts to clicks, so a concealed control cannot close its tab.
     hovered_tab: Option<TabId>,
+    /// The tab being dragged and the gap it would land in, while a chip drag
+    /// is active.
+    tab_drag: Option<TabDragState>,
+    /// Whether `tab_drag` belongs to a drag gpui actually started. The strip's
+    /// stale-drag sweep only clears a state it saw a live drag for, so a test
+    /// can inject a drag without a real mouse gesture.
+    tab_drag_live: bool,
+    /// Generation of the drag auto-scroll timer. A bump cancels the timer
+    /// waiting on the previous value.
+    tab_drag_scroll_generation: u64,
+    /// Which end of the strip the drag auto-scroll is moving toward, while its
+    /// timer is running.
+    tab_drag_scroll_trailing: Option<bool>,
+    /// The row under a sidebar drag pointer and whether the dragged item may
+    /// land there. `None` when no sidebar drag is in progress.
+    sidebar_drag: Option<SidebarDragState>,
+    /// Whether `sidebar_drag` belongs to a drag gpui actually started. The
+    /// shell's stale-drag sweep only clears a state it saw a live drag for, so
+    /// a test can inject a drag without a real mouse gesture.
+    sidebar_drag_live: bool,
+    /// The tree bounds and pointer position last seen during a sidebar drag.
+    /// The auto-scroll timer remaps the row under a stationary pointer, and a
+    /// drop maps its release position from them.
+    sidebar_drag_pointer: Option<SidebarDragPointer>,
+    /// Generation of the collapsed-folder dwell timer. A bump cancels the
+    /// timer waiting on the previous value.
+    sidebar_drag_dwell_generation: u64,
+    /// The row and folder the dwell timer is counting down for, while it runs.
+    sidebar_drag_dwell_key: Option<SidebarDragDwell>,
+    /// Generation of the sidebar drag auto-scroll timer. A bump cancels the
+    /// timer waiting on the previous value.
+    sidebar_drag_scroll_generation: u64,
+    /// Which end of the tree the drag auto-scroll is moving toward, while its
+    /// timer is running.
+    sidebar_drag_scroll_edge: Option<SidebarDragEdge>,
     /// Set while a chosen import file is being read and materialized, so the
     /// header control ignores further clicks.
     importing: bool,
@@ -2539,6 +2680,17 @@ impl AppState {
             save_picker_destination: None,
             save_picker_error: None,
             hovered_tab: None,
+            tab_drag: None,
+            tab_drag_live: false,
+            tab_drag_scroll_generation: 0,
+            tab_drag_scroll_trailing: None,
+            sidebar_drag: None,
+            sidebar_drag_live: false,
+            sidebar_drag_pointer: None,
+            sidebar_drag_dwell_generation: 0,
+            sidebar_drag_dwell_key: None,
+            sidebar_drag_scroll_generation: 0,
+            sidebar_drag_scroll_edge: None,
             importing: false,
             curl_import_target: None,
             curl_import_target_menu_open: false,
@@ -3103,6 +3255,30 @@ impl AppState {
         }
     }
 
+    /// Hands `directory` to the system file manager and reports a launcher
+    /// failure in the workspace notice. `failure` supplies the sentence; it
+    /// takes the directory and the launcher's error. The caller owns dismissing
+    /// whatever menu chose the directory.
+    fn open_folder_in_file_manager(
+        &mut self,
+        directory: &Path,
+        failure: MessageKey,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = (self.open_directory)(directory) {
+            self.set_workspace_notice(i18n::msg(failure, &[&directory.display(), &error]), cx);
+        }
+    }
+
+    /// Opens the open workspace's root directory without closing any menu, for
+    /// callers that dismissed their own first.
+    pub(crate) fn open_workspace_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.workspace_root().map(Path::to_path_buf) else {
+            return;
+        };
+        self.open_folder_in_file_manager(&root, MessageKey::WorkspaceFolderOpenFailed, cx);
+    }
+
     /// Shows the open workspace's directory in the system file manager.
     ///
     /// A launcher that cannot start is reported in the sidebar notice; the
@@ -3110,18 +3286,62 @@ impl AppState {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn show_workspace_folder(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
         self.close_workspace_menu(cx, widgets);
-        let Some(root) = self.workspace_root().map(Path::to_path_buf) else {
-            return;
+        self.open_workspace_folder(cx);
+    }
+
+    /// Shows a collection's directory (`collections/<slug>/`) in the system
+    /// file manager.
+    ///
+    /// The row menu that chose it is dismissed first. Nothing is changed when
+    /// no workspace store is loaded, when the directory no longer exists, or
+    /// when the launcher cannot start; the last two are reported in the sidebar
+    /// notice.
+    pub(crate) fn show_collection_folder(
+        &mut self,
+        slug: &str,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        widgets.dismiss_row_menu();
+        let resolution = match self.workspace.store.as_ref() {
+            Some(store) => store.collection_dir(slug),
+            None => {
+                cx.notify();
+                return;
+            }
         };
-        if let Err(error) = (self.open_directory)(&root) {
+        let directory = match resolution {
+            Ok(directory) => directory,
+            Err(error) => {
+                // A slug that is not one safe path component cannot name a
+                // directory; report it under the collection's relative path.
+                self.set_workspace_notice(
+                    i18n::msg(
+                        MessageKey::CollectionFolderOpenFailed,
+                        &[&format!("collections/{slug}"), &error],
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
+        if !directory.is_dir() {
+            // explorer.exe can report success after opening an unrelated
+            // location, so a deleted directory is caught before it launches.
+            let reason = std::fs::metadata(&directory)
+                .err()
+                .unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound));
             self.set_workspace_notice(
                 i18n::msg(
-                    MessageKey::WorkspaceFolderOpenFailed,
-                    &[&root.display(), &error],
+                    MessageKey::CollectionFolderOpenFailed,
+                    &[&directory.display(), &reason],
                 ),
                 cx,
             );
+            return;
         }
+        self.open_folder_in_file_manager(&directory, MessageKey::CollectionFolderOpenFailed, cx);
+        cx.notify();
     }
 
     /// Opens the platform directory picker and asks where the chosen workspace
@@ -4328,6 +4548,10 @@ impl AppState {
     /// Records a sidebar query and clears a reveal that the query no longer
     /// matches. The field owns the filter; the tree rebuilds on the next paint.
     pub(crate) fn set_sidebar_filter(&mut self, text: String, cx: &mut Context<Self>) {
+        // The visible tree changes under any drag in progress, and a filtered
+        // row starts no drag, so a filter change ends the drag's transient
+        // state and timers.
+        self.reset_sidebar_drag();
         self.sidebar_filter_lower = text.trim().to_lowercase();
         self.sidebar_filter = text;
         self.reveal = None;
@@ -4621,7 +4845,32 @@ impl AppState {
             cx.notify();
             return false;
         }
-        let moved = match &target {
+        let moved = self.apply_move(&target, &destination, cx);
+        if moved {
+            close_picker(widgets);
+        }
+        moved
+    }
+
+    /// Moves `target` to `destination` and applies the bookkeeping shared by
+    /// the picker and a sidebar drop: expand the destination and its ancestors,
+    /// point open tabs at the new collection, reveal the moved row, and
+    /// schedule the session write. Returns `false` for a missing item, an
+    /// invalid destination, or a move to the current parent; nothing changes
+    /// in those cases.
+    fn apply_move(
+        &mut self,
+        target: &MoveTarget,
+        destination: &MoveDestination,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(current_parent) = self.move_target_parent(target) else {
+            return false;
+        };
+        if target.slug() == destination.slug && current_parent == destination.folder {
+            return false;
+        }
+        let moved = match target {
             MoveTarget::Request { slug, id } => {
                 self.workspace
                     .move_request_to(slug, *id, &destination.slug, destination.folder)
@@ -4640,12 +4889,11 @@ impl AppState {
         if let Some(folder) = destination.folder {
             self.expand_folder_chain(&slug, folder);
         }
-        self.move_open_tabs(&target, &slug);
-        self.reveal = Some(match &target {
+        self.move_open_tabs(target, &slug);
+        self.reveal = Some(match target {
             MoveTarget::Request { id, .. } => Reveal::request(slug.clone(), *id),
             MoveTarget::Folder { id, .. } => Reveal::folder(slug.clone(), *id),
         });
-        close_picker(widgets);
         self.schedule_session_write(cx);
         cx.notify();
         true
@@ -5227,6 +5475,85 @@ impl AppState {
             .ok();
         })
         .detach();
+    }
+
+    /// Imports one collection document dropped from the operating system.
+    ///
+    /// The sidebar body and the welcome panel call this from their drop
+    /// listeners. The checks that need no I/O run first: a workspace must be
+    /// loaded, no import may already be in flight, and a drop must carry
+    /// exactly one file. The directory check needs a stat, so it runs beside
+    /// the read on the background executor. Success and read failures go
+    /// through [`Self::apply_import`], so a drop recognizes, imports, and
+    /// reports exactly as **Import from file…** does.
+    pub fn drop_import_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if self.workspace_root().is_none() {
+            // The import entry is unavailable without a workspace; the drop
+            // reports the same reason the import path itself would.
+            self.show_import_drop_refusal(
+                i18n::msg(
+                    MessageKey::ImportFailed,
+                    &[&i18n::t(Key::WorkspaceUnavailable)],
+                ),
+                cx,
+            );
+            return;
+        }
+        if self.importing {
+            // Only one import runs at a time. The running import keeps its
+            // flag and completes as if the drop had not happened.
+            self.show_import_drop_refusal(i18n::t(Key::ImportDropOneFile).to_owned(), cx);
+            return;
+        }
+        if paths.len() != 1 {
+            self.show_import_drop_refusal(i18n::t(Key::ImportDropOneFile).to_owned(), cx);
+            return;
+        }
+
+        let path = paths[0].clone();
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        self.importing = true;
+        cx.notify();
+        // The stat and the read stay off the UI thread; only the
+        // materialization touches workspace state.
+        cx.spawn(async move |this, cx| {
+            let read_path = path.clone();
+            let bytes = cx
+                .background_executor()
+                .spawn(async move { read_dropped_file(&read_path) })
+                .await;
+            this.update(cx, |state, cx| match bytes {
+                Ok(bytes) => {
+                    state.apply_import(file_name, Ok(bytes), cx);
+                }
+                Err(DropImportError::Directory) => {
+                    state.importing = false;
+                    let message = i18n::t(Key::ImportDropFolderRefused).to_owned();
+                    state.show_import_drop_refusal(message, cx);
+                }
+                Err(DropImportError::Read(error)) => {
+                    state.apply_import(file_name, Err(error), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows a dropped file's refusal without touching the workspace or an
+    /// import already in flight.
+    fn show_import_drop_refusal(&mut self, message: String, cx: &mut Context<Self>) {
+        self.set_transfer_notice(
+            TransferNotice {
+                lines: vec![message],
+                failed: true,
+            },
+            cx,
+        );
     }
 
     /// Reads, parses, and materializes `path` without the platform dialog.
@@ -6066,6 +6393,503 @@ impl AppState {
             self.hovered_tab = None;
             cx.notify();
         }
+    }
+
+    /// The tab drag in progress, if any: the dragged id and the gap it would
+    /// land in.
+    pub(crate) fn tab_drag(&self) -> Option<TabDragState> {
+        self.tab_drag
+    }
+
+    /// Whether the drag in [`AppState::tab_drag`] was started by gpui, rather
+    /// than injected by a test. Only a live drag can vanish behind the state's
+    /// back, so only a live drag may be swept away.
+    pub(crate) fn tab_drag_is_live(&self) -> bool {
+        self.tab_drag_live
+    }
+
+    /// Starts the transient state for dragging `id`'s chip.
+    ///
+    /// The initial gap is the tab's current position, so a drag released
+    /// without crossing another chip changes nothing. gpui assigns its active
+    /// drag only after the drag constructor returns, so a deferred check marks
+    /// the state live once the drag actually exists.
+    pub(crate) fn begin_tab_drag(&mut self, id: TabId, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let before = self.tabs.get(index + 1).map(|tab| tab.id);
+        self.stop_tab_drag_scroll();
+        self.tab_drag = Some(TabDragState { id, before });
+        self.tab_drag_live = false;
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |state, cx| {
+                if state.tab_drag.map(|drag| drag.id) != Some(id) || !cx.has_active_drag() {
+                    return;
+                }
+                if !state.tab_drag_live {
+                    state.tab_drag_live = true;
+                    cx.notify();
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    /// Records the gap the drag would land in. Notifies only on a change, so a
+    /// pointer that stays over one half of a chip does not repaint.
+    pub(crate) fn set_tab_drag_gap(&mut self, before: Option<TabId>, cx: &mut Context<Self>) {
+        let Some(drag) = self.tab_drag.as_mut() else {
+            return;
+        };
+        if drag.before != before {
+            drag.before = before;
+            cx.notify();
+        }
+    }
+
+    /// Clears the drag state and its auto-scroll timer without moving a tab.
+    /// Returns whether a drag was in progress.
+    pub(crate) fn cancel_tab_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        self.stop_tab_drag_scroll();
+        self.tab_drag_live = false;
+        let had_drag = self.tab_drag.take().is_some();
+        if had_drag {
+            cx.notify();
+        }
+        had_drag
+    }
+
+    /// Ends the drag of `id` and lands it in the recorded gap. Returns whether
+    /// the order changed; a drop that matches the current position only clears
+    /// the drag state.
+    pub(crate) fn finish_tab_drag(&mut self, id: TabId, cx: &mut Context<Self>) -> bool {
+        self.stop_tab_drag_scroll();
+        self.tab_drag_live = false;
+        let Some(drag) = self.tab_drag.take() else {
+            return false;
+        };
+        let moved = drag.id == id && self.move_tab_before(drag.id, drag.before, cx);
+        cx.notify();
+        moved
+    }
+
+    /// Moves tab `id` into the gap before `before`, or to the end when `before`
+    /// is `None`. Unknown ids and a gap that already matches the tab's position
+    /// are no-ops. The active tab is found again by id, because every index
+    /// from the removal on shifts.
+    pub(crate) fn move_tab_before(
+        &mut self,
+        id: TabId,
+        before: Option<TabId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if before == Some(id) {
+            return false;
+        }
+        let Some(from) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        let to = match before {
+            Some(before) => match self.tabs.iter().position(|tab| tab.id == before) {
+                Some(index) => index - usize::from(index > from),
+                None => return false,
+            },
+            None => self.tabs.len() - 1,
+        };
+        if to == from {
+            return false;
+        }
+        let active_id = self.tabs[self.active].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == active_id)
+            .unwrap_or(0);
+        self.schedule_session_write(cx);
+        cx.notify();
+        true
+    }
+
+    /// Asks for the drag auto-scroll timer for one strip edge. Returns the
+    /// generation the caller's timer must present on every frame, or `None`
+    /// when the timer for that edge is already running.
+    pub(crate) fn begin_tab_drag_scroll(&mut self, trailing: bool) -> Option<u64> {
+        if self.tab_drag.is_none() || self.tab_drag_scroll_trailing == Some(trailing) {
+            return None;
+        }
+        self.tab_drag_scroll_generation = self.tab_drag_scroll_generation.wrapping_add(1);
+        self.tab_drag_scroll_trailing = Some(trailing);
+        Some(self.tab_drag_scroll_generation)
+    }
+
+    /// Whether `generation` is still the running auto-scroll timer for
+    /// `trailing`.
+    pub(crate) fn tab_drag_scroll_is_current(&self, generation: u64, trailing: bool) -> bool {
+        self.tab_drag.is_some()
+            && self.tab_drag_scroll_generation == generation
+            && self.tab_drag_scroll_trailing == Some(trailing)
+    }
+
+    /// Marks the timer with `generation` stopped after it reached the strip's
+    /// end.
+    pub(crate) fn finish_tab_drag_scroll(&mut self, generation: u64) {
+        if self.tab_drag_scroll_generation == generation {
+            self.tab_drag_scroll_trailing = None;
+        }
+    }
+
+    /// Cancels whichever auto-scroll timer is running.
+    pub(crate) fn stop_tab_drag_scroll(&mut self) {
+        if self.tab_drag_scroll_trailing.take().is_some() {
+            self.tab_drag_scroll_generation = self.tab_drag_scroll_generation.wrapping_add(1);
+        }
+    }
+
+    /// The sidebar drag in progress, if any: the hovered flat tree row and
+    /// whether the dragged item may land there.
+    pub(crate) fn sidebar_drag(&self) -> Option<SidebarDragState> {
+        self.sidebar_drag
+    }
+
+    /// Whether the drag in [`AppState::sidebar_drag`] was started by gpui,
+    /// rather than injected by a test. Only a live drag can vanish behind the
+    /// state's back, so only a live drag may be swept away.
+    pub(crate) fn sidebar_drag_is_live(&self) -> bool {
+        self.sidebar_drag_live
+    }
+
+    /// Starts the transient state for a sidebar drag.
+    ///
+    /// gpui assigns its active drag only after the drag constructor returns, so
+    /// a deferred check marks the state live once the drag actually exists.
+    pub(crate) fn begin_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        self.stop_sidebar_drag_dwell();
+        self.stop_sidebar_drag_scroll();
+        self.sidebar_drag = Some(SidebarDragState {
+            row: None,
+            valid: false,
+        });
+        self.sidebar_drag_live = false;
+        self.sidebar_drag_pointer = None;
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |state, cx| {
+                if state.sidebar_drag.is_none() || !cx.has_active_drag() {
+                    return;
+                }
+                if !state.sidebar_drag_live {
+                    state.sidebar_drag_live = true;
+                    cx.notify();
+                }
+            });
+        });
+        cx.notify();
+    }
+
+    /// Records the row under the drag pointer and whether the dragged item may
+    /// land there. Notifies only on a change, so a pointer that stays over one
+    /// row does not repaint.
+    pub(crate) fn set_sidebar_drag_hover(
+        &mut self,
+        row: Option<usize>,
+        valid: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.sidebar_drag.as_mut() else {
+            return;
+        };
+        if state.row != row || state.valid != valid {
+            state.row = row;
+            state.valid = valid;
+            cx.notify();
+        }
+    }
+
+    /// Clears the transient sidebar drag state and both of its timers without
+    /// moving anything. Returns whether a drag was in progress.
+    pub(crate) fn cancel_sidebar_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let had_drag = self.reset_sidebar_drag();
+        if had_drag {
+            cx.notify();
+        }
+        had_drag
+    }
+
+    /// The reset half of [`Self::cancel_sidebar_drag`], shared with the paths
+    /// that clear the state without a repaint of their own, such as a filter
+    /// change or a drop. Returns whether a drag state was present.
+    fn reset_sidebar_drag(&mut self) -> bool {
+        self.stop_sidebar_drag_dwell();
+        self.stop_sidebar_drag_scroll();
+        self.sidebar_drag_live = false;
+        self.sidebar_drag_pointer = None;
+        self.sidebar_drag.take().is_some()
+    }
+
+    /// Feeds one pointer position to the sidebar drag: maps it to the flat row
+    /// under it from the live scroll offset, validates that row as a
+    /// destination, stores the transient hover, and reports what the caller
+    /// must do about the drag cursor and timers.
+    pub(crate) fn observe_sidebar_drag(
+        &mut self,
+        drag: &SidebarDrag,
+        bounds: Bounds<Pixels>,
+        pointer: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> SidebarDragObservation {
+        self.sidebar_drag_pointer = Some(SidebarDragPointer { bounds, pointer });
+        self.sidebar_drag_observation(drag, bounds, pointer, cx)
+    }
+
+    /// Recomputes the row under the pointer recorded at the last drag move,
+    /// after auto-scroll moved the rows beneath it.
+    pub(crate) fn remap_sidebar_drag_hover(
+        &mut self,
+        drag: &SidebarDrag,
+        cx: &mut Context<Self>,
+    ) -> Option<SidebarDragObservation> {
+        let pointer = self.sidebar_drag_pointer?;
+        Some(self.sidebar_drag_observation(drag, pointer.bounds, pointer.pointer, cx))
+    }
+
+    /// The computation half of [`Self::observe_sidebar_drag`].
+    fn sidebar_drag_observation(
+        &mut self,
+        drag: &SidebarDrag,
+        bounds: Bounds<Pixels>,
+        pointer: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> SidebarDragObservation {
+        let (rows, scroll) = self.sidebar_drag_rows();
+        let scroll_y = scroll.0.borrow().base_handle.offset().y;
+        let row = sidebar::sidebar_tree_row_at(&rows.items, bounds, scroll_y, pointer);
+        let item = row.and_then(|index| rows.items.get(index));
+        let destination = item.and_then(sidebar::drop_destination);
+        let valid = drag.collection == drag.target.slug()
+            && destination
+                .as_ref()
+                .is_some_and(|destination| self.move_is_valid(&drag.target, destination));
+        let dwell = row.and_then(|index| match item {
+            Some(SidebarItem::Folder { slug, folder }) if !folder.expanded => {
+                Some(SidebarDragDwell {
+                    row: index,
+                    slug: slug.clone(),
+                    id: folder.id,
+                })
+            }
+            _ => None,
+        });
+        let edge = sidebar::tree_drag_edge(bounds, pointer);
+        self.set_sidebar_drag_hover(row, valid, cx);
+        SidebarDragObservation {
+            row,
+            valid,
+            dwell,
+            edge,
+        }
+    }
+
+    /// The cached tree rows and scroll handle the drag reads, using the same
+    /// section visibility the sidebar paints with.
+    pub(crate) fn sidebar_drag_rows(&self) -> (std::rc::Rc<SidebarRows>, UniformListScrollHandle) {
+        let filter = self.sidebar_filter_lower.as_str();
+        let show_collections = sidebar::section_expanded(self.collections_collapsed, filter);
+        let show_history = sidebar::section_expanded(self.history_collapsed, filter);
+        let navigation = self.navigation(show_collections, show_history);
+        (navigation.rows().clone(), navigation.tree_scroll())
+    }
+
+    /// Whether `target` may be moved to `destination` under the same rules the
+    /// workspace applies to a picker move: both ends must exist, the
+    /// destination folder must sit in the destination collection, and a folder
+    /// may not move into itself or its own subtree. Moving to the current
+    /// parent is accepted here; the move itself is then a no-op.
+    fn move_is_valid(&self, target: &MoveTarget, destination: &MoveDestination) -> bool {
+        let Some(entry) = self.workspace.collection(&destination.slug) else {
+            return false;
+        };
+        if destination
+            .folder
+            .is_some_and(|folder| entry.folder(folder).is_none())
+        {
+            return false;
+        }
+        match target {
+            MoveTarget::Request { slug, id } => self.workspace.request_entry(slug, *id).is_some(),
+            MoveTarget::Folder { slug, id } => {
+                let Some(source) = self.workspace.collection(slug) else {
+                    return false;
+                };
+                if destination.slug == *slug {
+                    source.collection.can_move_folder(*id, destination.folder)
+                } else {
+                    source.folder(*id).is_some()
+                }
+            }
+        }
+    }
+
+    /// Ends a sidebar drag released over the tree at `pointer`. The destination
+    /// is recomputed from the release position, never taken from the stored
+    /// hover, because auto-scroll may have moved rows since the last drag move.
+    pub(crate) fn drop_sidebar_drag(
+        &mut self,
+        drag: &SidebarDrag,
+        bounds: Bounds<Pixels>,
+        pointer: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let destination = self.sidebar_drag_destination_at(bounds, pointer);
+        self.finish_sidebar_drag(drag, destination, cx)
+    }
+
+    /// Clears the drag state and both timers and, when `destination` is a real
+    /// target, moves the dragged item there. A release outside every target, a
+    /// drop on the current parent, and a drop after the state was cancelled
+    /// change nothing.
+    pub(crate) fn finish_sidebar_drag(
+        &mut self,
+        drag: &SidebarDrag,
+        destination: Option<MoveDestination>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let had_drag = self.reset_sidebar_drag();
+        if had_drag {
+            cx.notify();
+        }
+        let Some(destination) = destination else {
+            return false;
+        };
+        if !had_drag || drag.collection != drag.target.slug() {
+            return false;
+        }
+        self.apply_move(&drag.target, &destination, cx)
+    }
+
+    /// The destination under `pointer` in the tree viewport `bounds`, using the
+    /// live scroll offset.
+    fn sidebar_drag_destination_at(
+        &self,
+        bounds: Bounds<Pixels>,
+        pointer: Point<Pixels>,
+    ) -> Option<MoveDestination> {
+        let (rows, scroll) = self.sidebar_drag_rows();
+        let scroll_y = scroll.0.borrow().base_handle.offset().y;
+        let row = sidebar::sidebar_tree_row_at(&rows.items, bounds, scroll_y, pointer)?;
+        sidebar::drop_destination(rows.items.get(row)?)
+    }
+
+    /// Asks for the dwell timer for a collapsed folder row. Returns the
+    /// generation the timer must present when it fires, or `None` when the same
+    /// timer is already running.
+    pub(crate) fn begin_sidebar_drag_dwell(&mut self, dwell: &SidebarDragDwell) -> Option<u64> {
+        if self.sidebar_drag.is_none() || self.sidebar_drag_dwell_key.as_ref() == Some(dwell) {
+            return None;
+        }
+        self.sidebar_drag_dwell_generation = self.sidebar_drag_dwell_generation.wrapping_add(1);
+        self.sidebar_drag_dwell_key = Some(dwell.clone());
+        Some(self.sidebar_drag_dwell_generation)
+    }
+
+    /// Whether `generation` is still the running dwell timer for `dwell`.
+    pub(crate) fn sidebar_drag_dwell_is_current(
+        &self,
+        generation: u64,
+        dwell: &SidebarDragDwell,
+    ) -> bool {
+        self.sidebar_drag.is_some()
+            && self.sidebar_drag_dwell_generation == generation
+            && self.sidebar_drag_dwell_key.as_ref() == Some(dwell)
+    }
+
+    /// Expands the collapsed folder a dwell timer was counting down for.
+    /// Returns whether the timer was still current; a timer whose row changed
+    /// or whose drag ended is a no-op.
+    pub(crate) fn expand_sidebar_drag_dwell(
+        &mut self,
+        generation: u64,
+        dwell: &SidebarDragDwell,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.sidebar_drag_dwell_is_current(generation, dwell) {
+            return false;
+        }
+        self.stop_sidebar_drag_dwell();
+        if !self.folder_expanded(dwell.id) && self.expand_folder_chain(&dwell.slug, dwell.id) {
+            cx.notify();
+        }
+        true
+    }
+
+    /// Cancels whichever dwell timer is running.
+    pub(crate) fn stop_sidebar_drag_dwell(&mut self) {
+        if self.sidebar_drag_dwell_key.take().is_some() {
+            self.sidebar_drag_dwell_generation = self.sidebar_drag_dwell_generation.wrapping_add(1);
+        }
+    }
+
+    /// Asks for the auto-scroll timer for one tree edge. Returns the generation
+    /// the timer must present on every frame, or `None` when the timer for that
+    /// edge is already running.
+    pub(crate) fn begin_sidebar_drag_scroll(&mut self, edge: SidebarDragEdge) -> Option<u64> {
+        if self.sidebar_drag.is_none() || self.sidebar_drag_scroll_edge == Some(edge) {
+            return None;
+        }
+        self.sidebar_drag_scroll_generation = self.sidebar_drag_scroll_generation.wrapping_add(1);
+        self.sidebar_drag_scroll_edge = Some(edge);
+        Some(self.sidebar_drag_scroll_generation)
+    }
+
+    /// Whether `generation` is still the running auto-scroll timer for `edge`.
+    pub(crate) fn sidebar_drag_scroll_is_current(
+        &self,
+        generation: u64,
+        edge: SidebarDragEdge,
+    ) -> bool {
+        self.sidebar_drag.is_some()
+            && self.sidebar_drag_scroll_generation == generation
+            && self.sidebar_drag_scroll_edge == Some(edge)
+    }
+
+    /// Marks the timer with `generation` stopped after it reached the tree's
+    /// end.
+    pub(crate) fn finish_sidebar_drag_scroll(&mut self, generation: u64) {
+        if self.sidebar_drag_scroll_generation == generation {
+            self.sidebar_drag_scroll_edge = None;
+        }
+    }
+
+    /// Cancels whichever sidebar drag auto-scroll timer is running.
+    pub(crate) fn stop_sidebar_drag_scroll(&mut self) {
+        if self.sidebar_drag_scroll_edge.take().is_some() {
+            self.sidebar_drag_scroll_generation =
+                self.sidebar_drag_scroll_generation.wrapping_add(1);
+        }
+    }
+
+    /// Whether a dwell timer is counting down. Test-only, so a cancelled drag
+    /// can prove it left no timer behind.
+    #[cfg(test)]
+    pub(crate) fn sidebar_drag_dwell_pending(&self) -> bool {
+        self.sidebar_drag_dwell_key.is_some()
+    }
+
+    /// The edge the sidebar drag auto-scroll is moving toward, while it runs.
+    #[cfg(test)]
+    pub(crate) fn sidebar_drag_scroll_edge(&self) -> Option<SidebarDragEdge> {
+        self.sidebar_drag_scroll_edge
+    }
+
+    /// Marks an injected drag live, so the shell's stale-drag sweep treats its
+    /// disappearance like a real drag's. Test-only: only a test injects a drag
+    /// without a gpui drag constructor to confirm it.
+    #[cfg(test)]
+    pub(crate) fn mark_sidebar_drag_live(&mut self) {
+        self.sidebar_drag_live = true;
     }
 
     /// The number a blank tab shows, assigned as the smallest positive number
@@ -10562,6 +11386,856 @@ mod tests {
         assert!(
             notice.contains("could not be opened"),
             "the notice explains the failure: {notice}"
+        );
+    }
+
+    /// A bootstrapped workspace holding one collection with one request. The
+    /// request is what the tests open before acting, so they can prove the
+    /// folder action disturbs no selection or tab.
+    fn demo_workspace() -> (tempfile::TempDir, WorkspaceStore, String, RequestId) {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let request = store
+            .create_request(&collection.id, "Ping")
+            .expect("request");
+        (dir, store, collection.id, request.id)
+    }
+
+    /// The shell state a folder action must leave untouched.
+    #[derive(Debug, PartialEq, Eq)]
+    struct ShellSnapshot {
+        selected_collection: Option<String>,
+        opened_request: Option<RequestId>,
+        collection_expanded: bool,
+        collections_collapsed: bool,
+        tabs: Vec<String>,
+        active_tab: (TabId, usize),
+    }
+
+    fn shell_snapshot(state: &AppState, slug: &str) -> ShellSnapshot {
+        ShellSnapshot {
+            selected_collection: state.shell().selected_collection().map(str::to_owned),
+            opened_request: state.opened_request(),
+            collection_expanded: state.collection_expanded(slug),
+            collections_collapsed: state.collections_collapsed(),
+            tabs: state
+                .tab_summaries()
+                .into_iter()
+                .map(|summary| summary.title)
+                .collect(),
+            active_tab: state.active_tab_position(),
+        }
+    }
+
+    /// Boots `store`, opens its request into a tab, and returns the widget
+    /// bundle the folder action takes.
+    fn opened_demo_window(
+        cx: &mut gpui::TestAppContext,
+        store: WorkspaceStore,
+        request: RequestId,
+    ) -> (Entity<AppState>, ShellWidgets) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.open_saved_request(request, cx, &mut widgets);
+            });
+        });
+        (state, widgets)
+    }
+
+    /// The synthetic tree viewport the state-level drag tests map rows in.
+    /// Without a painted list the viewport only decides inside/outside, and
+    /// the row pitch places a pointer at the center of a flat row.
+    fn tree_bounds() -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(0.)), gpui::size(px(320.), px(600.)))
+    }
+
+    fn tree_row_pointer(bounds: Bounds<Pixels>, row: usize) -> Point<Pixels> {
+        point(
+            px(10.),
+            bounds.origin.y + crate::metrics::layout::TREE_ROW * row as f32 + px(16.),
+        )
+    }
+
+    fn tree_row_of_folder(rows: &SidebarRows, id: FolderId) -> Option<usize> {
+        rows.items.iter().position(|item| match item {
+            SidebarItem::Folder { folder, .. } => folder.id == id,
+            SidebarItem::EmptyFolder { id: row_id, .. } => *row_id == id,
+            _ => false,
+        })
+    }
+
+    fn tree_row_of_request(rows: &SidebarRows, id: RequestId) -> Option<usize> {
+        rows.items.iter().position(
+            |item| matches!(item, SidebarItem::Request { request, .. } if request.id == id),
+        )
+    }
+
+    fn tree_row_of_collection(rows: &SidebarRows, slug: &str) -> Option<usize> {
+        rows.items
+            .iter()
+            .position(|item| matches!(item, SidebarItem::Collection { slug: row_slug, .. } if row_slug == slug))
+    }
+
+    #[gpui::test]
+    async fn sidebar_move_validity_follows_the_workspace_rules(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let (_dir, store, slug, request) = demo_workspace();
+        let archive = store.create_collection("Archive", 1).expect("archive");
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let (auth, tokens) = cx.update(|app| {
+            state.update(app, |state, _| {
+                let auth = state
+                    .workspace
+                    .create_folder(&slug, None, "Auth")
+                    .expect("auth")
+                    .id;
+                let tokens = state
+                    .workspace
+                    .create_folder(&slug, Some(auth), "Tokens")
+                    .expect("tokens")
+                    .id;
+                (auth, tokens)
+            })
+        });
+
+        cx.update(|app| {
+            let state = state.read(app);
+            let valid = |target: &MoveTarget, destination: MoveDestination| {
+                state.move_is_valid(target, &destination)
+            };
+            let request_target = MoveTarget::Request {
+                slug: slug.clone(),
+                id: request,
+            };
+            let folder_target = MoveTarget::Folder {
+                slug: slug.clone(),
+                id: auth,
+            };
+
+            assert!(
+                valid(&request_target, MoveDestination::new(slug.clone(), None)),
+                "moving a request to its current parent is accepted"
+            );
+            assert!(
+                valid(
+                    &request_target,
+                    MoveDestination::new(slug.clone(), Some(auth))
+                ),
+                "a request may move into a folder"
+            );
+            assert!(
+                !valid(
+                    &request_target,
+                    MoveDestination::new(slug.clone(), Some(FolderId::new()))
+                ),
+                "an unknown destination folder is rejected"
+            );
+            assert!(
+                !valid(
+                    &request_target,
+                    MoveDestination::new(archive.id.clone(), Some(FolderId::new()))
+                ),
+                "a destination folder from another collection is rejected"
+            );
+            assert!(
+                !valid(
+                    &MoveTarget::Request {
+                        slug: slug.clone(),
+                        id: RequestId::new()
+                    },
+                    MoveDestination::new(slug.clone(), None)
+                ),
+                "an unknown request is rejected"
+            );
+            assert!(
+                !valid(
+                    &MoveTarget::Request {
+                        slug: "missing".to_owned(),
+                        id: request
+                    },
+                    MoveDestination::new("missing", None)
+                ),
+                "an unknown target collection is rejected"
+            );
+            assert!(
+                !valid(
+                    &folder_target,
+                    MoveDestination::new(slug.clone(), Some(auth))
+                ),
+                "a folder may not move into itself"
+            );
+            assert!(
+                !valid(
+                    &folder_target,
+                    MoveDestination::new(slug.clone(), Some(tokens))
+                ),
+                "a folder may not move into its own subtree"
+            );
+            assert!(
+                !valid(
+                    &folder_target,
+                    MoveDestination::new(slug.clone(), Some(FolderId::new()))
+                ),
+                "an unknown parent folder in the same collection is rejected"
+            );
+            assert!(
+                valid(&folder_target, MoveDestination::new(slug.clone(), None)),
+                "a folder may move to the collection root"
+            );
+            assert!(
+                valid(
+                    &folder_target,
+                    MoveDestination::new(archive.id.clone(), None)
+                ),
+                "a folder may move to another collection"
+            );
+            assert!(
+                !valid(
+                    &MoveTarget::Folder {
+                        slug: slug.clone(),
+                        id: FolderId::new()
+                    },
+                    MoveDestination::new(slug.clone(), None)
+                ),
+                "an unknown folder is rejected"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_sidebar_drag_hover_tracks_the_row_and_cancels_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let (_dir, store, slug, request) = demo_workspace();
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let (auth, tokens, other) = cx.update(|app| {
+            state.update(app, |state, _| {
+                let auth = state
+                    .workspace
+                    .create_folder(&slug, None, "Auth")
+                    .expect("auth")
+                    .id;
+                let tokens = state
+                    .workspace
+                    .create_folder(&slug, Some(auth), "Tokens")
+                    .expect("tokens")
+                    .id;
+                let other = state
+                    .workspace
+                    .create_folder(&slug, None, "Other")
+                    .expect("other")
+                    .id;
+                (auth, tokens, other)
+            })
+        });
+        cx.update(|app| state.update(app, |state, _| state.expand_collection(&slug)));
+
+        let drag = SidebarDrag {
+            collection: slug.clone(),
+            target: MoveTarget::Request {
+                slug: slug.clone(),
+                id: request,
+            },
+        };
+        let bounds = tree_bounds();
+        let (rows, _) = cx.update(|app| state.read(app).sidebar_drag_rows());
+        let auth_row = tree_row_of_folder(&rows, auth).expect("auth row");
+        let collection_row = tree_row_of_collection(&rows, &slug).expect("collection row");
+
+        // A collapsed, non-empty folder row is the dwell target.
+        let observation = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.begin_sidebar_drag(cx);
+                state.observe_sidebar_drag(&drag, bounds, tree_row_pointer(bounds, auth_row), cx)
+            })
+        });
+        assert_eq!(observation.row, Some(auth_row));
+        assert!(observation.valid, "a folder row accepts the request");
+        assert_eq!(observation.cursor_style(), CursorStyle::Arrow);
+        assert_eq!(
+            observation.dwell,
+            Some(SidebarDragDwell {
+                row: auth_row,
+                slug: slug.clone(),
+                id: auth
+            }),
+            "a collapsed folder starts the dwell timer"
+        );
+        assert_eq!(observation.edge, None);
+        assert_eq!(
+            cx.update(|app| state.read(app).sidebar_drag()),
+            Some(SidebarDragState {
+                row: Some(auth_row),
+                valid: true
+            }),
+            "the observation is stored for painting"
+        );
+
+        // Expanded, the same row no longer needs a dwell timer.
+        cx.update(|app| state.update(app, |state, _| state.expand_folder(auth)));
+        let (rows, _) = cx.update(|app| state.read(app).sidebar_drag_rows());
+        let request_row = tree_row_of_request(&rows, request).expect("request row");
+        let observation = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.observe_sidebar_drag(&drag, bounds, tree_row_pointer(bounds, auth_row), cx)
+            })
+        });
+        assert!(observation.valid);
+        assert_eq!(observation.dwell, None, "an expanded folder needs no dwell");
+
+        // A request row is not a drop target, so the drag shows the forbidden
+        // cursor over it.
+        let observation = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.observe_sidebar_drag(&drag, bounds, tree_row_pointer(bounds, request_row), cx)
+            })
+        });
+        assert_eq!(observation.row, Some(request_row));
+        assert!(!observation.valid);
+        assert_eq!(observation.cursor_style(), CursorStyle::OperationNotAllowed);
+        assert_eq!(
+            cx.update(|app| state.read(app).sidebar_drag()),
+            Some(SidebarDragState {
+                row: Some(request_row),
+                valid: false
+            })
+        );
+
+        // The collection root is a valid target even for a request that is
+        // already there: the drop itself is then a no-op.
+        let observation = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.observe_sidebar_drag(
+                    &drag,
+                    bounds,
+                    tree_row_pointer(bounds, collection_row),
+                    cx,
+                )
+            })
+        });
+        assert_eq!(observation.row, Some(collection_row));
+        assert!(observation.valid);
+        assert_eq!(observation.cursor_style(), CursorStyle::Arrow);
+
+        // Dragging a folder over a sibling is valid; over its own descendant
+        // the destination is forbidden.
+        let folder_drag = SidebarDrag {
+            collection: slug.clone(),
+            target: MoveTarget::Folder {
+                slug: slug.clone(),
+                id: auth,
+            },
+        };
+        let other_row = tree_row_of_folder(&rows, other).expect("other row");
+        let observation = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.observe_sidebar_drag(
+                    &folder_drag,
+                    bounds,
+                    tree_row_pointer(bounds, other_row),
+                    cx,
+                )
+            })
+        });
+        assert!(observation.valid, "a sibling folder accepts the folder");
+        assert_eq!(observation.cursor_style(), CursorStyle::Arrow);
+        let tokens_row = tree_row_of_folder(&rows, tokens).expect("tokens row");
+        let observation = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.observe_sidebar_drag(
+                    &folder_drag,
+                    bounds,
+                    tree_row_pointer(bounds, tokens_row),
+                    cx,
+                )
+            })
+        });
+        assert!(
+            !observation.valid,
+            "a folder may not land in its own subtree"
+        );
+        assert_eq!(
+            observation.cursor_style(),
+            CursorStyle::OperationNotAllowed,
+            "the cursor forbids the descendant destination"
+        );
+
+        // Outside the viewport no row is hovered and the cursor is neutral.
+        let observation = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.observe_sidebar_drag(&drag, bounds, point(px(-5.), px(300.)), cx)
+            })
+        });
+        assert_eq!(observation.row, None);
+        assert!(!observation.valid);
+        assert_eq!(observation.cursor_style(), CursorStyle::Arrow);
+        cx.update(|app| {
+            assert_eq!(
+                state.read(app).sidebar_drag(),
+                Some(SidebarDragState {
+                    row: None,
+                    valid: false
+                })
+            );
+        });
+
+        // Escape and the release paths use this cancel; it clears the hover
+        // and both timers without touching the workspace.
+        let cancelled = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.begin_sidebar_drag_scroll(SidebarDragEdge::Leading);
+                state.cancel_sidebar_drag(cx)
+            })
+        });
+        assert!(cancelled, "cancelling a live drag reports it");
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(state.sidebar_drag(), None, "cancel clears the hover");
+            assert!(!state.sidebar_drag_is_live());
+            assert!(!state.sidebar_drag_dwell_pending());
+            assert_eq!(state.sidebar_drag_scroll_edge(), None);
+            assert_eq!(
+                state
+                    .workspace
+                    .request_entry(&slug, request)
+                    .map(|entry| entry.folder_id()),
+                Some(None),
+                "cancelling moves nothing"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_sidebar_drag_drop_moves_a_request_into_a_folder(cx: &mut gpui::TestAppContext) {
+        let (_dir, store, slug, request) = demo_workspace();
+        let (state, _widgets) = opened_demo_window(cx, store, request);
+        let (auth, tokens) = cx.update(|app| {
+            state.update(app, |state, _| {
+                let auth = state
+                    .workspace
+                    .create_folder(&slug, None, "Auth")
+                    .expect("auth")
+                    .id;
+                let tokens = state
+                    .workspace
+                    .create_folder(&slug, Some(auth), "Tokens")
+                    .expect("tokens")
+                    .id;
+                (auth, tokens)
+            })
+        });
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.expand_collection(&slug);
+                state.expand_folder(auth);
+            })
+        });
+
+        let (rows, _) = cx.update(|app| state.read(app).sidebar_drag_rows());
+        let tokens_row = tree_row_of_folder(&rows, tokens).expect("tokens row");
+        let bounds = tree_bounds();
+        let pointer = tree_row_pointer(bounds, tokens_row);
+        let drag = SidebarDrag {
+            collection: slug.clone(),
+            target: MoveTarget::Request {
+                slug: slug.clone(),
+                id: request,
+            },
+        };
+        let dropped = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.begin_sidebar_drag(cx);
+                let observation = state.observe_sidebar_drag(&drag, bounds, pointer, cx);
+                assert_eq!(observation.row, Some(tokens_row));
+                assert!(observation.valid);
+                state.drop_sidebar_drag(&drag, bounds, pointer, cx)
+            })
+        });
+        assert!(dropped, "dropping on a folder moves the request");
+
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(
+                state
+                    .workspace
+                    .request_entry(&slug, request)
+                    .map(|entry| entry.folder_id()),
+                Some(Some(tokens)),
+                "the request lands in the folder"
+            );
+            assert!(
+                state.folder_expanded(tokens),
+                "the destination folder opens"
+            );
+            assert_eq!(
+                state.opened_request(),
+                Some(request),
+                "the moved request stays selected"
+            );
+            let tab = state.active_tab();
+            assert_eq!(tab.shell.selected_collection(), Some(slug.as_str()));
+            assert_eq!(
+                tab.shell.draft().folder_id,
+                Some(tokens),
+                "the open draft follows the request into the folder"
+            );
+            assert_eq!(
+                state.reveal(),
+                Some(&Reveal::request(slug.clone(), request)),
+                "the moved row is revealed"
+            );
+            assert_eq!(state.sidebar_drag(), None);
+            assert!(!state.sidebar_drag_is_live());
+        });
+    }
+
+    #[gpui::test]
+    async fn a_sidebar_drag_drop_moves_a_folder_subtree_across_collections(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let mut demo = store.create_collection("Demo", 0).expect("demo");
+        let slug = demo.id.clone();
+        let auth = demo.add_folder("Auth", None);
+        let tokens = demo.add_folder("Tokens", Some(auth));
+        store.save_collection(&demo).expect("save folders");
+        let login = store
+            .create_request_in(&slug, "Login", Some(auth))
+            .expect("login");
+        let keys = store
+            .create_request_in(&slug, "Keys", Some(tokens))
+            .expect("keys");
+        let mut archive = store.create_collection("Archive", 1).expect("archive");
+        let archive_slug = archive.id.clone();
+        let imported = archive.add_folder("Imported", None);
+        store.save_collection(&archive).expect("save archive");
+
+        let (state, _widgets) = opened_demo_window(cx, store, login.id);
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.expand_collection(&slug);
+                state.expand_collection(&archive_slug);
+            })
+        });
+        let (rows, _) = cx.update(|app| state.read(app).sidebar_drag_rows());
+        let imported_row = tree_row_of_folder(&rows, imported).expect("imported row");
+        let bounds = tree_bounds();
+        let pointer = tree_row_pointer(bounds, imported_row);
+        let drag = SidebarDrag {
+            collection: slug.clone(),
+            target: MoveTarget::Folder {
+                slug: slug.clone(),
+                id: auth,
+            },
+        };
+        let dropped = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.begin_sidebar_drag(cx);
+                let observation = state.observe_sidebar_drag(&drag, bounds, pointer, cx);
+                assert!(
+                    observation.valid,
+                    "a folder in another collection accepts the dragged folder"
+                );
+                state.drop_sidebar_drag(&drag, bounds, pointer, cx)
+            })
+        });
+        assert!(dropped, "the drop moves the folder subtree");
+
+        cx.update(|app| {
+            let state = state.read(app);
+            let workspace = state.workspace();
+            assert!(
+                workspace
+                    .collection(&slug)
+                    .expect("demo")
+                    .folder(auth)
+                    .is_none(),
+                "the folder leaves the source collection"
+            );
+            let target = workspace.collection(&archive_slug).expect("archive");
+            assert_eq!(
+                target.folder(auth).and_then(|folder| folder.parent_id),
+                Some(imported),
+                "the folder lands under the destination folder"
+            );
+            assert_eq!(
+                target.folder(tokens).and_then(|folder| folder.parent_id),
+                Some(auth),
+                "the nested folder stays inside the subtree"
+            );
+            assert_eq!(
+                workspace
+                    .request_entry(&archive_slug, login.id)
+                    .and_then(|entry| entry.folder_id()),
+                Some(auth),
+                "a request inside the moved folder moves with it"
+            );
+            assert_eq!(
+                workspace
+                    .request_entry(&archive_slug, keys.id)
+                    .and_then(|entry| entry.folder_id()),
+                Some(tokens),
+                "a request in a nested folder moves too"
+            );
+            assert!(
+                workspace.request_entry(&slug, login.id).is_none(),
+                "the source no longer holds the moved request"
+            );
+            assert_eq!(
+                state.opened_request(),
+                Some(login.id),
+                "the moved request stays selected"
+            );
+            assert_eq!(
+                state.active_tab().shell.selected_collection(),
+                Some(archive_slug.as_str()),
+                "the open tab follows the folder to its new collection"
+            );
+            assert_eq!(
+                state.active_tab().shell.draft().folder_id,
+                Some(auth),
+                "the open draft points at the moved folder"
+            );
+            assert_eq!(
+                state.reveal(),
+                Some(&Reveal::folder(archive_slug.clone(), auth)),
+                "the moved folder is revealed in its new collection"
+            );
+            assert!(
+                state.folder_expanded(imported),
+                "the destination folder opens"
+            );
+            assert_eq!(state.sidebar_drag(), None);
+        });
+    }
+
+    #[gpui::test]
+    async fn a_sidebar_drag_drop_on_the_current_parent_or_outside_changes_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, store, slug, request) = demo_workspace();
+        let (state, _widgets) = opened_demo_window(cx, store, request);
+        cx.update(|app| state.update(app, |state, _| state.expand_collection(&slug)));
+        let (rows, _) = cx.update(|app| state.read(app).sidebar_drag_rows());
+        let collection_row = tree_row_of_collection(&rows, &slug).expect("collection row");
+        let bounds = tree_bounds();
+        let drag = SidebarDrag {
+            collection: slug.clone(),
+            target: MoveTarget::Request {
+                slug: slug.clone(),
+                id: request,
+            },
+        };
+
+        // The current parent is a valid target; the drop itself writes nothing.
+        let pointer = tree_row_pointer(bounds, collection_row);
+        let dropped = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.begin_sidebar_drag(cx);
+                let observation = state.observe_sidebar_drag(&drag, bounds, pointer, cx);
+                assert!(observation.valid, "the current parent is a valid target");
+                state.drop_sidebar_drag(&drag, bounds, pointer, cx)
+            })
+        });
+        assert!(!dropped, "dropping on the current parent is a no-op");
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(
+                state
+                    .workspace
+                    .request_entry(&slug, request)
+                    .map(|entry| entry.folder_id()),
+                Some(None),
+                "the request stays at the root"
+            );
+            assert_eq!(state.sidebar_drag(), None);
+        });
+
+        // A release outside the tree has no destination and changes nothing.
+        let dropped = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.begin_sidebar_drag(cx);
+                state.drop_sidebar_drag(&drag, bounds, point(px(-10.), px(10.)), cx)
+            })
+        });
+        assert!(!dropped, "a release outside the tree moves nothing");
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(
+                state
+                    .workspace
+                    .request_entry(&slug, request)
+                    .map(|entry| entry.folder_id()),
+                Some(None)
+            );
+            assert_eq!(state.sidebar_drag(), None);
+            assert!(!state.sidebar_drag_is_live());
+        });
+    }
+
+    #[gpui::test]
+    async fn opening_a_collection_folder_launches_its_directory(cx: &mut gpui::TestAppContext) {
+        let (_dir, store, slug, request) = demo_workspace();
+        let expected = store.collection_dir(&slug).expect("collection dir");
+        let (state, mut widgets) = opened_demo_window(cx, store, request);
+        let before = cx.update(|app| shell_snapshot(state.read(app), &slug));
+        let opens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = opens.clone();
+
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.set_directory_opener(move |path| {
+                    recorded.lock().expect("opener").push(path.to_path_buf());
+                    Ok(())
+                });
+            });
+            state.update(app, |state, cx| {
+                state.show_collection_folder(&slug, cx, &mut widgets);
+            });
+        });
+
+        assert_eq!(
+            *opens.lock().expect("opener"),
+            vec![expected],
+            "the collection directory is handed to the file manager"
+        );
+        assert!(
+            cx.update(|app| state.read(app).workspace_notice().is_none()),
+            "a successful open reports nothing"
+        );
+        assert_eq!(
+            cx.update(|app| shell_snapshot(state.read(app), &slug)),
+            before,
+            "opening a folder changes no selection, expansion, or tab"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_missing_collection_folder_is_reported(cx: &mut gpui::TestAppContext) {
+        let (_dir, store, slug, request) = demo_workspace();
+        let expected = store.collection_dir(&slug).expect("collection dir");
+        let (state, mut widgets) = opened_demo_window(cx, store, request);
+        let before = cx.update(|app| shell_snapshot(state.read(app), &slug));
+        // Remove the directory only after the workspace is loaded, so the
+        // in-memory request selection is real and the failure comes from the
+        // vanished directory alone.
+        std::fs::remove_dir_all(&expected).expect("remove the collection directory");
+        let opens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = opens.clone();
+
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.set_directory_opener(move |path| {
+                    recorded.lock().expect("opener").push(path.to_path_buf());
+                    Ok(())
+                });
+            });
+            state.update(app, |state, cx| {
+                state.show_collection_folder(&slug, cx, &mut widgets);
+            });
+        });
+
+        assert!(
+            opens.lock().expect("opener").is_empty(),
+            "a directory that is gone never reaches the file manager"
+        );
+        let notice = cx
+            .update(|app| state.read(app).workspace_notice().map(str::to_owned))
+            .expect("the missing directory is reported");
+        assert!(
+            notice.contains(&expected.display().to_string()),
+            "the notice names the directory: {notice}"
+        );
+        assert!(
+            notice.contains("could not be opened"),
+            "the notice explains the failure: {notice}"
+        );
+        assert_eq!(
+            cx.update(|app| shell_snapshot(state.read(app), &slug)),
+            before,
+            "a failed open changes no selection, expansion, or tab"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_failed_collection_folder_open_names_the_directory(cx: &mut gpui::TestAppContext) {
+        let (_dir, store, slug, request) = demo_workspace();
+        let expected = store.collection_dir(&slug).expect("collection dir");
+        let (state, mut widgets) = opened_demo_window(cx, store, request);
+        let before = cx.update(|app| shell_snapshot(state.read(app), &slug));
+
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.set_directory_opener(|_| Err(std::io::Error::other("no file manager")));
+            });
+            state.update(app, |state, cx| {
+                state.show_collection_folder(&slug, cx, &mut widgets);
+            });
+        });
+
+        let notice = cx
+            .update(|app| state.read(app).workspace_notice().map(str::to_owned))
+            .expect("the failed open is reported");
+        assert!(
+            notice.contains(&expected.display().to_string()),
+            "the notice names the directory: {notice}"
+        );
+        assert!(
+            notice.contains("no file manager"),
+            "the notice carries the launcher error: {notice}"
+        );
+        assert_eq!(
+            cx.update(|app| shell_snapshot(state.read(app), &slug)),
+            before,
+            "a failed open changes no selection, expansion, or tab"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_collection_folder_open_without_a_workspace_does_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| {
+            cx.new(|cx| {
+                AppState::new_with_startup(
+                    cx,
+                    WorkspaceStartup::for_test_error(StorageError::NoDataDir),
+                )
+            })
+        });
+        let mut widgets = cx.test_widgets(&state);
+        let opens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = opens.clone();
+
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.set_directory_opener(move |path| {
+                    recorded.lock().expect("opener").push(path.to_path_buf());
+                    Ok(())
+                });
+            });
+            state.update(app, |state, cx| {
+                state.show_collection_folder("demo", cx, &mut widgets);
+            });
+        });
+
+        assert!(opens.lock().expect("opener").is_empty());
+        assert!(
+            cx.update(|app| state.read(app).workspace_notice().is_none()),
+            "without a workspace there is no directory to report"
         );
     }
 
@@ -20749,6 +22423,331 @@ mod tests {
         });
         flush_session(cx);
         assert_eq!(read_session(&path).tabs.len(), 2);
+    }
+
+    // ---- Tab reorder -----------------------------------------------------
+
+    /// A booted state with at least `tabs` tabs, and every tab id in strip
+    /// order.
+    fn reorder_state(
+        cx: &mut gpui::TestAppContext,
+        tabs: usize,
+    ) -> (tempfile::TempDir, Entity<AppState>, Vec<TabId>) {
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let ids = cx.update(|app| {
+            state.update(app, |state, cx| {
+                while state.tabs.len() < tabs {
+                    state.push_test_tab(ShellState::default(), cx);
+                }
+                state.tabs.iter().map(|tab| tab.id).collect()
+            })
+        });
+        (dir, state, ids)
+    }
+
+    fn tab_ids(state: &AppState) -> Vec<TabId> {
+        state.tabs.iter().map(|tab| tab.id).collect()
+    }
+
+    fn chip_bounds() -> gpui::Bounds<Pixels> {
+        gpui::Bounds::new(point(px(40.), px(10.)), gpui::size(px(100.), px(28.)))
+    }
+
+    #[test]
+    fn a_pointer_over_the_leading_half_maps_to_that_chips_gap() {
+        let gap = |x: f32| {
+            crate::views::tab_strip::gap_for_pointer(
+                point(px(x), px(20.)),
+                chip_bounds(),
+                7,
+                Some(9),
+            )
+        };
+        assert_eq!(
+            gap(40.),
+            Some(Some(7)),
+            "the leading edge starts the chip's own gap"
+        );
+        assert_eq!(
+            gap(89.9),
+            Some(Some(7)),
+            "the leading half ends at the midpoint"
+        );
+    }
+
+    #[test]
+    fn a_pointer_over_the_trailing_half_maps_to_the_next_chip() {
+        let gap = |x: f32| {
+            crate::views::tab_strip::gap_for_pointer(
+                point(px(x), px(20.)),
+                chip_bounds(),
+                7,
+                Some(9),
+            )
+        };
+        assert_eq!(
+            gap(90.),
+            Some(Some(9)),
+            "the midpoint already belongs to the gap after the chip"
+        );
+        assert_eq!(
+            gap(140.),
+            Some(Some(9)),
+            "the trailing edge still names the next chip"
+        );
+    }
+
+    #[test]
+    fn the_last_chips_trailing_half_maps_to_the_end() {
+        assert_eq!(
+            crate::views::tab_strip::gap_for_pointer(
+                point(px(92.), px(20.)),
+                chip_bounds(),
+                7,
+                None,
+            ),
+            Some(None),
+            "the last chip has no successor, so its trailing half is the strip's end"
+        );
+    }
+
+    #[test]
+    fn a_pointer_outside_every_chip_maps_to_no_gap() {
+        let gap = |x: f32, y: f32| {
+            crate::views::tab_strip::gap_for_pointer(point(px(x), px(y)), chip_bounds(), 7, Some(9))
+        };
+        assert_eq!(gap(39., 20.), None, "left of the chip");
+        assert_eq!(gap(141., 20.), None, "right of the chip");
+        assert_eq!(gap(80., 9.), None, "above the chip");
+        assert_eq!(gap(80., 39.), None, "below the chip");
+    }
+
+    #[gpui::test]
+    async fn a_tab_moves_to_the_front_of_the_strip(cx: &mut gpui::TestAppContext) {
+        let (_dir, state, ids) = reorder_state(cx, 3);
+        let moved = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.move_tab_before(ids[2], Some(ids[0]), cx)
+            })
+        });
+        assert!(moved);
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(tab_ids(state), vec![ids[2], ids[0], ids[1]]);
+            assert_eq!(
+                state.tabs[state.active].id, ids[0],
+                "the active tab stays active by id"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_tab_moves_to_the_back_of_the_strip(cx: &mut gpui::TestAppContext) {
+        let (_dir, state, ids) = reorder_state(cx, 3);
+        let moved =
+            cx.update(|app| state.update(app, |state, cx| state.move_tab_before(ids[0], None, cx)));
+        assert!(moved);
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(tab_ids(state), vec![ids[1], ids[2], ids[0]]);
+            assert_eq!(state.tabs[state.active].id, ids[0]);
+        });
+    }
+
+    #[gpui::test]
+    async fn a_tab_moves_into_the_middle_of_the_strip(cx: &mut gpui::TestAppContext) {
+        let (_dir, state, ids) = reorder_state(cx, 3);
+        let moved = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.move_tab_before(ids[2], Some(ids[1]), cx)
+            })
+        });
+        assert!(moved);
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(tab_ids(state), vec![ids[0], ids[2], ids[1]]);
+            assert_eq!(state.tabs[state.active].id, ids[0]);
+        });
+    }
+
+    #[gpui::test]
+    async fn a_tab_moved_into_its_own_gap_stays_put(cx: &mut gpui::TestAppContext) {
+        let (_dir, state, ids) = reorder_state(cx, 3);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                assert!(
+                    !state.move_tab_before(ids[1], Some(ids[2]), cx),
+                    "the chip's own leading-next gap is where it already is"
+                );
+                assert!(
+                    !state.move_tab_before(ids[1], Some(ids[1]), cx),
+                    "a tab cannot be inserted before itself"
+                );
+                assert!(
+                    !state.move_tab_before(ids[2], None, cx),
+                    "the last tab's trailing half is the end it already occupies"
+                );
+                assert_eq!(tab_ids(state), ids);
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn moving_unknown_tab_ids_changes_nothing(cx: &mut gpui::TestAppContext) {
+        let (_dir, state, ids) = reorder_state(cx, 3);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                assert!(
+                    !state.move_tab_before(99, Some(ids[0]), cx),
+                    "an unknown dragged tab is a no-op"
+                );
+                assert!(
+                    !state.move_tab_before(ids[0], Some(99), cx),
+                    "an unknown target chip is a no-op"
+                );
+                assert_eq!(tab_ids(state), ids);
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn reordering_the_strip_keeps_the_active_tab_active(cx: &mut gpui::TestAppContext) {
+        let (_dir, state, ids) = reorder_state(cx, 3);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.active = 1;
+                assert!(state.move_tab_before(ids[2], Some(ids[0]), cx));
+                assert_eq!(
+                    state.tabs[state.active].id, ids[1],
+                    "an inactive tab's move carries the active tab along"
+                );
+                assert!(state.move_tab_before(ids[1], Some(ids[0]), cx));
+                assert_eq!(
+                    state.tabs[state.active].id, ids[1],
+                    "dragging the active tab keeps it active"
+                );
+                assert_eq!(tab_ids(state), vec![ids[2], ids[1], ids[0]]);
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn a_drop_reorders_the_strip(cx: &mut gpui::TestAppContext) {
+        let (_dir, state, ids) = reorder_state(cx, 3);
+        let moved = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.begin_tab_drag(ids[2], cx);
+                state.set_tab_drag_gap(Some(ids[0]), cx);
+                state.finish_tab_drag(ids[2], cx)
+            })
+        });
+        assert!(moved);
+        cx.update(|app| {
+            assert_eq!(tab_ids(state.read(app)), vec![ids[2], ids[0], ids[1]]);
+        });
+    }
+
+    #[gpui::test]
+    async fn a_drop_in_the_same_gap_changes_nothing(cx: &mut gpui::TestAppContext) {
+        let (_dir, state, ids) = reorder_state(cx, 3);
+        let moved = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.begin_tab_drag(ids[1], cx);
+                state.set_tab_drag_gap(Some(ids[2]), cx);
+                state.finish_tab_drag(ids[1], cx)
+            })
+        });
+        assert!(!moved);
+        cx.update(|app| assert_eq!(tab_ids(state.read(app)), ids));
+    }
+
+    #[gpui::test]
+    async fn finishing_a_drag_clears_the_insertion_state(cx: &mut gpui::TestAppContext) {
+        let (_dir, state, ids) = reorder_state(cx, 3);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.begin_tab_drag(ids[2], cx);
+                state.set_tab_drag_gap(Some(ids[0]), cx);
+                state.finish_tab_drag(ids[2], cx);
+                assert_eq!(
+                    state.tab_drag(),
+                    None,
+                    "the indicator is gone after the drop"
+                );
+                assert!(!state.tab_drag_is_live());
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn reordering_a_tab_records_the_new_order_and_the_active_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let session_dir = tempfile::tempdir().expect("session dir");
+        let path = session_dir.path().join("workspace-test.json");
+        let state = cx.update(|cx| {
+            cx.new(|cx| AppState::new_with_store_and_session(cx, store, SessionStore::at(&path)))
+        });
+        let named = |name: &str| {
+            let mut draft = RequestSpec::new(name);
+            draft.url = name.to_owned();
+            draft
+        };
+        let ids = cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.tabs[0].shell.set_draft(named("boot"));
+                for name in ["one", "two", "three"] {
+                    let mut shell = ShellState::default();
+                    shell.set_draft(named(name));
+                    state.push_test_tab(shell, cx);
+                }
+                state.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>()
+            })
+        });
+        flush_session(cx);
+        let baseline = read_session(&path);
+        assert_eq!(session_urls(&baseline), vec!["boot", "one", "two", "three"]);
+        let active_url = baseline.tabs[baseline.active_tab].draft.url.clone();
+
+        // Two moves inside one debounce window coalesce into a single final
+        // write; nothing lands while the debounce is still waiting.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                assert!(state.move_tab_before(ids[3], Some(ids[1]), cx));
+                assert!(state.move_tab_before(ids[2], Some(ids[0]), cx));
+            });
+        });
+        assert_eq!(
+            session_urls(&read_session(&path)),
+            session_urls(&baseline),
+            "the moves are not written before the debounce"
+        );
+
+        flush_session(cx);
+        let document = read_session(&path);
+        assert_eq!(session_urls(&document), vec!["two", "boot", "three", "one"]);
+        assert_eq!(
+            document.tabs[document.active_tab].draft.url, active_url,
+            "the active tab is recorded as still active after the reorder"
+        );
+    }
+
+    fn session_urls(document: &SessionDocument) -> Vec<String> {
+        document
+            .tabs
+            .iter()
+            .map(|tab| tab.draft.url.clone())
+            .collect()
     }
 
     #[cfg(windows)]

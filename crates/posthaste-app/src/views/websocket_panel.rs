@@ -1387,7 +1387,6 @@ impl WebSocketPanel {
                 let value_selector = format!("ws-handshake-value-{index}");
                 let copy_selector = format!("ws-handshake-copy-{index}");
                 let full = format!("{name}: {value}");
-                let tooltip = full.clone();
                 let contents = full.clone();
                 let copy_panel = panel.clone();
                 let copied = self.copied_header == Some(index);
@@ -1400,11 +1399,7 @@ impl WebSocketPanel {
                     .h(layout::CONTROL)
                     .px(space::S8)
                     .hover(move |style| style.bg(roles.hover_wash()))
-                    .tooltip(move |_, cx| {
-                        let text = tooltip.clone();
-                        cx.new(|_| ui::TextTooltip::new(text)).into()
-                    })
-                    .child(
+                    .child(ui::clipped_label(
                         div()
                             .debug_selector(move || name_selector.clone())
                             .flex_none()
@@ -1415,10 +1410,12 @@ impl WebSocketPanel {
                             .text_ellipsis()
                             .overflow_hidden()
                             .text_role(type_role::CODE_COMPACT)
-                            .text_color(roles.ink_primary())
-                            .child(name.clone()),
-                    )
-                    .child(
+                            .text_color(roles.ink_primary()),
+                        SharedString::from(format!("ws-handshake-name-{index}")),
+                        name.clone(),
+                        type_role::CODE_COMPACT,
+                    ))
+                    .child(ui::clipped_label(
                         div()
                             .debug_selector(move || value_selector.clone())
                             .flex_1()
@@ -1427,9 +1424,11 @@ impl WebSocketPanel {
                             .text_ellipsis()
                             .overflow_hidden()
                             .text_role(type_role::CODE_COMPACT)
-                            .text_color(theme::text::secondary())
-                            .child(value.clone()),
-                    )
+                            .text_color(theme::text::secondary()),
+                        SharedString::from(format!("ws-handshake-value-{index}")),
+                        value.clone(),
+                        type_role::CODE_COMPACT,
+                    ))
                     .child(
                         ui::ghost_button_with(
                             ("ws-handshake-copy", index),
@@ -1555,21 +1554,19 @@ impl WebSocketPanel {
                     width: Option<f32>,
                     floor: f32,
                     role: TypeRole| {
-            let tooltip = text.clone();
-            cookie_column(width, floor)
-                .id(id)
-                .pl(layout::COLUMN_INSET)
-                .line_clamp(1)
-                .text_ellipsis()
-                .overflow_hidden()
-                .text_role(role)
-                .text_color(color)
-                .tooltip(move |_, cx| {
-                    let text = tooltip.clone();
-                    cx.new(|_| ui::TextTooltip::new(text)).into()
-                })
-                .child(text)
-                .into_any_element()
+            ui::clipped_label(
+                cookie_column(width, floor)
+                    .pl(layout::COLUMN_INSET)
+                    .line_clamp(1)
+                    .text_ellipsis()
+                    .overflow_hidden()
+                    .text_role(role)
+                    .text_color(color),
+                id,
+                text,
+                role,
+            )
+            .into_any_element()
         };
 
         // One card per domain, in the order the handshake set them, titled only

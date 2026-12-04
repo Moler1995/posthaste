@@ -90,15 +90,17 @@ fn save_status(indicator: WorkspaceSaveIndicator, roles: theme::AccentRoles) -> 
                     .justify_center()
                     .child(glyph),
             )
-            .child(
+            .child(super::ui::clipped_label(
                 div()
                     .flex_1()
                     .min_w(px(0.))
                     .text_ellipsis()
                     .text_role(type_role::META)
-                    .text_color(color)
-                    .child(message),
-            )
+                    .text_color(color),
+                "status-save-message",
+                message,
+                type_role::META,
+            ))
             .into_any_element(),
     )
 }

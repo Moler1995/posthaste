@@ -623,6 +623,7 @@ fn save_create_action_row(
     });
     if !enabled {
         return div()
+            .id(selector)
             .debug_selector(move || selector.to_owned())
             .flex()
             .items_center()
@@ -773,6 +774,7 @@ fn save_destination_row(
     let row_shell = shell;
     let guide = destination.folder_id.map(|_| "└");
     let roles = theme::accent_roles(accent);
+    let label_id = SharedString::from(format!("{selector}-label"));
     super::ui::row_shell_for(selected, accent)
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
@@ -805,7 +807,12 @@ fn save_destination_row(
                         .text_color(theme::text::tertiary())
                         .child(guide)
                 }))
-                .child(div().min_w(px(0.)).text_ellipsis().child(label)),
+                .child(super::ui::clipped_label(
+                    div().min_w(px(0.)).text_ellipsis(),
+                    label_id,
+                    label,
+                    type_role::BODY,
+                )),
         )
         .into_any_element()
 }

@@ -13,9 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit, cancellation, and a bounded response body.
 - An editable request pane: method, URL, headers, query parameters, form rows,
   timeout, and none / JSON / text / form bodies with inline validation.
-- File and multipart file bodies: a picked file is copied once into the
-  workspace under `files/` (a file already inside it is referenced in place)
-  and sent as the whole body or as form parts.
+- File and multipart file bodies: a picked file is recorded by its path — an
+  absolute path when it lives outside the workspace, a workspace-relative one
+  when it lives inside — and sent as the whole body or as form parts.
 - A response viewer with status, timing, size, a header table with per-row
   copy, a collapsible JSON tree, raw text, and a Cookies tab.
 - Binary responses: bytes are counted but never decoded, and the response can
@@ -43,6 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and v2.1 import/export.
 - An interface language setting (English and 简体中文), dark/light/system
   themes, wrapping, and numeric limits in a settings dialog.
+- A per-user Windows installer,
+  `posthaste-<version>-windows-x86_64-setup.exe`: it installs under
+  `%LOCALAPPDATA%\Programs\Posthaste` without administrator rights, adds a
+  Start Menu shortcut and one Add/Remove Programs entry, upgrades in place,
+  supports `/S` silent install and uninstall, and removes only its own files,
+  shortcut, and registry entry, leaving workspace and machine-local data
+  untouched. Releases now publish a `SHA256SUMS` covering both the portable zip
+  and the installer.
 
 ### Changed
 

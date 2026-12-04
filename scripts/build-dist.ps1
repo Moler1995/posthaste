@@ -8,9 +8,9 @@
     profile build, stages the executable and README, writes SHA256SUMS, and
     creates dist/posthaste-<version>-windows-x86_64.zip.
 
-    The staging directory is kept after a successful run, so the release
-    workflow can upload target/dist-staging/SHA256SUMS as a release asset. A
-    failed run removes it.
+    The staging directory is kept after a successful run, so
+    scripts/build-installer.ps1 can compile the installer from the same files.
+    A failed run removes it.
 
     The shader compiler is resolved in this order: GPUI_FXC_PATH, fxc.exe on
     PATH, then tools/fxc-shim built from source. The chosen compiler is exported

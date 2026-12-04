@@ -167,10 +167,9 @@ impl RequestEditor {
             .into_any_element()
     }
 
-    /// The File mode: one card holding the pick action and the recorded
-    /// relative path, then a muted line describing the file it resolves to. A
-    /// missing file or a failed import is only a hint here; Send is what
-    /// rejects the request.
+    /// The File mode: one card holding the pick action and the recorded path,
+    /// then a muted line describing the file it resolves to. A missing file or
+    /// a failed import is only a hint here; Send is what rejects the request.
     fn render_file_body(
         &self,
         view: &FileView<'_>,
@@ -178,6 +177,7 @@ impl RequestEditor {
         roles: theme::AccentRoles,
     ) -> gpui::AnyElement {
         let choose_editor = editor.clone();
+        let drop_editor = editor.clone();
         let path = view.path.trim();
         div()
             .debug_selector(|| "request-body".to_owned())
@@ -195,6 +195,18 @@ impl RequestEditor {
                     .px(space::S4)
                     .bg(theme::surface::raised())
                     .rounded(radius::CONTROL)
+                    // The whole card is the target, so a drop anywhere on the
+                    // path or the button attaches the file.
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style
+                            .bg(roles.selection_wash())
+                            .shadow(vec![drop_highlight(roles.accent())])
+                    })
+                    .on_drop(move |paths: &ExternalPaths, window, cx| {
+                        drop_editor.update(cx, |editor, cx| {
+                            editor.drop_files_on_body(paths.paths(), window, cx);
+                        });
+                    })
                     .child(
                         super::ui::ghost_button_with(
                             "request-file-choose",
@@ -211,7 +223,7 @@ impl RequestEditor {
                             });
                         }),
                     )
-                    .child(
+                    .child(super::ui::clipped_label(
                         div()
                             .debug_selector(|| "request-file-path".to_owned())
                             .flex_1()
@@ -224,13 +236,15 @@ impl RequestEditor {
                                 theme::text::tertiary()
                             } else {
                                 theme::text::secondary()
-                            })
-                            .child(if path.is_empty() {
-                                i18n::t(Key::EditorNoFile).to_owned()
-                            } else {
-                                view.path.to_owned()
                             }),
-                    ),
+                        "request-file-path-cell",
+                        if path.is_empty() {
+                            i18n::t(Key::EditorNoFile).to_owned()
+                        } else {
+                            view.path.to_owned()
+                        },
+                        type_role::CODE_COMPACT,
+                    )),
             )
             .children(view.status.as_deref().map(|status| {
                 div()
@@ -453,7 +467,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn file_mode_imports_into_the_workspace_and_shows_a_muted_status(
+    async fn file_mode_records_the_picked_path_and_shows_a_muted_status(
         cx: &mut gpui::TestAppContext,
     ) {
         let (editor, cx) = editor_view(cx);
@@ -967,6 +981,230 @@ mod tests {
         cx.update(|_, app| {
             assert_eq!(body.read(app).content(), "{\n\"x\" : 1}");
             assert_eq!(body.read(app).syntax(), Syntax::Plain);
+        });
+    }
+
+    #[gpui::test]
+    async fn dropping_one_file_onto_the_body_records_its_absolute_path(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = editor_view(cx);
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let drop_dir = tempfile::tempdir().expect("drop directory");
+        let source = drop_dir.path().join("report.pdf");
+        std::fs::write(&source, b"%PDF-1.7").expect("write the dropped file");
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_workspace(Some(WorkspaceStore::at(workspace.path())), cx);
+                editor.set_tab(RequestTab::Body, cx);
+                editor.drop_files_on_body(std::slice::from_ref(&source), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            let recorded = editor.file_path.clone();
+            assert_eq!(
+                recorded,
+                source.to_string_lossy(),
+                "the dropped file keeps its original name and absolute path"
+            );
+            assert_eq!(editor.body_mode, BodyMode::File);
+            assert_eq!(
+                editor.spec().body,
+                RequestBody::File {
+                    path: recorded.clone()
+                }
+            );
+            assert_eq!(
+                editor.file_status().as_deref(),
+                Some("8 B · application/pdf"),
+                "the status line names the recorded file's size and type"
+            );
+            assert!(editor.file_notice.is_none());
+        });
+        assert!(
+            !workspace.path().join("files").exists(),
+            "the dropped file is not copied into the workspace"
+        );
+        assert!(
+            cx.debug_bounds("request-file-status").is_some(),
+            "the status line is painted under the card"
+        );
+    }
+
+    #[gpui::test]
+    async fn dropping_a_workspace_file_records_it_without_copying_it_again(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = editor_view(cx);
+        let dir = tempfile::tempdir().expect("workspace directory");
+        let files = dir.path().join("files");
+        std::fs::create_dir_all(&files).expect("create files directory");
+        let source = files.join("existing.png");
+        std::fs::write(&source, b"\x89PNG\r\n").expect("write the workspace file");
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_workspace(Some(WorkspaceStore::at(dir.path())), cx);
+                editor.drop_files_on_body(std::slice::from_ref(&source), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            assert_eq!(editor.read(app).file_path, "files/existing.png");
+        });
+        assert_eq!(
+            std::fs::read_dir(&files).expect("list files").count(),
+            1,
+            "a file already under the workspace is recorded in place"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_body_drop_of_zero_or_two_files_is_refused(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let drop_dir = tempfile::tempdir().expect("drop directory");
+        let first = drop_dir.path().join("a.png");
+        let second = drop_dir.path().join("b.png");
+        std::fs::write(&first, b"a").expect("write the first file");
+        std::fs::write(&second, b"b").expect("write the second file");
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_workspace(Some(WorkspaceStore::at(workspace.path())), cx);
+                editor.set_file_body("files/keep.bin".to_owned(), window, cx);
+                editor.drop_files_on_body(&[first, second], window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.file_path, "files/keep.bin", "the body is unchanged");
+            assert_eq!(
+                editor.file_notice.as_deref(),
+                Some(i18n::t(Key::EditorDropOneFile))
+            );
+        });
+
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.file_notice = None;
+                editor.drop_files_on_body(&[], window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.file_path, "files/keep.bin");
+            assert_eq!(
+                editor.file_status().as_deref(),
+                Some(i18n::t(Key::EditorDropOneFile)),
+                "an empty drop reports the same refusal"
+            );
+        });
+        assert!(
+            !workspace.path().join("files").exists(),
+            "a refused drop copies nothing"
+        );
+    }
+
+    #[gpui::test]
+    async fn dropping_a_folder_on_the_body_is_refused(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let drop_dir = tempfile::tempdir().expect("drop directory");
+        let folder = drop_dir.path().join("upload-bundle");
+        std::fs::create_dir_all(&folder).expect("create the dropped folder");
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_workspace(Some(WorkspaceStore::at(workspace.path())), cx);
+                editor.set_file_body("files/keep.bin".to_owned(), window, cx);
+                editor.drop_files_on_body(std::slice::from_ref(&folder), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.file_path, "files/keep.bin");
+            assert_eq!(
+                editor.file_status().as_deref(),
+                Some(i18n::t(Key::EditorDropFolderRefused)),
+                "the status line says folders cannot be attached"
+            );
+        });
+        assert!(
+            !workspace.path().join("files").exists(),
+            "the folder is rejected before any copy"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_failed_drop_copy_reports_the_import_failure(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let drop_dir = tempfile::tempdir().expect("drop directory");
+        let missing = drop_dir.path().join("missing.bin");
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_workspace(Some(WorkspaceStore::at(workspace.path())), cx);
+                editor.set_file_body("files/keep.bin".to_owned(), window, cx);
+                editor.drop_files_on_body(std::slice::from_ref(&missing), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            let notice = editor
+                .file_notice
+                .clone()
+                .expect("the import failure notice");
+            let template = MessageKey::ImportFailed.template(i18n::current());
+            let prefix = template.split("{}").next().expect("a template prefix");
+            assert!(
+                notice.starts_with(prefix),
+                "{notice:?} should start with {prefix:?}"
+            );
+            assert!(notice.contains("missing.bin"));
+            assert_eq!(editor.file_path, "files/keep.bin", "the body is unchanged");
+            assert_eq!(
+                editor.spec().body,
+                RequestBody::File {
+                    path: "files/keep.bin".to_owned()
+                }
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_drop_that_finishes_after_a_load_is_discarded(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let drop_dir = tempfile::tempdir().expect("drop directory");
+        let source = drop_dir.path().join("late.png");
+        std::fs::write(&source, b"png").expect("write the dropped file");
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_workspace(Some(WorkspaceStore::at(workspace.path())), cx);
+                editor.drop_files_on_body(std::slice::from_ref(&source), window, cx);
+                // The request changes before the import finishes; the result
+                // belongs to the draft that asked for it.
+                let mut next = RequestSpec::new("Next");
+                next.body = RequestBody::Text("other".to_owned());
+                editor.load(&next, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert_eq!(editor.body_mode, BodyMode::Text);
+            assert!(editor.file_path.is_empty(), "the stale drop wrote no path");
+            assert_eq!(editor.spec().body, RequestBody::Text("other".to_owned()));
+            assert!(
+                editor.file_notice.is_none(),
+                "a stale outcome writes no notice"
+            );
         });
     }
 }

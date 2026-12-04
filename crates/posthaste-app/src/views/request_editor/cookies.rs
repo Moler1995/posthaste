@@ -541,13 +541,11 @@ impl RequestEditor {
         let cell =
             |column: usize, text: String, color: Rgba, width: Option<f32>, role: TypeRole| {
                 let selected = selection.is_some_and(|selection| selection.contains(index, column));
-                let tooltip = text.clone();
                 let down_editor = editor.clone();
                 let move_editor = editor.clone();
                 let up_editor = editor.clone();
                 let focus = focus.clone();
                 let element = div()
-                    .id(("cookie-cell", index * COOKIE_COLUMNS + column))
                     .debug_selector(move || format!("cookie-cell-{index}-{column}"))
                     .min_w(px(0.))
                     .pl(layout::COLUMN_INSET)
@@ -565,31 +563,32 @@ impl RequestEditor {
                 } else {
                     element
                 };
-                element
-                    // Cells are labels, not text fields, so a drag paints a
-                    // rectangle of cells; Ctrl+C in the dialog copies it as TSV.
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                        window.focus(&focus);
-                        down_editor.update(cx, |editor, cx| {
-                            editor.begin_cookie_selection(index, column, event.modifiers.shift, cx);
+                super::ui::clipped_label_showing(
+                    element,
+                    SharedString::from(format!("cookie-cell-{index}-{column}")),
+                    text.clone(),
+                    role,
+                )
+                // Cells are labels, not text fields, so a drag paints a
+                // rectangle of cells; Ctrl+C in the dialog copies it as TSV.
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    window.focus(&focus);
+                    down_editor.update(cx, |editor, cx| {
+                        editor.begin_cookie_selection(index, column, event.modifiers.shift, cx);
+                    });
+                })
+                .on_mouse_move(move |event, _, cx| {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        move_editor.update(cx, |editor, cx| {
+                            editor.extend_cookie_selection(index, column, cx);
                         });
-                    })
-                    .on_mouse_move(move |event, _, cx| {
-                        if event.pressed_button == Some(MouseButton::Left) {
-                            move_editor.update(cx, |editor, cx| {
-                                editor.extend_cookie_selection(index, column, cx);
-                            });
-                        }
-                    })
-                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                        up_editor.update(cx, |editor, cx| editor.finish_cookie_selection(cx));
-                    })
-                    .tooltip(move |_, cx| {
-                        let text = tooltip.clone();
-                        cx.new(|_| super::ui::TextTooltip::new(text)).into()
-                    })
-                    .child(text)
+                    }
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    up_editor.update(cx, |editor, cx| editor.finish_cookie_selection(cx));
+                })
+                .child(text)
             };
 
         let expiry = cell(

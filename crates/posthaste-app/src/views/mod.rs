@@ -23,7 +23,7 @@ pub(crate) mod script_preview;
 pub(crate) mod scrollbar;
 mod settings;
 pub(crate) mod shortcuts;
-mod sidebar;
+pub(crate) mod sidebar;
 #[cfg(test)]
 mod source_guard;
 pub(crate) mod status_bar;
@@ -174,6 +174,10 @@ pub struct AppShell {
     /// Keeps the System theme aligned with the OS appearance while the window
     /// is alive.
     _appearance_observation: Subscription,
+    /// Ends a sidebar drag when the window loses activation: a release outside
+    /// the window never reaches a drop handler, and no further mouse move is
+    /// delivered to clear the transient state.
+    _activation_observation: Subscription,
 }
 
 impl AppShell {
@@ -298,6 +302,18 @@ impl AppShell {
             cx.notify();
         });
 
+        // A drag released outside the window may never see a mouse-up this
+        // window can deliver, so losing activation ends the sidebar drag and
+        // clears its highlight and timers. The observer is also the safety net
+        // for a platform that swallows the release entirely.
+        let activation_observation = cx.observe_window_activation(window, |shell, window, cx| {
+            if !window.is_window_active() {
+                shell
+                    .state
+                    .update(cx, |state, cx| state.cancel_sidebar_drag(cx));
+            }
+        });
+
         // A recorded split is seeded against the width the panes actually get,
         // so a ratio saved on a wide window still keeps both panes usable on a
         // narrower one.
@@ -325,6 +341,7 @@ impl AppShell {
             observed_editor: None,
             editor_observation: None,
             _appearance_observation: appearance_observation,
+            _activation_observation: activation_observation,
         }
     }
 
@@ -1017,6 +1034,18 @@ impl AppShell {
         });
     }
 
+    /// Opens the open workspace's directory without closing any menu; the
+    /// blank-space menu dismisses itself before calling this.
+    pub(crate) fn open_workspace_folder(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, _| state.open_workspace_folder(cx));
+    }
+
+    pub(crate) fn show_collection_folder(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            state.show_collection_folder(&slug, cx, widgets)
+        });
+    }
+
     pub(crate) fn choose_workspace_directory(
         &mut self,
         window: &mut Window,
@@ -1173,6 +1202,43 @@ impl Render for AppShell {
             self.widgets.sync_editor_overlays(app, cx);
         }
 
+        // gpui clears a drag on mouse-up by itself, so a release outside every
+        // chip never reaches a drop handler. Once a drag has been confirmed
+        // live, its disappearance is the signal that the strip's transient gap
+        // is stale. The state is updated from a defer because the read borrow
+        // below must end first.
+        let drag_ended = {
+            let app = self.state.read(cx);
+            app.tab_drag().is_some() && app.tab_drag_is_live() && !cx.has_active_drag()
+        };
+        if drag_ended {
+            let state = self.state.clone();
+            cx.defer(move |cx| {
+                state.update(cx, |state, cx| {
+                    if state.tab_drag_is_live() && !cx.has_active_drag() {
+                        state.cancel_tab_drag(cx);
+                    }
+                });
+            });
+        }
+        // The sidebar drag has the same hole: a release outside the tree (or
+        // outside the window) clears gpui's active drag without reaching the
+        // tree's drop handler. Sweep its transient state the same way.
+        let sidebar_drag_ended = {
+            let app = self.state.read(cx);
+            app.sidebar_drag().is_some() && app.sidebar_drag_is_live() && !cx.has_active_drag()
+        };
+        if sidebar_drag_ended {
+            let state = self.state.clone();
+            cx.defer(move |cx| {
+                state.update(cx, |state, cx| {
+                    if state.sidebar_drag_is_live() && !cx.has_active_drag() {
+                        state.cancel_sidebar_drag(cx);
+                    }
+                });
+            });
+        }
+
         let app = self.state.read(cx);
 
         // Opening, closing, or activating a tab changes its position. Scroll
@@ -1299,7 +1365,33 @@ impl Render for AppShell {
             // handle their own backdrop clicks, so this pass never reaches one.
             .on_click(cx.listener(|shell: &mut AppShell, _, _, cx| {
                 shell.close_anchored_overlays(cx);
-            }));
+            }))
+            // Escape cancels a tab drag or a sidebar drag. The chips and tree rows
+            // do not hold focus, so the shell catches it on the way up; with no
+            // drag in progress the key is left alone and focused fields keep
+            // their own Escape behavior.
+            .on_key_down(cx.listener(
+                |shell: &mut AppShell, event: &gpui::KeyDownEvent, window, cx| {
+                    let (tab_drag, sidebar_drag) = {
+                        let app = shell.state.read(cx);
+                        (app.tab_drag().is_some(), app.sidebar_drag().is_some())
+                    };
+                    if event.keystroke.key != "escape" || (!tab_drag && !sidebar_drag) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    cx.stop_active_drag(window);
+                    let state = shell.state.clone();
+                    state.update(cx, |state, cx| {
+                        if tab_drag {
+                            state.cancel_tab_drag(cx);
+                        }
+                        if sidebar_drag {
+                            state.cancel_sidebar_drag(cx);
+                        }
+                    });
+                },
+            ));
         // The caption row is the strip's row: on Windows it is always drawn
         // (the drag area carries the welcome screen), and elsewhere it exists
         // only while a tab strip does.
@@ -2371,10 +2463,11 @@ mod tests {
 
     use crate::app::{
         AppState, ContentView, ExportFormat, NumberSetting, RequestSaveState, SaveDestination,
-        ShellState,
+        ShellState, SidebarDrag, SidebarDragEdge,
     };
     use crate::i18n::{Key, Lang};
     use crate::test_support::LocalServer;
+    use crate::workspace::MoveTarget;
     use gpui::{
         Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
         VisualTestContext, point,
@@ -11104,6 +11197,247 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn escape_cancels_a_tab_drag_and_keeps_the_order(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.push_test_tab(ShellState::default(), cx);
+            });
+        });
+        redraw(cx);
+        // Focus an editor field, where Escape also matches a text binding: the
+        // shell's handler must still see the key while a drag is active.
+        click(cx, "request-tab-chip-0");
+        cx.run_until_parked();
+        redraw(cx);
+
+        let order = cx.update(|_, app| {
+            state
+                .read(app)
+                .tab_summaries()
+                .into_iter()
+                .map(|summary| summary.id)
+                .collect::<Vec<_>>()
+        });
+        let generation = cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.begin_tab_drag(order[0], cx);
+                state.set_tab_drag_gap(Some(order[1]), cx);
+                state.begin_tab_drag_scroll(true)
+            })
+        });
+        let generation = generation.expect("the drag starts an edge-scroll timer");
+        assert!(cx.update(|_, app| state.read(app).tab_drag().is_some()));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert_eq!(state.tab_drag(), None, "Escape clears the drag state");
+            assert!(
+                !state.tab_drag_scroll_is_current(generation, true),
+                "Escape cancels the auto-scroll token"
+            );
+            assert!(!state.tab_drag_is_live());
+            assert_eq!(
+                state
+                    .tab_summaries()
+                    .into_iter()
+                    .map(|summary| summary.id)
+                    .collect::<Vec<_>>(),
+                order,
+                "cancelling a drag leaves the order unchanged"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_held_drag_at_the_trailing_edge_scrolls_to_the_end(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        cx.simulate_resize(gpui::size(px(1080.), px(600.)));
+        cx.run_until_parked();
+        redraw(cx);
+        for _ in 0..10 {
+            click(cx, "new-tab");
+            redraw(cx);
+        }
+        // Opening the last tab scrolled the strip to its end; bring it back so
+        // the trailing edge has somewhere to go.
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| state.activate_tab(0, cx, widgets))
+            });
+        });
+        cx.run_until_parked();
+        redraw(cx);
+
+        let scroll = cx.update(|_, app| view.read(app).tab_strip_scroll.clone());
+        let max_offset = scroll.max_offset().width;
+        let start = scroll.offset().x;
+        assert!(max_offset > px(0.), "the strip overflows");
+        assert!(
+            px(0.) - start < max_offset,
+            "the trailing edge has room to move"
+        );
+
+        // The test platform has no drag simulation for this path, so the
+        // handler's frame is driven directly with the state it reads.
+        let generation = cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                let id = state.active_tab_position().0;
+                state.begin_tab_drag(id, cx);
+                state.begin_tab_drag_scroll(true)
+            })
+        });
+        let generation = generation.expect("the trailing edge starts a scroll timer");
+        let step = |cx: &mut VisualTestContext| {
+            cx.update(|_, app| {
+                state.update(app, |state, _| {
+                    super::tab_strip::edge_scroll_step(state, &scroll, generation, true)
+                })
+            })
+        };
+
+        assert!(step(cx), "the first frame advances");
+        assert_eq!(
+            start - scroll.offset().x,
+            super::tab_strip::DRAG_SCROLL_STEP,
+            "the trailing edge moves the strip one fixed step"
+        );
+
+        let mut frames = 1;
+        while step(cx) {
+            frames += 1;
+            assert!(frames < 1_000, "the auto-scroll terminates at the end");
+        }
+        assert_eq!(
+            px(0.) - scroll.offset().x,
+            max_offset,
+            "the strip stops exactly at its end"
+        );
+        cx.update(|_, app| {
+            assert!(
+                !state.read(app).tab_drag_scroll_is_current(generation, true),
+                "reaching the end retires the timer's token"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn escape_cancels_a_sidebar_drag_and_leaves_the_workspace_alone(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.push_test_tab(ShellState::default(), cx);
+            });
+        });
+        redraw(cx);
+        // Focus an editor field, where Escape also matches a text binding: the
+        // shell's handler must still see the key while a sidebar drag is active.
+        click(cx, "request-tab-chip-0");
+        cx.run_until_parked();
+        redraw(cx);
+
+        let drag = SidebarDrag {
+            collection: "Demo".to_owned(),
+            target: MoveTarget::Folder {
+                slug: "Demo".to_owned(),
+                id: FolderId::new(),
+            },
+        };
+        let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(600.)));
+        cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.begin_sidebar_drag(cx);
+                state.mark_sidebar_drag_live();
+                state.observe_sidebar_drag(&drag, bounds, point(px(10.), px(10.)), cx);
+                assert!(state.sidebar_drag().is_some());
+                assert!(
+                    state
+                        .begin_sidebar_drag_scroll(SidebarDragEdge::Trailing)
+                        .is_some(),
+                    "the drag starts an auto-scroll timer"
+                );
+            });
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert_eq!(state.sidebar_drag(), None, "Escape clears the drag state");
+            assert!(!state.sidebar_drag_is_live());
+            assert!(!state.sidebar_drag_dwell_pending());
+            assert_eq!(
+                state.sidebar_drag_scroll_edge(),
+                None,
+                "Escape retires the auto-scroll timer"
+            );
+            assert_eq!(
+                state.tab_drag(),
+                None,
+                "clearing the sidebar drag leaves the tab drag state alone"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_sidebar_drag_with_no_active_gesture_is_swept_away(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        redraw(cx);
+
+        let drag = SidebarDrag {
+            collection: "Demo".to_owned(),
+            target: MoveTarget::Folder {
+                slug: "Demo".to_owned(),
+                id: FolderId::new(),
+            },
+        };
+        let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(600.)));
+        cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.begin_sidebar_drag(cx);
+                state.mark_sidebar_drag_live();
+                state.observe_sidebar_drag(&drag, bounds, point(px(10.), px(10.)), cx);
+                assert!(
+                    state
+                        .begin_sidebar_drag_scroll(SidebarDragEdge::Trailing)
+                        .is_some()
+                );
+            });
+        });
+        assert!(cx.update(|_, app| state.read(app).sidebar_drag_is_live()));
+
+        // gpui clears its active drag before the mouse-up can reach a drop
+        // handler. The next frame must sweep the state the release left behind.
+        redraw(cx);
+        cx.run_until_parked();
+        redraw(cx);
+
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert_eq!(
+                state.sidebar_drag(),
+                None,
+                "the sweep clears the ended drag"
+            );
+            assert!(!state.sidebar_drag_is_live());
+            assert!(!state.sidebar_drag_dwell_pending());
+            assert_eq!(
+                state.sidebar_drag_scroll_edge(),
+                None,
+                "the sweep retires the auto-scroll timer"
+            );
+        });
+    }
+
     // The band is caption space only where the native title bar is hidden, which
     // is Windows alone.
     #[cfg(target_os = "windows")]
@@ -15605,6 +15939,176 @@ mod tests {
         });
     }
 
+    /// A collection is the only sidebar row with a directory of its own, so
+    /// its menu offers Show in File Manager after Rename and before export.
+    #[gpui::test]
+    async fn the_collection_menu_shows_the_collection_folder_in_the_file_manager(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx, store, collection, request) = seeded_shell(cx, "Demo", "Ping");
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        let expected = store.collection_dir(&slug).expect("collection dir");
+        expand_tree(&state, cx, &slug, &[]);
+        click_row(cx, leaked(format!("request-row-{}", request.id)));
+        let before = cx.update(|_, app| {
+            let app = state.read(app);
+            (
+                app.shell().selected_collection().map(str::to_owned),
+                app.opened_request(),
+                app.collection_expanded(&slug),
+                app.collections_collapsed(),
+                app.active_tab_position(),
+                app.tab_summaries().len(),
+            )
+        });
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = opened.clone();
+        cx.update(|_, app| {
+            state.update(app, |state, _| {
+                state.set_directory_opener(move |path| {
+                    record.lock().expect("open log").push(path.to_path_buf());
+                    Ok(())
+                });
+            });
+        });
+
+        right_click(cx, leaked(format!("collection-row-{slug}")));
+        let rename = cx
+            .debug_bounds(leaked(format!("rename-collection-{slug}")))
+            .expect("Rename paints");
+        let reveal = cx
+            .debug_bounds(leaked(format!("reveal-collection-{slug}")))
+            .expect("Show in File Manager paints");
+        let export = cx
+            .debug_bounds(leaked(format!("export-collection-{slug}")))
+            .expect("the export action paints");
+        assert!(
+            rename.top() < reveal.top() && reveal.top() < export.top(),
+            "the file-manager entry sits between Rename and the exports"
+        );
+        click(cx, leaked(format!("reveal-collection-{slug}")));
+        redraw(cx);
+
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().row_menu().is_none()),
+            "choosing the entry closes the row menu"
+        );
+        assert_eq!(
+            opened.lock().expect("open log").as_slice(),
+            std::slice::from_ref(&expected),
+            "the collection directory is handed to the file manager"
+        );
+        assert_eq!(
+            cx.update(|_, app| {
+                let app = state.read(app);
+                (
+                    app.shell().selected_collection().map(str::to_owned),
+                    app.opened_request(),
+                    app.collection_expanded(&slug),
+                    app.collections_collapsed(),
+                    app.active_tab_position(),
+                    app.tab_summaries().len(),
+                )
+            }),
+            before,
+            "showing the folder changes no selection, expansion, or tab"
+        );
+
+        // The three-dot control opens the same collection menu.
+        open_row_menu(cx, leaked(format!("row-menu-collection-{slug}")));
+        cx.update(|_, app| {
+            assert_eq!(
+                view.read(app).widgets().row_menu(),
+                Some(&crate::workspace::RowMenuTarget::Collection { slug: slug.clone() }),
+                "the three-dot control opens the collection menu"
+            );
+        });
+        let panel = cx.debug_bounds("row-menu-panel").expect("the menu paints");
+        let reveal = cx
+            .debug_bounds(leaked(format!("reveal-collection-{slug}")))
+            .expect("Show in File Manager paints from the three-dot control");
+        assert!(
+            panel.contains(&reveal.center()),
+            "the entry belongs to the three-dot menu"
+        );
+        let rename = cx
+            .debug_bounds(leaked(format!("rename-collection-{slug}")))
+            .expect("Rename paints");
+        let export = cx
+            .debug_bounds(leaked(format!("export-collection-{slug}")))
+            .expect("the export action paints");
+        assert!(
+            rename.top() < reveal.top() && reveal.top() < export.top(),
+            "both menus share the same item order"
+        );
+    }
+
+    /// A request's or folder's menu has no directory to show, so the entry is
+    /// absent while their own actions stay in place.
+    #[gpui::test]
+    async fn request_and_folder_menus_offer_no_file_manager_entry(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let auth = add_folder(&store, &collection.id, None, "Auth");
+        let login = store
+            .create_request_in(&collection.id, "Login", Some(auth.id))
+            .expect("login");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        expand_tree(&state, cx, &slug, &[auth.id]);
+
+        right_click(cx, leaked(format!("request-row-{}", login.id)));
+        assert!(
+            cx.debug_bounds(leaked(format!("rename-request-{slug}-{}", login.id)))
+                .is_some(),
+            "the request menu still paints its actions"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("reveal-collection-{slug}")))
+                .is_none(),
+            "a request is not a directory to show"
+        );
+
+        right_click(cx, leaked(format!("folder-row-{}", auth.id)));
+        assert!(
+            cx.debug_bounds(leaked(format!("move-folder-{}", auth.id)))
+                .is_some(),
+            "the folder menu still offers its actions"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("rename-folder-{}", auth.id)))
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("reveal-collection-{slug}")))
+                .is_none(),
+            "a folder is not a directory to show"
+        );
+    }
+
+    /// The English label fits the 168 px row menu: 2 px border, 8 px panel
+    /// padding, and 12 px row padding leave 146 px for text.
+    #[gpui::test]
+    async fn the_file_manager_label_fits_the_row_menu(cx: &mut TestAppContext) {
+        let (_dir, _view, cx) = welcome_window(cx);
+        let content_width = 168. - 2. - 8. - 12.;
+
+        for label in ["Show in File Manager", "Rename", "Duplicate", "Move to…"] {
+            let width = shaped_width(cx, label, crate::metrics::type_role::MICRO);
+            assert!(
+                width <= content_width,
+                "{label} needs {width} px of the {content_width} px row"
+            );
+        }
+    }
+
     #[gpui::test]
     async fn right_clicking_a_folder_row_opens_its_menu_without_toggling(cx: &mut TestAppContext) {
         bind_editor_keys(cx);
@@ -15890,7 +16394,7 @@ mod tests {
             .debug_bounds("context-menu-panel")
             .expect("the blank-space menu paints");
         assert_eq!(panel.origin, pointer, "the menu is anchored at the pointer");
-        assert_eq!(panel.size, blank_menu_size(2, 0));
+        assert_eq!(panel.size, blank_menu_size(3, 0));
     }
 
     #[gpui::test]
@@ -15904,7 +16408,7 @@ mod tests {
             cx.debug_bounds("context-menu-panel")
                 .expect("the menu paints")
                 .size,
-            blank_menu_size(2, 0)
+            blank_menu_size(3, 0)
         );
     }
 
@@ -15927,12 +16431,13 @@ mod tests {
             "a right press in a closed section changes no disclosure state"
         );
         // The menu is panel-level, so the closed section still offers its
-        // fixed entries: New Collection and Import from File….
+        // fixed entries: New Collection, Import from File…, and Show in File
+        // Manager.
         assert_eq!(
             cx.debug_bounds("context-menu-panel")
                 .expect("the menu paints")
                 .size,
-            blank_menu_size(2, 0)
+            blank_menu_size(3, 0)
         );
     }
 
@@ -15976,11 +16481,20 @@ mod tests {
             cx.debug_bounds("context-menu-panel")
                 .expect("the menu paints")
                 .size,
-            blank_menu_size(2, 0),
-            "only New Collection and Import can run"
+            blank_menu_size(3, 0),
+            "only the entries that can run are listed"
         );
-        assert!(cx.debug_bounds("blank-menu-new-collection").is_some());
-        assert!(cx.debug_bounds("blank-menu-import").is_some());
+        let new_collection = cx
+            .debug_bounds("blank-menu-new-collection")
+            .expect("New Collection paints");
+        let import = cx.debug_bounds("blank-menu-import").expect("Import paints");
+        let reveal = cx
+            .debug_bounds("blank-menu-reveal")
+            .expect("Show in File Manager paints");
+        assert!(
+            new_collection.top() < import.top() && import.top() < reveal.top(),
+            "the file-manager entry follows Import"
+        );
         for omitted in [
             "blank-menu-new-request",
             "blank-menu-new-folder",
@@ -16005,9 +16519,13 @@ mod tests {
             cx.debug_bounds("context-menu-panel")
                 .expect("the menu paints")
                 .size,
-            blank_menu_size(1, 0)
+            blank_menu_size(2, 0)
         );
         assert!(cx.debug_bounds("blank-menu-new-collection").is_some());
+        assert!(
+            cx.debug_bounds("blank-menu-reveal").is_some(),
+            "the file-manager entry does not depend on the import"
+        );
         assert!(
             cx.debug_bounds("blank-menu-import").is_none(),
             "an import already in flight takes its entry out of the menu"
@@ -16091,6 +16609,85 @@ mod tests {
         );
     }
 
+    /// The blank-space menu's Show in File Manager opens the workspace root
+    /// and closes the menu.
+    #[gpui::test]
+    async fn the_blank_menu_shows_the_workspace_folder_in_the_file_manager(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+        let root = cx
+            .update(|_, app| {
+                state
+                    .read(app)
+                    .workspace_root()
+                    .map(std::path::Path::to_path_buf)
+            })
+            .expect("the open workspace has a directory");
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = opened.clone();
+        cx.update(|_, app| {
+            state.update(app, |state, _| {
+                state.set_directory_opener(move |path| {
+                    record.lock().expect("open log").push(path.to_path_buf());
+                    Ok(())
+                });
+            });
+        });
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+        click(cx, "blank-menu-reveal");
+        redraw(cx);
+
+        assert!(
+            !blank_menu_open(&view, cx),
+            "choosing Show in File Manager closes the menu"
+        );
+        assert_eq!(
+            opened.lock().expect("open log").as_slice(),
+            std::slice::from_ref(&root),
+            "the workspace root is handed to the file manager"
+        );
+    }
+
+    /// Without a workspace there is no directory, so the entry is omitted
+    /// rather than painted disabled.
+    #[gpui::test]
+    async fn a_workspace_without_a_directory_offers_no_file_manager_entry(cx: &mut TestAppContext) {
+        use crate::app::WorkspaceStartup;
+
+        bind_editor_keys(cx);
+        let startup =
+            WorkspaceStartup::for_test_error(posthaste_core::storage::StorageError::NoDataDir);
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_startup(window, cx, startup));
+        redraw(cx);
+        let state = shell_state(&view, cx);
+        assert!(
+            cx.update(|_, app| state.read(app).workspace().store.is_none()),
+            "the startup failure leaves no workspace store"
+        );
+
+        let pointer = blank_space_point(cx);
+        right_click_at(cx, pointer);
+
+        assert!(blank_menu_open(&view, cx));
+        assert_eq!(
+            cx.debug_bounds("context-menu-panel")
+                .expect("the menu paints")
+                .size,
+            blank_menu_size(1, 0),
+            "only New Collection remains without a workspace directory"
+        );
+        assert!(cx.debug_bounds("blank-menu-new-collection").is_some());
+        assert!(
+            cx.debug_bounds("blank-menu-reveal").is_none(),
+            "a workspace without a directory has nothing to show"
+        );
+    }
+
     #[gpui::test]
     async fn clearing_the_search_from_the_no_match_state_restores_the_tree(
         cx: &mut TestAppContext,
@@ -16108,7 +16705,7 @@ mod tests {
             cx.debug_bounds("context-menu-panel")
                 .expect("the menu paints")
                 .size,
-            blank_menu_size(3, 1),
+            blank_menu_size(4, 1),
             "the non-empty filter adds Clear Search"
         );
 
@@ -16571,7 +17168,7 @@ mod tests {
             .debug_bounds("collections-body")
             .expect("the body paints");
         let pointer = point(body.right() - px(3.), body.bottom() - px(3.));
-        let menu = blank_menu_size(3, 1);
+        let menu = blank_menu_size(4, 1);
         let viewport = cx.update(|window, _| window.viewport_size());
         assert!(
             pointer.x + menu.width > viewport.width,
@@ -18182,6 +18779,21 @@ mod tests {
         path
     }
 
+    /// Drives one drop through the app handler and lets the background stat,
+    /// read, and materialization finish. Calling the handler directly stands
+    /// in for the sidebar and welcome panel listeners, which the test platform
+    /// cannot drive without synthesizing a platform file drop.
+    fn drop_import(
+        state: &Entity<AppState>,
+        cx: &mut VisualTestContext,
+        paths: &[std::path::PathBuf],
+    ) {
+        cx.update(|_, app| {
+            state.update(app, |state, cx| state.drop_import_paths(paths, cx));
+        });
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
     async fn the_collections_menu_opens_closes_and_yields_to_the_row_menu(cx: &mut TestAppContext) {
         let (_dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Alpha", "One");
@@ -18825,6 +19437,299 @@ mod tests {
         redraw(cx);
         assert!(cx.debug_bounds("collections-empty").is_some());
         assert!(cx.debug_bounds("transfer-notice").is_some());
+    }
+
+    #[gpui::test]
+    async fn a_dropped_bundle_imports_a_new_collection_without_opening_a_tab(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+        redraw(cx);
+        let path = write_bundle(dir.path(), "petstore.posthaste.json", IMPORT_BUNDLE);
+
+        drop_import(&state, cx, &[path]);
+        redraw(cx);
+
+        cx.update(|_, app| {
+            let app = state.read(app);
+            assert_eq!(
+                app.content(),
+                ContentView::Welcome,
+                "a drop never opens or focuses a tab"
+            );
+            assert!(
+                !app.importing(),
+                "the in-flight guard clears when it finishes"
+            );
+            let collection = app
+                .workspace()
+                .collections
+                .first()
+                .expect("the dropped collection");
+            assert_eq!(collection.collection.name, "Petstore");
+            let lines = &app.transfer_notice().expect("the import is reported").lines;
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Imported 1 collection")
+                        && line.contains("from a Posthaste bundle")),
+                "the notice reports the import: {lines:?}"
+            );
+        });
+        assert!(
+            cx.debug_bounds("transfer-notice").is_some(),
+            "the drop result is reported above the status bar"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_dropped_postman_export_imports_and_reports_its_skipped_items(
+        cx: &mut TestAppContext,
+    ) {
+        let (dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+        let document = r#"{
+  "info": {
+    "name": "Petstore",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "List animals",
+      "request": { "method": "GET", "url": "https://api.example.com/animals" },
+      "event": [{ "listen": "prerequest", "script": { "exec": ["setup"] } }]
+    }
+  ]
+}"#;
+        let path = write_bundle(dir.path(), "petstore.postman_collection.json", document);
+
+        drop_import(&state, cx, &[path]);
+
+        cx.update(|_, app| {
+            let app = state.read(app);
+            assert_eq!(app.content(), ContentView::Welcome, "no tab is opened");
+            let collection = app
+                .workspace()
+                .collections
+                .first()
+                .expect("the dropped collection");
+            assert_eq!(collection.collection.name, "Petstore");
+            let lines = &app.transfer_notice().expect("the import is reported").lines;
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("from a Postman collection")),
+                "the notice names the format: {lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Skipped") && line.contains("pre-request script")),
+                "Postman-only data is listed as skipped: {lines:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_dropped_bundle_gets_a_numeric_suffix_on_a_name_collision(cx: &mut TestAppContext) {
+        let (dir, view, cx, _store, collection, _request) = seeded_shell(cx, "Petstore", "One");
+        let state = shell_state(&view, cx);
+        let path = write_bundle(dir.path(), "petstore.posthaste.json", IMPORT_BUNDLE);
+
+        drop_import(&state, cx, &[path]);
+
+        cx.update(|_, app| {
+            let app = state.read(app);
+            let names: Vec<&str> = app
+                .workspace()
+                .collections
+                .iter()
+                .map(|entry| entry.collection.name.as_str())
+                .collect();
+            assert!(
+                names.contains(&"Petstore"),
+                "the existing collection keeps its name: {names:?}"
+            );
+            assert!(
+                names.contains(&"Petstore (2)"),
+                "the dropped collection gets the suffix: {names:?}"
+            );
+            let existing = app
+                .workspace()
+                .collection(&collection.id)
+                .expect("the existing collection is untouched");
+            assert_eq!(
+                existing.requests.len(),
+                1,
+                "the existing collection keeps its request"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_dropped_unrecognized_file_creates_nothing(cx: &mut TestAppContext) {
+        let (dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+        let path = write_bundle(
+            dir.path(),
+            "notes.json",
+            r#"{ "title": "not a bundle", "items": [1] }"#,
+        );
+
+        drop_import(&state, cx, &[path]);
+
+        cx.update(|_, app| {
+            let app = state.read(app);
+            assert!(
+                app.workspace().collections.is_empty(),
+                "no collection is created"
+            );
+            assert!(!app.importing(), "the guard clears after the refusal");
+            let notice = app.transfer_notice().expect("the refusal is reported");
+            assert!(notice.failed, "the refusal is marked failed");
+            assert!(
+                notice
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("not a recognizable")),
+                "the notice keeps the existing unrecognized message: {:?}",
+                notice.lines
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_dropped_directory_is_refused(cx: &mut TestAppContext) {
+        let (dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+        let folder = dir.path().join("bundle");
+        std::fs::create_dir(&folder).expect("temp folder");
+
+        drop_import(&state, cx, &[folder]);
+
+        cx.update(|_, app| {
+            let app = state.read(app);
+            assert!(
+                app.workspace().collections.is_empty(),
+                "a directory creates nothing"
+            );
+            assert!(!app.importing(), "a refused drop clears its in-flight flag");
+            let notice = app.transfer_notice().expect("the refusal is reported");
+            assert!(
+                notice
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("Folders cannot be imported")),
+                "the folder refusal is named: {:?}",
+                notice.lines
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_drop_of_two_files_is_refused(cx: &mut TestAppContext) {
+        let (dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+        let first = write_bundle(dir.path(), "one.posthaste.json", IMPORT_BUNDLE);
+        let second = write_bundle(dir.path(), "two.posthaste.json", PARTIAL_BUNDLE);
+
+        drop_import(&state, cx, &[first, second]);
+
+        cx.update(|_, app| {
+            let app = state.read(app);
+            assert!(
+                app.workspace().collections.is_empty(),
+                "a multi-file drop imports none of the files"
+            );
+            assert!(!app.importing(), "a refused drop leaves no import running");
+            let notice = app.transfer_notice().expect("the refusal is reported");
+            assert!(
+                notice
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("Only one file can be imported at a time")),
+                "the count refusal is named: {:?}",
+                notice.lines
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_drop_during_an_import_is_refused_and_leaves_it_running(cx: &mut TestAppContext) {
+        let (dir, view, cx) = welcome_window(cx);
+        let state = shell_state(&view, cx);
+        let path = write_bundle(dir.path(), "petstore.posthaste.json", IMPORT_BUNDLE);
+        cx.update(|_, app| state.update(app, |state, cx| state.set_importing(true, cx)));
+
+        drop_import(&state, cx, std::slice::from_ref(&path));
+
+        cx.update(|_, app| {
+            let app = state.read(app);
+            assert!(app.importing(), "the running import keeps its guard");
+            assert!(
+                app.workspace().collections.is_empty(),
+                "the refused drop creates nothing"
+            );
+            let notice = app.transfer_notice().expect("the refusal is reported");
+            assert!(
+                notice
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("Only one file can be imported at a time")),
+                "the in-flight refusal is reported: {:?}",
+                notice.lines
+            );
+        });
+
+        // The running import completes, and the refusal did not wedge the
+        // entry point: a later drop still imports.
+        cx.update(|_, app| state.update(app, |state, cx| state.set_importing(false, cx)));
+        drop_import(&state, cx, &[path]);
+        cx.update(|_, app| {
+            let app = state.read(app);
+            assert_eq!(
+                app.workspace().collections.len(),
+                1,
+                "the next drop imports after the running one finishes"
+            );
+            assert!(!app.importing());
+        });
+    }
+
+    #[gpui::test]
+    async fn a_drop_without_a_workspace_is_refused(cx: &mut TestAppContext) {
+        use crate::app::WorkspaceStartup;
+
+        bind_editor_keys(cx);
+        let startup =
+            WorkspaceStartup::for_test_error(posthaste_core::storage::StorageError::NoDataDir);
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_startup(window, cx, startup));
+        let state = shell_state(&view, cx);
+        let dir = tempfile::tempdir().expect("temp bundle directory");
+        let path = write_bundle(dir.path(), "petstore.posthaste.json", IMPORT_BUNDLE);
+
+        drop_import(&state, cx, &[path]);
+
+        cx.update(|_, app| {
+            let app = state.read(app);
+            assert!(app.workspace_root().is_none());
+            assert!(
+                app.workspace().collections.is_empty(),
+                "a drop without a workspace creates nothing"
+            );
+            assert!(!app.importing(), "the refusal never starts an import");
+            let notice = app.transfer_notice().expect("the refusal is reported");
+            assert!(
+                notice
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("workspace is unavailable")),
+                "the notice says why: {:?}",
+                notice.lines
+            );
+        });
     }
 
     #[gpui::test]

@@ -5,18 +5,22 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, ClickEvent, Div, Entity, FocusHandle,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Div, Entity, ExternalPaths, FocusHandle,
     InteractiveElement, IntoElement, KeyBinding, ListSizingBehavior, MouseButton, ParentElement,
-    Pixels, Point, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    TextAlign, UniformListDecoration, Window, actions, div, img, list, px, svg, uniform_list,
+    Pixels, Point, Render, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, TextAlign, UniformListDecoration, UniformListScrollHandle, Window, actions, div, img,
+    list, px, svg, uniform_list,
 };
 
 use posthaste_core::history::{HistoryEntry, HistoryId};
-use posthaste_core::model::{FolderId, RequestId};
+use posthaste_core::model::{FolderId, HttpMethod, RequestId, RequestProtocol};
 
-use crate::app::{AppState, ExportFormat, RequestSaveState};
+use crate::app::{
+    AppState, ExportFormat, RequestSaveState, SidebarDrag, SidebarDragDwell, SidebarDragEdge,
+};
 use crate::assets;
 use crate::history::{HistoryState, format_timestamp_ms};
 use crate::i18n::{self, Key, MessageKey, counted};
@@ -30,7 +34,8 @@ use crate::views::scrollbar::{ScrollSource, Scrollbars, scroll_frame};
 use crate::views::text_area::TextArea;
 use crate::views::text_input::TextInput;
 use crate::views::ui::{
-    accent_button, menu_action, menu_action_disabled, menu_separator, overlay_button,
+    accent_button, drop_highlight, menu_action, menu_action_disabled, menu_separator,
+    overlay_button,
 };
 use crate::views::workspace_menu;
 use crate::workspace::{
@@ -213,9 +218,10 @@ pub fn render(
                             theme::text::tertiary()
                         },
                     ))
-                    .child(
+                    .child(super::ui::clipped_label(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .overflow_hidden()
                             .debug_selector(move || {
                                 if chip_active {
@@ -225,9 +231,11 @@ pub fn render(
                                 }
                             })
                             .text_role(type_role::MICRO)
-                            .text_color(theme::text::primary())
-                            .child(chip_name),
-                    ),
+                            .text_color(theme::text::primary()),
+                        "environment-chip-name",
+                        chip_name,
+                        type_role::MICRO,
+                    )),
             )
             .child(
                 svg()
@@ -302,6 +310,10 @@ pub fn render(
                 let move_picker_focus =
                     widgets.and_then(|widgets| widgets.move_picker_focus.as_ref());
                 let delete_tab_note = app.pending_delete_tab_note();
+                // A search narrows the visible tree and may hide the rows a
+                // drag would target, so it disables starting a drag.
+                let drag_enabled = app.sidebar_filter_lower().is_empty();
+                let drag_hover = app.sidebar_drag();
                 let first = range.start;
                 range
                     .filter_map(|index| {
@@ -320,7 +332,10 @@ pub fn render(
                             return Some(div().h(layout::TREE_ROW).w_full().into_any_element());
                         }
                         built.set(built.get() + 1);
+                        let drop_target =
+                            drag_hover.is_some_and(|drag| drag.valid && drag.row == Some(index));
                         let row = sidebar_tree_row(
+                            &row_state,
                             list_shell.clone(),
                             item,
                             selected_slug,
@@ -333,6 +348,8 @@ pub fn render(
                             row_menu_focus,
                             move_picker_focus,
                             delete_tab_note.as_deref(),
+                            drag_enabled,
+                            drop_target,
                         );
                         // The 2 px gap below the 30 px row lives inside the
                         // uniform item, so the list needs no external spacing.
@@ -352,7 +369,39 @@ pub fn render(
         .debug_selector(|| "sidebar-tree-list".to_owned())
         .size_full()
         .track_scroll(list_state.clone())
-        .with_decoration(sticky);
+        .with_decoration(sticky)
+        // The tree owns the scroll handle, so one surface maps every pointer
+        // position to a flat row from the live offset: the drag itself starts
+        // on the request and folder rows below.
+        .on_drag_move::<SidebarDrag>({
+            let drag_state = state.clone();
+            move |event, window, cx| {
+                let drag = event.drag(cx).clone();
+                track_sidebar_drag(
+                    &drag_state,
+                    &drag,
+                    event.bounds,
+                    event.event.position,
+                    window,
+                    cx,
+                );
+            }
+        })
+        // gpui delivers the drop only to the hovered tree and clears the
+        // active drag first. The destination is derived from the release
+        // position, not from the last hover, because auto-scroll may have moved
+        // the rows between the two.
+        .on_drop::<SidebarDrag>({
+            let drop_state = state.clone();
+            move |drag, window, cx| {
+                let pointer = window.mouse_position();
+                drop_state.update(cx, |state, cx| {
+                    let scroll = state.sidebar_drag_rows().1;
+                    let bounds = scroll.0.borrow().base_handle.bounds();
+                    state.drop_sidebar_drag(drag, bounds, pointer, cx)
+                });
+            }
+        });
         scroll_frame(
             state.clone(),
             "sidebar-tree-scrollbar",
@@ -368,6 +417,11 @@ pub fn render(
     // anywhere in it that no row claimed opens the blank-space menu. Rows stop
     // their own right presses, so they never reach this handler.
     let press_shell = shell.clone();
+    // The whole body is one drop target: the tree, the status rows, and the
+    // empty state all render inside it, so a bundle can land anywhere in the
+    // column. The wash and outline match the request pane's file drops.
+    let drop_state = state.clone();
+    let drop_roles = theme::accent_roles(theme::accent::base());
     let collections_body = div()
         .id("collections-body")
         .debug_selector(|| "collections-body".to_owned())
@@ -376,6 +430,16 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(space::S4)
+        .drag_over::<ExternalPaths>(move |style, _, _, _| {
+            style
+                .bg(drop_roles.selection_wash())
+                .shadow(vec![drop_highlight(drop_roles.accent())])
+        })
+        .on_drop(move |paths: &ExternalPaths, _window, cx| {
+            drop_state.update(cx, |state, cx| {
+                state.drop_import_paths(paths.paths(), cx);
+            });
+        })
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
             let Some(shell) = press_shell.upgrade() else {
@@ -1376,6 +1440,7 @@ fn history_row(
                     // Same quiet dot that separates a count from the label it
                     // describes.
                     div()
+                        .id(SharedString::from(name_selector.clone()))
                         .debug_selector(move || name_selector.clone())
                         .flex_1()
                         .flex()
@@ -1390,14 +1455,16 @@ fn history_row(
                                 .rounded(px(1.5))
                                 .bg(theme::text::tertiary()),
                         )
-                        .child(
+                        .child(super::ui::clipped_label(
                             div()
                                 .min_w(px(0.))
                                 .text_ellipsis()
                                 .text_role(type_role::MICRO)
-                                .text_color(theme::text::tertiary())
-                                .child(name),
-                        )
+                                .text_color(theme::text::tertiary()),
+                            SharedString::from(format!("history-linked-text-{}", entry.id)),
+                            name,
+                            type_role::MICRO,
+                        ))
                 })),
         )
         .child(
@@ -1913,13 +1980,12 @@ fn curl_import_panel(
                     .active(|style| style.bg(theme::interaction::pressed_wash()))
                     .text_role(type_role::CONTROL)
                     .text_color(theme::text::primary())
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(target_label),
-                    )
+                    .child(super::ui::clipped_label(
+                        div().min_w(px(0.)).overflow_hidden().text_ellipsis(),
+                        "curl-import-target-label",
+                        target_label,
+                        type_role::CONTROL,
+                    ))
                     .child("▾")
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
@@ -2065,6 +2131,7 @@ fn curl_target_row(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let selector = id.to_string();
+    let label_id = SharedString::from(format!("{id}-label"));
     div()
         .id(id)
         .debug_selector(move || selector.clone())
@@ -2084,13 +2151,12 @@ fn curl_target_row(
         })
         .hover(|style| style.bg(theme::interaction::hover_wash()))
         .child(div().w(px(12.)).child(if selected { "✓" } else { "" }))
-        .child(
-            div()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(label),
-        )
+        .child(super::ui::clipped_label(
+            div().min_w(px(0.)).overflow_hidden().text_ellipsis(),
+            label_id,
+            label,
+            type_role::MICRO,
+        ))
         .on_click(on_click)
         .into_any_element()
 }
@@ -2369,6 +2435,7 @@ fn move_collection_row(
     let row_shell = shell;
     let destination = MoveDestination::new(slug, None);
     let label = name.to_owned();
+    let label_id = SharedString::from(format!("{selector}-label"));
 
     div()
         .id(SharedString::from(selector.clone()))
@@ -2391,7 +2458,12 @@ fn move_collection_row(
                 });
             }
         })
-        .child(div().flex_1().min_w(px(0.)).text_ellipsis().child(label))
+        .child(super::ui::clipped_label(
+            div().flex_1().min_w(px(0.)).text_ellipsis(),
+            label_id,
+            label,
+            type_role::MICRO,
+        ))
         .children(current.then(move_current_marker))
         .into_any_element()
 }
@@ -2447,6 +2519,7 @@ fn move_destination_row(
     let row_shell = shell;
     let destination = MoveDestination::new(slug, Some(folder));
     let label = label.to_owned();
+    let label_id = SharedString::from(format!("{selector}-label"));
 
     div()
         .id(SharedString::from(selector.clone()))
@@ -2471,14 +2544,16 @@ fn move_destination_row(
                 });
             }
         })
-        .child(
+        .child(super::ui::clipped_label(
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .text_ellipsis()
-                .pl(layout::tree_indent(depth + 1))
-                .child(label),
-        )
+                .pl(layout::tree_indent(depth + 1)),
+            label_id,
+            label,
+            type_role::BODY,
+        ))
         .children(current.then(move_current_marker))
         .into_any_element()
 }
@@ -2687,6 +2762,372 @@ fn sticky_tops(
     tops
 }
 
+/// How long a drag rests over a collapsed folder before the folder expands.
+const SIDEBAR_DWELL: Duration = Duration::from_millis(600);
+
+/// Frame interval of the tree's drag auto-scroll.
+const SIDEBAR_DRAG_SCROLL_FRAME: Duration = Duration::from_millis(16);
+
+/// Distance the tree's drag auto-scroll advances per frame.
+const SIDEBAR_DRAG_SCROLL_STEP: Pixels = px(16.);
+
+/// How close to the tree viewport's top or bottom edge the pointer must come
+/// before the drag auto-scroll runs.
+const SIDEBAR_DRAG_EDGE_BAND: f32 = 24.;
+
+/// Display cells a drag ghost shows of the dragged row's name.
+const SIDEBAR_DRAG_GHOST_CELLS: usize = 28;
+
+/// Maps a pointer position in the tree viewport to the flat row under it.
+///
+/// The list paints row `i` at `i * TREE_ROW` in content coordinates, and the
+/// viewport shows content starting at `-scroll_y` (the stored scroll offset is
+/// zero or negative). The pinned sticky headers paint over the top of that
+/// content, so their bands are checked first: a pointer on a pinned header
+/// targets the row the header represents.
+pub(crate) fn sidebar_tree_row_at(
+    items: &[SidebarItem],
+    bounds: Bounds<Pixels>,
+    scroll_y: Pixels,
+    pointer: Point<Pixels>,
+) -> Option<usize> {
+    if items.is_empty() || !bounds.contains(&pointer) {
+        return None;
+    }
+    let item_height = layout::TREE_ROW;
+    let content_y = pointer.y - bounds.origin.y - scroll_y;
+    let start = first_visible_row(items.len(), item_height, scroll_y);
+    if let Some(chain) = sticky_chain(items, start) {
+        let tops = sticky_tops(items, &chain, start, scroll_y, item_height);
+        // The decoration paints the outermost header last, so it owns a point
+        // where two sliding bands overlap.
+        for (&index, &top) in chain.iter().zip(&tops) {
+            if content_y >= top && content_y < top + item_height {
+                return Some(index);
+            }
+        }
+    }
+    let index = (content_y / item_height).floor();
+    if index <= 0. {
+        return Some(0);
+    }
+    Some((index as usize).min(items.len() - 1))
+}
+
+/// The first row the viewport shows at `scroll_y`, matching the range the
+/// uniform list prepaints.
+fn first_visible_row(len: usize, item_height: Pixels, scroll_y: Pixels) -> usize {
+    let index = ((px(0.) - scroll_y) / item_height).floor();
+    if index <= 0. {
+        0
+    } else {
+        (index as usize).min(len - 1)
+    }
+}
+
+/// The destination a container row accepts, or `None` for a row that is not a
+/// drop target. A collection and its empty placeholder take the collection
+/// root; a folder and its empty placeholder take that folder.
+pub(crate) fn drop_destination(item: &SidebarItem) -> Option<MoveDestination> {
+    match item {
+        SidebarItem::Collection { slug, .. } | SidebarItem::EmptyRequests { slug } => {
+            Some(MoveDestination::new(slug.clone(), None))
+        }
+        SidebarItem::Folder { slug, folder } => {
+            Some(MoveDestination::new(slug.clone(), Some(folder.id)))
+        }
+        SidebarItem::EmptyFolder { slug, id, .. } => {
+            Some(MoveDestination::new(slug.clone(), Some(*id)))
+        }
+        SidebarItem::Request { .. } => None,
+    }
+}
+
+/// Which edge band of the tree viewport the pointer is in, if any. A pointer
+/// outside the viewport belongs to no band.
+pub(crate) fn tree_drag_edge(
+    bounds: Bounds<Pixels>,
+    pointer: Point<Pixels>,
+) -> Option<SidebarDragEdge> {
+    if !bounds.contains(&pointer) {
+        return None;
+    }
+    let band = px(SIDEBAR_DRAG_EDGE_BAND);
+    if pointer.y < bounds.origin.y + band {
+        Some(SidebarDragEdge::Leading)
+    } else if pointer.y >= bounds.bottom() - band {
+        Some(SidebarDragEdge::Trailing)
+    } else {
+        None
+    }
+}
+
+/// The drag payload a row starts, or `None` when the row is not a drag source.
+/// A search narrows the visible tree and may hide the destination, so a
+/// filtered sidebar starts no drag.
+fn drag_source(item: &SidebarItem, drag_enabled: bool) -> Option<SidebarDragSource> {
+    if !drag_enabled {
+        return None;
+    }
+    match item {
+        SidebarItem::Request { slug, request } => Some(SidebarDragSource {
+            payload: SidebarDrag {
+                collection: slug.clone(),
+                target: MoveTarget::Request {
+                    slug: slug.clone(),
+                    id: request.id,
+                },
+            },
+            ghost: SidebarDragGhost {
+                name: request.name.clone(),
+                glyph: SidebarDragGlyph::Request {
+                    protocol: request.protocol,
+                    method: request.method,
+                },
+            },
+        }),
+        SidebarItem::Folder { slug, folder } => Some(SidebarDragSource {
+            payload: SidebarDrag {
+                collection: slug.clone(),
+                target: MoveTarget::Folder {
+                    slug: slug.clone(),
+                    id: folder.id,
+                },
+            },
+            ghost: SidebarDragGhost {
+                name: folder.name.clone(),
+                glyph: SidebarDragGlyph::Folder,
+            },
+        }),
+        SidebarItem::Collection { .. }
+        | SidebarItem::EmptyRequests { .. }
+        | SidebarItem::EmptyFolder { .. } => None,
+    }
+}
+
+/// What a row hands its drag listener: the move payload, plus what the ghost
+/// chip shows.
+struct SidebarDragSource {
+    payload: SidebarDrag,
+    ghost: SidebarDragGhost,
+}
+
+/// What follows the pointer while a tree row is dragged: a compact chip with a
+/// glyph and the row's name.
+#[derive(Clone)]
+struct SidebarDragGhost {
+    name: String,
+    glyph: SidebarDragGlyph,
+}
+
+/// The leading glyph of a drag ghost: a request's method dot or a folder's
+/// disclosure chevron.
+#[derive(Clone, Copy)]
+enum SidebarDragGlyph {
+    Request {
+        protocol: RequestProtocol,
+        method: HttpMethod,
+    },
+    Folder,
+}
+
+impl Render for SidebarDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        // gpui 0.2.2's ellipsis can corrupt a multi-byte run, so the name is
+        // cut to display cells before the shaper sees it, the way the ghost of
+        // a dragged tab is.
+        let name = if super::text_width::display_width(&self.name) <= SIDEBAR_DRAG_GHOST_CELLS {
+            self.name.clone()
+        } else {
+            let mut name: String =
+                super::text_width::truncate_to_cells(&self.name, SIDEBAR_DRAG_GHOST_CELLS - 1)
+                    .to_owned();
+            name.push('…');
+            name
+        };
+        let glyph: AnyElement = match self.glyph {
+            SidebarDragGlyph::Request { protocol, method } => div()
+                .flex_none()
+                .w(px(8.))
+                .h(px(8.))
+                .rounded_full()
+                .bg(theme::protocol_accent(protocol, method))
+                .into_any_element(),
+            SidebarDragGlyph::Folder => svg()
+                .path(assets::CHEVRON_DOWN)
+                .flex_none()
+                .w(px(12.))
+                .h(px(12.))
+                .text_color(theme::text::secondary())
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(layout::CONTROL_COMPACT)
+            .px(space::S6)
+            .rounded(radius::CONTROL)
+            .border_1()
+            .border_color(theme::border::default())
+            .bg(theme::surface::overlay())
+            .shadow(vec![gpui::BoxShadow {
+                color: theme::surface::floating_shadow().into(),
+                offset: gpui::point(px(0.), px(6.)),
+                blur_radius: px(16.),
+                spread_radius: px(0.),
+            }])
+            .text_role(type_role::META)
+            .text_color(theme::text::primary())
+            .child(glyph)
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(name),
+            )
+    }
+}
+
+/// Drives one sidebar drag move: records the row under the pointer, sets the
+/// drag cursor, and starts or stops the dwell and edge-scroll timers.
+fn track_sidebar_drag(
+    state: &Entity<AppState>,
+    drag: &SidebarDrag,
+    bounds: Bounds<Pixels>,
+    pointer: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let observation = state.update(cx, |state, cx| {
+        state.observe_sidebar_drag(drag, bounds, pointer, cx)
+    });
+    let cursor = observation.cursor_style();
+    if cx.active_drag_cursor_style() != Some(cursor) {
+        cx.set_active_drag_cursor_style(cursor, window);
+    }
+    track_sidebar_drag_dwell(state, observation.dwell, window, cx);
+    if let Some(edge) = observation.edge {
+        track_sidebar_drag_edge_scroll(state, drag, edge, window, cx);
+    } else {
+        state.update(cx, |state, _| state.stop_sidebar_drag_scroll());
+    }
+}
+
+/// Keeps the dwell timer in step with the collapsed folder under the pointer.
+///
+/// A collapsed folder starts the timer; a different row replaces it, and a
+/// pointer over anything else stops it. The timer presents its generation when
+/// it fires, so a replaced or stopped timer expands nothing.
+fn track_sidebar_drag_dwell(
+    state: &Entity<AppState>,
+    dwell: Option<SidebarDragDwell>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(dwell) = dwell else {
+        state.update(cx, |state, _| state.stop_sidebar_drag_dwell());
+        return;
+    };
+    let generation = state.update(cx, |state, _| state.begin_sidebar_drag_dwell(&dwell));
+    let Some(generation) = generation else {
+        return;
+    };
+    let timer_state = state.clone();
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(SIDEBAR_DWELL).await;
+            let _ = cx.update(|_window, app| {
+                timer_state.update(app, |state, cx| {
+                    state.expand_sidebar_drag_dwell(generation, &dwell, cx)
+                })
+            });
+        })
+        .detach();
+}
+
+/// Starts the tree's drag auto-scroll for `edge`, reusing a timer already
+/// running toward the same edge.
+fn track_sidebar_drag_edge_scroll(
+    state: &Entity<AppState>,
+    drag: &SidebarDrag,
+    edge: SidebarDragEdge,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let generation = state.update(cx, |state, _| state.begin_sidebar_drag_scroll(edge));
+    let Some(generation) = generation else {
+        return;
+    };
+    let scroll = state.update(cx, |state, _| state.sidebar_drag_rows().1);
+    let timer_state = state.clone();
+    let timer_drag = drag.clone();
+    window
+        .spawn(cx, async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(SIDEBAR_DRAG_SCROLL_FRAME)
+                    .await;
+                let advanced = cx.update(|window, app| {
+                    let keep_going = timer_state.update(app, |state, cx| {
+                        sidebar_drag_scroll_step(state, &timer_drag, &scroll, generation, edge, cx)
+                    });
+                    if keep_going {
+                        window.refresh();
+                    }
+                    keep_going
+                });
+                if !matches!(advanced, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+}
+
+/// Advances the tree one auto-scroll frame toward `edge`.
+///
+/// The timer's generation is checked first, so a drop, Escape, a pointer that
+/// left the band, or a newer edge timer turns this frame into a no-op. The row
+/// under the stationary pointer is remapped after the scroll, so the highlight
+/// follows the rows moving beneath it. Reaching either end stops the timer
+/// instead of spinning against the clamp.
+fn sidebar_drag_scroll_step(
+    state: &mut AppState,
+    drag: &SidebarDrag,
+    scroll: &UniformListScrollHandle,
+    generation: u64,
+    edge: SidebarDragEdge,
+    cx: &mut gpui::Context<AppState>,
+) -> bool {
+    if !state.sidebar_drag_scroll_is_current(generation, edge) {
+        return false;
+    }
+    let (scrolled, max_offset) = {
+        let scroll = scroll.0.borrow();
+        let handle = &scroll.base_handle;
+        (px(0.) - handle.offset().y, handle.max_offset().height)
+    };
+    let target = match edge {
+        SidebarDragEdge::Trailing => scrolled + SIDEBAR_DRAG_SCROLL_STEP,
+        SidebarDragEdge::Leading => scrolled - SIDEBAR_DRAG_SCROLL_STEP,
+    }
+    .clamp(px(0.), max_offset);
+    if target == scrolled {
+        state.finish_sidebar_drag_scroll(generation);
+        return false;
+    }
+    {
+        let scroll = scroll.0.borrow();
+        let handle = &scroll.base_handle;
+        let offset = handle.offset();
+        handle.set_offset(gpui::point(offset.x, px(0.) - target));
+    }
+    state.remap_sidebar_drag_hover(drag, cx);
+    true
+}
+
 /// Pins the hierarchy that owns the first visible tree row to the top of the
 /// tree: the collection row, then each expanded folder row down to the one the
 /// visible rows sit in. Their roots stay reachable while their rows scroll
@@ -2736,12 +3177,18 @@ impl UniformListDecoration for StickyCollectionHeader {
         let row_menu_focus = widgets.and_then(|widgets| widgets.row_menu_focus.as_ref());
         let move_picker_focus = widgets.and_then(|widgets| widgets.move_picker_focus.as_ref());
         let delete_tab_note = app.pending_delete_tab_note();
+        // The pinned copies are the same rows the list paints, so they carry
+        // the same drag source and drop feedback.
+        let drag_enabled = app.sidebar_filter_lower().is_empty();
+        let drag_hover = app.sidebar_drag();
 
         // Paint the deepest header first so an outer header covers it as it
         // slides away underneath.
         let mut stack = div().relative();
         for (&ix, &top) in chain.iter().zip(&tops).rev() {
+            let drop_target = drag_hover.is_some_and(|drag| drag.valid && drag.row == Some(ix));
             let row = sidebar_tree_row(
+                &self.state,
                 self.shell.clone(),
                 &items[ix],
                 selected_slug,
@@ -2754,6 +3201,8 @@ impl UniformListDecoration for StickyCollectionHeader {
                 row_menu_focus,
                 move_picker_focus,
                 delete_tab_note.as_deref(),
+                drag_enabled,
+                drop_target,
             );
             let mut pinned = div()
                 .absolute()
@@ -2781,6 +3230,7 @@ impl UniformListDecoration for StickyCollectionHeader {
 /// closure stays free of tree lookups.
 #[allow(clippy::too_many_arguments)]
 fn sidebar_tree_row(
+    state: &Entity<AppState>,
     shell: gpui::WeakEntity<super::AppShell>,
     item: &SidebarItem,
     selected_slug: Option<&str>,
@@ -2793,6 +3243,8 @@ fn sidebar_tree_row(
     row_menu_focus: Option<&FocusHandle>,
     move_picker_focus: Option<&FocusHandle>,
     delete_tab_note: Option<&str>,
+    drag_enabled: bool,
+    drop_target: bool,
 ) -> AnyElement {
     match item {
         SidebarItem::Collection {
@@ -2812,8 +3264,10 @@ fn sidebar_tree_row(
             row_menu,
             row_menu_focus,
             delete_tab_note,
+            drop_target,
         ),
         SidebarItem::Folder { slug, folder } => folder_row(
+            state,
             shell,
             slug,
             folder,
@@ -2824,8 +3278,11 @@ fn sidebar_tree_row(
             row_menu_focus,
             move_picker_focus,
             delete_tab_note,
+            drag_source(item, drag_enabled),
+            drop_target,
         ),
         SidebarItem::Request { slug, request } => request_row(
+            state,
             shell,
             slug,
             request,
@@ -2838,10 +3295,23 @@ fn sidebar_tree_row(
             row_menu_focus,
             move_picker_focus,
             delete_tab_note,
+            drag_source(item, drag_enabled),
         ),
-        SidebarItem::EmptyRequests { slug } => empty_requests_row(shell, slug.clone()),
-        SidebarItem::EmptyFolder { slug, id, depth } => empty_folder_row(shell, slug, *id, *depth),
+        SidebarItem::EmptyRequests { slug } => empty_requests_row(shell, slug.clone(), drop_target),
+        SidebarItem::EmptyFolder { slug, id, depth } => {
+            empty_folder_row(shell, slug, *id, *depth, drop_target)
+        }
     }
+}
+
+/// The wash and outline a tree row shows while a valid sidebar drag hovers it.
+/// The accent follows the shell's neutral accent, the same color the tree uses
+/// for selection.
+fn drop_target_style(row: Div) -> Div {
+    let roles = theme::accent_roles(theme::accent::base());
+    row.rounded(radius::ROW)
+        .bg(roles.selection_wash())
+        .shadow(vec![drop_highlight(roles.accent())])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2857,6 +3327,7 @@ fn collection_row(
     row_menu: Option<&RowMenuTarget>,
     row_menu_focus: Option<&FocusHandle>,
     delete_tab_note: Option<&str>,
+    drop_target: bool,
 ) -> AnyElement {
     let slug = collection_slug.to_owned();
     let name = collection_name.to_owned();
@@ -2894,28 +3365,23 @@ fn collection_row(
         scope_input(rename_input, &name)
     } else {
         // The count trails the name as quiet metadata; the name truncates
-        // first so a long name never pushes the count out of view. The hover
-        // tooltip states the whole name the ellipsis hides.
-        let tooltip_name = name.clone();
+        // first so a long name never pushes the count out of view.
         div()
             .flex_1()
             .min_w(px(0.))
             .flex()
             .items_center()
             .gap(space::S6)
-            .child(
+            .child(super::ui::clipped_label(
                 div()
-                    .id(SharedString::from(format!("collection-name-{slug}")))
                     .min_w(px(0.))
                     .text_ellipsis()
                     .text_role(type_role::BODY)
-                    .text_color(theme::text::primary())
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| super::ui::TextTooltip::new(tooltip_name.clone()))
-                            .into()
-                    })
-                    .child(name.clone()),
-            )
+                    .text_color(theme::text::primary()),
+                SharedString::from(format!("collection-name-{slug}")),
+                name.clone(),
+                type_role::BODY,
+            ))
             .child(super::ui::meta_count(request_count))
             .into_any_element()
     };
@@ -2939,7 +3405,7 @@ fn collection_row(
         RowMenuTarget::Collection { slug: slug.clone() },
     );
 
-    let items = vec![
+    let mut items = vec![
         menu_action(
             SharedString::from(format!("new-request-{slug}")),
             i18n::t(Key::ActionNewRequest),
@@ -2971,6 +3437,29 @@ fn collection_row(
                 }
             },
         ),
+    ];
+
+    // A collection has a directory only while its workspace is disk-backed;
+    // the menu omits the entry rather than showing it disabled.
+    if workspace.store.is_some() {
+        let reveal_shell = shell.clone();
+        let reveal_slug = slug.clone();
+        items.push(menu_action(
+            SharedString::from(format!("reveal-collection-{slug}")),
+            i18n::t(Key::SidebarRevealCollection),
+            false,
+            move |_, _, cx| {
+                cx.stop_propagation();
+                if let Some(shell) = reveal_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.show_collection_folder(reveal_slug.clone(), cx);
+                    });
+                }
+            },
+        ));
+    }
+
+    items.extend([
         // The confirmation panel, not this item, opens the save dialog: the
         // file is plain text and can hold credentials.
         menu_action(
@@ -3024,7 +3513,7 @@ fn collection_row(
                 }
             },
         ),
-    ];
+    ]);
 
     let menu = menu_open
         .then(|| row_menu_panel(shell.clone(), menu_target.clone(), row_menu_focus, items));
@@ -3045,8 +3534,14 @@ fn collection_row(
     // than to the row, so they must not collapse the collection out from under
     // it.
     let row_toggles = !renaming;
+    let shell_row = super::ui::row_shell(selected);
+    let shell_row = if drop_target {
+        drop_target_style(shell_row)
+    } else {
+        shell_row
+    };
 
-    super::ui::row_shell(selected)
+    shell_row
         .id(SharedString::from(id.clone()))
         .debug_selector(move || selector.clone())
         .on_click(move |_, _, cx| {
@@ -3095,6 +3590,7 @@ fn collection_row(
 /// and leaves the selected request and the request pane untouched.
 #[allow(clippy::too_many_arguments)]
 fn folder_row(
+    state: &Entity<AppState>,
     shell: gpui::WeakEntity<super::AppShell>,
     slug: &str,
     folder: &NavFolder,
@@ -3105,6 +3601,8 @@ fn folder_row(
     row_menu_focus: Option<&FocusHandle>,
     move_picker_focus: Option<&FocusHandle>,
     delete_tab_note: Option<&str>,
+    drag: Option<SidebarDragSource>,
+    drop_target: bool,
 ) -> AnyElement {
     let id = folder.id;
     let name = folder.name.clone();
@@ -3151,26 +3649,22 @@ fn folder_row(
     let label: AnyElement = if renaming {
         scope_input(rename_input, &name)
     } else {
-        let tooltip_name = name.clone();
         div()
             .flex_1()
             .min_w(px(0.))
             .flex()
             .items_center()
             .gap(space::S6)
-            .child(
+            .child(super::ui::clipped_label(
                 div()
-                    .id(SharedString::from(format!("folder-name-{id}")))
                     .min_w(px(0.))
                     .text_ellipsis()
                     .text_role(type_role::BODY)
-                    .text_color(theme::text::primary())
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| super::ui::TextTooltip::new(tooltip_name.clone()))
-                            .into()
-                    })
-                    .child(name.clone()),
-            )
+                    .text_color(theme::text::primary()),
+                SharedString::from(format!("folder-name-{id}")),
+                name.clone(),
+                type_role::BODY,
+            ))
             .children(folder.request_count.map(super::ui::meta_count))
             .into_any_element()
     };
@@ -3318,7 +3812,13 @@ fn folder_row(
 
     let rails = tree_rails(&format!("folder-row-{id}"), depth, theme::border::subtle());
 
-    super::ui::row_shell(false)
+    let shell_row = super::ui::row_shell(false);
+    let shell_row = if drop_target {
+        drop_target_style(shell_row)
+    } else {
+        shell_row
+    };
+    let mut row = shell_row
         .id(SharedString::from(format!("folder-row-{id}")))
         .debug_selector(move || selector.clone())
         .relative()
@@ -3343,26 +3843,36 @@ fn folder_row(
                 shell.open_row_menu(right_click_target.clone(), cx)
             });
             window.focus(&focus);
-        })
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w(px(0.))
-                .items_center()
-                .gap(space::S6)
-                .overflow_hidden()
-                .pl(layout::tree_indent(depth))
-                .child(chevron)
-                .child(label),
-        )
-        .child(menu_button)
-        .children(menu)
-        .children(move_picker)
-        .children(confirmation)
-        .children(error)
-        .children(hint)
-        .into_any_element()
+        });
+    // A press that moves beyond gpui's drag threshold starts moving the
+    // folder and suppresses the click above, so one gesture is either an
+    // expand/collapse or a drag. The ghost names the folder the user grabbed.
+    if let Some(SidebarDragSource { payload, ghost }) = drag {
+        let drag_state = state.clone();
+        row = row.on_drag(payload, move |_, _, _, cx| {
+            drag_state.update(cx, |state, cx| state.begin_sidebar_drag(cx));
+            cx.new(|_| ghost.clone())
+        });
+    }
+    row.child(
+        div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .items_center()
+            .gap(space::S6)
+            .overflow_hidden()
+            .pl(layout::tree_indent(depth))
+            .child(chevron)
+            .child(label),
+    )
+    .child(menu_button)
+    .children(menu)
+    .children(move_picker)
+    .children(confirmation)
+    .children(error)
+    .children(hint)
+    .into_any_element()
 }
 
 /// The cascade confirmation copy. Singular and plural are chosen per count;
@@ -3453,13 +3963,13 @@ fn create_folder_action(
 
 /// The blank-space menu's rows.
 ///
-/// The menu holds only panel-level actions: it creates a collection or imports
-/// one, never a request or folder, so the right-click needs no selected
-/// collection or open request. Availability is read from current state on
-/// every paint, so an entry that cannot run is omitted rather than painted
-/// disabled. Clear Search is introduced by a separator only while the search
-/// holds text. Every action closes the menu before delegating to the same path
-/// its row or header counterpart uses.
+/// The menu holds only panel-level actions: it creates a collection, imports
+/// one, or opens the workspace directory, never a request or folder, so the
+/// right-click needs no selected collection or open request. Availability is
+/// read from current state on every paint, so an entry that cannot run is
+/// omitted rather than painted disabled. Clear Search is introduced by a
+/// separator only while the search holds text. Every action closes the menu
+/// before delegating to the same path its row or header counterpart uses.
 fn blank_menu_entries(
     shell: gpui::WeakEntity<super::AppShell>,
     app: &AppState,
@@ -3483,18 +3993,38 @@ fn blank_menu_entries(
         .into(),
     );
 
-    if workspace.store.is_some() && !app.importing() {
-        let import_shell = shell.clone();
+    if workspace.store.is_some() {
+        if !app.importing() {
+            let import_shell = shell.clone();
+            entries.push(
+                ContextMenuItem::new(
+                    "blank-menu-import",
+                    i18n::t(Key::SidebarImportFromFile),
+                    true,
+                    move |_, cx| {
+                        if let Some(shell) = import_shell.upgrade() {
+                            shell.update(cx, |shell, cx| {
+                                shell.close_blank_menu(cx);
+                                shell.choose_import_file(cx);
+                            });
+                        }
+                    },
+                )
+                .into(),
+            );
+        }
+
+        let reveal_shell = shell.clone();
         entries.push(
             ContextMenuItem::new(
-                "blank-menu-import",
-                i18n::t(Key::SidebarImportFromFile),
+                "blank-menu-reveal",
+                i18n::t(Key::WorkspaceReveal),
                 true,
                 move |_, cx| {
-                    if let Some(shell) = import_shell.upgrade() {
+                    if let Some(shell) = reveal_shell.upgrade() {
                         shell.update(cx, |shell, cx| {
                             shell.close_blank_menu(cx);
-                            shell.choose_import_file(cx);
+                            shell.open_workspace_folder(cx);
                         });
                     }
                 },
@@ -3675,13 +4205,22 @@ fn no_matching_collections_row() -> AnyElement {
 }
 
 /// The muted child row shown when an expanded collection has no requests.
-fn empty_requests_row(shell: gpui::WeakEntity<super::AppShell>, slug: String) -> AnyElement {
+fn empty_requests_row(
+    shell: gpui::WeakEntity<super::AppShell>,
+    slug: String,
+    drop_target: bool,
+) -> AnyElement {
     let selector = format!("empty-requests-{slug}");
     let action_shell = shell;
     let action_slug = slug.clone();
     let action_selector = format!("empty-new-request-{slug}");
-    div()
-        .debug_selector(move || selector.clone())
+    let row = div();
+    let row = if drop_target {
+        drop_target_style(row)
+    } else {
+        row
+    };
+    row.debug_selector(move || selector.clone())
         .flex()
         .items_center()
         .justify_between()
@@ -3718,13 +4257,19 @@ fn empty_folder_row(
     slug: &str,
     id: FolderId,
     depth: usize,
+    drop_target: bool,
 ) -> AnyElement {
     let selector = format!("empty-folder-{slug}-{id}");
     let action_selector = format!("empty-folder-new-request-{slug}-{id}");
     let action_shell = shell;
     let action_slug = slug.to_owned();
-    div()
-        .flex()
+    let row = div();
+    let row = if drop_target {
+        drop_target_style(row)
+    } else {
+        row
+    };
+    row.flex()
         .items_center()
         .justify_between()
         .gap(space::S8)
@@ -3758,6 +4303,7 @@ fn empty_folder_row(
 
 #[allow(clippy::too_many_arguments)]
 fn request_row(
+    state: &Entity<AppState>,
     shell: gpui::WeakEntity<super::AppShell>,
     slug: &str,
     request: &NavRequest,
@@ -3770,6 +4316,7 @@ fn request_row(
     row_menu_focus: Option<&FocusHandle>,
     move_picker_focus: Option<&FocusHandle>,
     delete_tab_note: Option<&str>,
+    drag: Option<SidebarDragSource>,
 ) -> AnyElement {
     let id = request.id;
     let name = request.name.clone();
@@ -3803,21 +4350,19 @@ fn request_row(
     let label: AnyElement = if renaming {
         scope_input(rename_input, &name)
     } else {
-        let tooltip_name = name.clone();
-        div()
-            .id(SharedString::from(format!("request-name-tooltip-{id}")))
-            .debug_selector(move || name_selector.clone())
-            .flex_1()
-            .min_w(px(0.))
-            .text_ellipsis()
-            .text_role(type_role::BODY)
-            .text_color(theme::text::primary())
-            .tooltip(move |_, cx| {
-                cx.new(|_| super::ui::TextTooltip::new(tooltip_name.clone()))
-                    .into()
-            })
-            .child(name.clone())
-            .into_any_element()
+        super::ui::clipped_label(
+            div()
+                .debug_selector(move || name_selector.clone())
+                .flex_1()
+                .min_w(px(0.))
+                .text_ellipsis()
+                .text_role(type_role::BODY)
+                .text_color(theme::text::primary()),
+            SharedString::from(format!("request-name-tooltip-{id}")),
+            name.clone(),
+            type_role::BODY,
+        )
+        .into_any_element()
     };
 
     // The marker slot is always reserved, so the name's width and ellipsis do
@@ -3964,7 +4509,7 @@ fn request_row(
 
     let rails = tree_rails(&format!("request-row-{id}"), depth, theme::border::subtle());
 
-    super::ui::row_shell_for(
+    let mut row = super::ui::row_shell_for(
         selected,
         theme::protocol_accent(request.protocol, request.method),
     )
@@ -3990,8 +4535,18 @@ fn request_row(
             shell.open_row_menu(right_click_target.clone(), cx)
         });
         window.focus(&focus);
-    })
-    .child(
+    });
+    // A press that moves beyond gpui's drag threshold starts moving the
+    // request instead of opening it, so one gesture is either a click or a
+    // drag. The ghost names the request the user grabbed.
+    if let Some(SidebarDragSource { payload, ghost }) = drag {
+        let drag_state = state.clone();
+        row = row.on_drag(payload, move |_, _, _, cx| {
+            drag_state.update(cx, |state, cx| state.begin_sidebar_drag(cx));
+            cx.new(|_| ghost.clone())
+        });
+    }
+    row.child(
         div()
             .flex()
             .flex_1()
@@ -4053,14 +4608,18 @@ fn environment_row(
     let label: AnyElement = if renaming {
         scope_input(rename_input, &name)
     } else {
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .text_ellipsis()
-            .text_role(type_role::BODY)
-            .text_color(theme::text::primary())
-            .child(name.clone())
-            .into_any_element()
+        super::ui::clipped_label(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_ellipsis()
+                .text_role(type_role::BODY)
+                .text_color(theme::text::primary()),
+            SharedString::from(format!("environment-label-{slug}")),
+            name.clone(),
+            type_role::BODY,
+        )
+        .into_any_element()
     };
 
     let begin_shell = shell.clone();
@@ -4211,13 +4770,17 @@ fn delete_confirmation(
 #[cfg(test)]
 mod tests {
     use super::{
-        curl_import_targets, split_url, sticky_chain, sticky_header_top, sticky_tops, tail_chars,
+        SIDEBAR_DRAG_SCROLL_STEP, SIDEBAR_DWELL, curl_import_targets, drag_source,
+        drop_destination, sidebar_drag_scroll_step, sidebar_tree_row_at, split_url, sticky_chain,
+        sticky_header_top, sticky_tops, tail_chars, track_sidebar_drag_dwell, tree_drag_edge,
     };
+    use crate::app::{SidebarDrag, SidebarDragDwell, SidebarDragEdge};
     use crate::metrics::layout;
-    use crate::views::navigation::{NavFolder, SidebarItem};
-    use crate::workspace::WorkspaceState;
-    use gpui::px;
-    use posthaste_core::model::FolderId;
+    use crate::views::AppShell;
+    use crate::views::navigation::{NavFolder, NavRequest, SidebarItem};
+    use crate::workspace::{MoveDestination, MoveTarget, WorkspaceState};
+    use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, point, px};
+    use posthaste_core::model::{FolderId, HttpMethod, RequestId, RequestProtocol};
     use posthaste_core::storage::WorkspaceStore;
 
     fn collection(slug: &str) -> SidebarItem {
@@ -4249,6 +4812,412 @@ mod tests {
             id: FolderId::new(),
             depth,
         }
+    }
+
+    fn request(depth: usize) -> SidebarItem {
+        SidebarItem::Request {
+            slug: "s".to_owned(),
+            request: NavRequest {
+                id: RequestId::new(),
+                name: "request".to_owned(),
+                protocol: RequestProtocol::Http,
+                method: HttpMethod::Get,
+                depth,
+            },
+        }
+    }
+
+    fn tree_bounds() -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(400.)))
+    }
+
+    /// A shell over `store` with a bare window, enough for the drag timers.
+    fn shell_for_store(
+        cx: &mut TestAppContext,
+        store: WorkspaceStore,
+    ) -> (Entity<AppShell>, &mut VisualTestContext) {
+        cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, store))
+    }
+
+    /// Adds a root folder to `slug` and returns its id.
+    fn add_root_folder(store: &WorkspaceStore, slug: &str, name: &str) -> FolderId {
+        let loaded = store.load().expect("reload");
+        let mut collection = loaded
+            .collections
+            .iter()
+            .find(|entry| entry.collection.id == slug)
+            .expect("collection")
+            .collection
+            .clone();
+        let id = collection.add_folder(name, None);
+        store.save_collection(&collection).expect("save collection");
+        id
+    }
+
+    #[test]
+    fn the_tree_maps_pointer_positions_to_flat_rows() {
+        let row = layout::TREE_ROW;
+        let items = vec![
+            collection("a"),
+            folder(1),
+            child(2),
+            request(2),
+            collection("b"),
+        ];
+        let bounds = tree_bounds();
+        assert_eq!(
+            sidebar_tree_row_at(&items, bounds, px(0.), point(px(10.), px(1.))),
+            Some(0),
+            "the first row sits at the viewport top"
+        );
+        assert_eq!(
+            sidebar_tree_row_at(&items, bounds, px(0.), point(px(10.), row + px(16.))),
+            Some(1),
+            "a middle row follows the row pitch"
+        );
+        assert_eq!(
+            sidebar_tree_row_at(&items, bounds, px(0.), point(px(10.), row * 4. + px(1.))),
+            Some(4),
+            "the last row is reachable"
+        );
+        assert_eq!(
+            sidebar_tree_row_at(&items, bounds, px(0.), point(px(10.), px(399.))),
+            Some(4),
+            "a pointer below the content clamps to the last row"
+        );
+        assert_eq!(
+            sidebar_tree_row_at(&items, bounds, px(0.), point(px(-1.), px(10.))),
+            None,
+            "a pointer outside the viewport maps to no row"
+        );
+        assert_eq!(
+            sidebar_tree_row_at(&items, bounds, px(0.), point(px(10.), px(401.))),
+            None
+        );
+        assert_eq!(
+            sidebar_tree_row_at(&[], bounds, px(0.), point(px(10.), px(10.))),
+            None,
+            "an empty tree has no row"
+        );
+    }
+
+    #[test]
+    fn the_tree_maps_rows_beneath_a_scrolled_offset() {
+        let row = layout::TREE_ROW;
+        let items = vec![
+            collection("a"),
+            folder(1),
+            child(2),
+            request(2),
+            collection("b"),
+        ];
+        let bounds = tree_bounds();
+        assert_eq!(
+            sidebar_tree_row_at(&items, bounds, px(0.) - row, point(px(10.), row + px(16.))),
+            Some(1),
+            "the scroll offset shifts the row under the pointer"
+        );
+        assert_eq!(
+            sidebar_tree_row_at(
+                &items,
+                bounds,
+                px(0.) - row,
+                point(px(10.), row * 2. + px(10.))
+            ),
+            Some(3),
+            "below the pinned bands the content position decides again"
+        );
+        assert_eq!(
+            sidebar_tree_row_at(&items, bounds, px(0.) - row, point(px(10.), px(-1.))),
+            None,
+            "a scrolled tree still rejects pointers outside its viewport"
+        );
+    }
+
+    #[test]
+    fn a_pinned_sticky_header_owns_the_pointer_over_its_band() {
+        let row = layout::TREE_ROW;
+        let items = vec![collection("a"), folder(1), child(2), request(2)];
+        let bounds = tree_bounds();
+        // Scrolled by one row: the collection header is pinned at the viewport
+        // top, with the open folder's header directly below it.
+        assert_eq!(
+            sidebar_tree_row_at(&items, bounds, px(0.) - row, point(px(10.), px(1.))),
+            Some(0),
+            "the pinned collection header owns its band"
+        );
+        assert_eq!(
+            sidebar_tree_row_at(&items, bounds, px(0.) - row, point(px(10.), row + px(1.))),
+            Some(1),
+            "the pinned folder header owns the band below it"
+        );
+        assert_eq!(
+            sidebar_tree_row_at(
+                &items,
+                bounds,
+                px(0.) - row,
+                point(px(10.), row * 2. + px(1.))
+            ),
+            Some(3),
+            "below both bands the content row is mapped again"
+        );
+    }
+
+    #[test]
+    fn only_container_rows_accept_a_drop() {
+        let folder_item = folder(1);
+        let folder_id = match &folder_item {
+            SidebarItem::Folder { folder, .. } => folder.id,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            drop_destination(&collection("s")),
+            Some(MoveDestination::new("s", None)),
+            "a collection takes the collection root"
+        );
+        assert_eq!(
+            drop_destination(&SidebarItem::EmptyRequests {
+                slug: "s".to_owned()
+            }),
+            Some(MoveDestination::new("s", None)),
+            "the empty-requests placeholder takes the collection root"
+        );
+        assert_eq!(
+            drop_destination(&folder_item),
+            Some(MoveDestination::new("s", Some(folder_id))),
+            "a folder row takes that folder"
+        );
+        let empty_folder = SidebarItem::EmptyFolder {
+            slug: "s".to_owned(),
+            id: FolderId::new(),
+            depth: 2,
+        };
+        let empty_id = match &empty_folder {
+            SidebarItem::EmptyFolder { id, .. } => *id,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            drop_destination(&empty_folder),
+            Some(MoveDestination::new("s", Some(empty_id))),
+            "the empty-folder placeholder takes its folder"
+        );
+        assert_eq!(
+            drop_destination(&request(2)),
+            None,
+            "a request row is not a drop target"
+        );
+    }
+
+    #[test]
+    fn only_request_and_folder_rows_start_a_drag_and_a_search_disables_it() {
+        assert!(
+            drag_source(&collection("s"), true).is_none(),
+            "a collection row never drags"
+        );
+        let folder_item = folder(1);
+        let folder_id = match &folder_item {
+            SidebarItem::Folder { folder, .. } => folder.id,
+            _ => unreachable!(),
+        };
+        let source = drag_source(&folder_item, true).expect("a folder row drags");
+        assert_eq!(
+            source.payload.target,
+            MoveTarget::Folder {
+                slug: "s".to_owned(),
+                id: folder_id
+            }
+        );
+        assert!(
+            drag_source(&request(2), true).is_some(),
+            "a request row drags"
+        );
+        assert!(
+            drag_source(&folder_item, false).is_none(),
+            "a filtered sidebar starts no folder drag"
+        );
+        assert!(
+            drag_source(&request(2), false).is_none(),
+            "a filtered sidebar starts no request drag"
+        );
+    }
+
+    #[test]
+    fn the_drag_edge_band_lies_at_the_viewport_ends() {
+        let bounds = tree_bounds();
+        assert_eq!(
+            tree_drag_edge(bounds, point(px(10.), px(10.))),
+            Some(SidebarDragEdge::Leading)
+        );
+        assert_eq!(
+            tree_drag_edge(bounds, point(px(10.), px(390.))),
+            Some(SidebarDragEdge::Trailing)
+        );
+        assert_eq!(tree_drag_edge(bounds, point(px(10.), px(200.))), None);
+        assert_eq!(
+            tree_drag_edge(bounds, point(px(10.), px(-1.))),
+            None,
+            "a pointer outside the viewport belongs to no edge"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_dwell_timer_expands_only_the_folder_it_was_restarted_for(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let slug = collection.id.clone();
+        let alpha = add_root_folder(&store, &slug, "Alpha");
+        let beta = add_root_folder(&store, &slug, "Beta");
+
+        let (view, cx) = shell_for_store(cx, store);
+        let state = cx.update(|_, app| view.read(app).state.clone());
+        let (alpha_dwell, beta_dwell) = (
+            SidebarDragDwell {
+                row: 1,
+                slug: slug.clone(),
+                id: alpha,
+            },
+            SidebarDragDwell {
+                row: 2,
+                slug: slug.clone(),
+                id: beta,
+            },
+        );
+
+        cx.update(|window, app| {
+            state.update(app, |state, cx| state.begin_sidebar_drag(cx));
+            track_sidebar_drag_dwell(&state, Some(alpha_dwell.clone()), window, app);
+        });
+        assert!(cx.update(|_, app| state.read(app).sidebar_drag_dwell_pending()));
+
+        // The pointer moves to the other folder: the timer restarts for Beta,
+        // and the Alpha timer it replaced expands nothing when it wakes.
+        cx.update(|window, app| {
+            track_sidebar_drag_dwell(&state, Some(beta_dwell), window, app);
+        });
+        cx.executor()
+            .advance_clock(SIDEBAR_DWELL + std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert!(
+                !state.folder_expanded(alpha),
+                "the replaced timer does not expand its old folder"
+            );
+            assert!(
+                state.folder_expanded(beta),
+                "the current timer expands the folder under the pointer"
+            );
+            assert!(
+                !state.sidebar_drag_dwell_pending(),
+                "the fired timer leaves none pending"
+            );
+        });
+
+        // A fresh dwell over Alpha, then a pointer that leaves the folder
+        // before the delay: stopping the timer cancels the expansion.
+        cx.update(|window, app| {
+            track_sidebar_drag_dwell(&state, Some(alpha_dwell), window, app);
+            track_sidebar_drag_dwell(&state, None, window, app);
+        });
+        cx.executor()
+            .advance_clock(SIDEBAR_DWELL + std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            assert!(
+                !state.read(app).folder_expanded(alpha),
+                "leaving the folder before the dwell expands nothing"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn a_held_drag_at_the_tree_edge_scrolls_to_the_end(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let slug = collection.id.clone();
+        let mut first = None;
+        for index in 0..40 {
+            let request = store
+                .create_request(&slug, &format!("Request {index}"))
+                .expect("request");
+            first.get_or_insert(request.id);
+        }
+        let first = first.expect("a request");
+
+        let (view, cx) = shell_for_store(cx, store);
+        cx.simulate_resize(gpui::size(px(1080.), px(600.)));
+        cx.run_until_parked();
+        let state = cx.update(|_, app| view.read(app).state.clone());
+        cx.update(|_, app| state.update(app, |state, _| state.expand_collection(&slug)));
+        cx.update(|window, app| window.draw(app).clear());
+
+        let scroll = cx.update(|_, app| state.read(app).sidebar_drag_rows().1);
+        let max_offset = scroll.0.borrow().base_handle.max_offset().height;
+        assert!(max_offset > px(0.), "the tree overflows its viewport");
+        let start = scroll.0.borrow().base_handle.offset().y;
+
+        let drag = SidebarDrag {
+            collection: slug.clone(),
+            target: MoveTarget::Request {
+                slug: slug.clone(),
+                id: first,
+            },
+        };
+        let generation = cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.begin_sidebar_drag(cx);
+                state.begin_sidebar_drag_scroll(SidebarDragEdge::Trailing)
+            })
+        });
+        let generation = generation.expect("the trailing edge starts a scroll timer");
+
+        let mut frames = 0;
+        loop {
+            let advanced = cx.update(|_, app| {
+                state.update(app, |state, cx| {
+                    sidebar_drag_scroll_step(
+                        state,
+                        &drag,
+                        &scroll,
+                        generation,
+                        SidebarDragEdge::Trailing,
+                        cx,
+                    )
+                })
+            });
+            if !advanced {
+                break;
+            }
+            frames += 1;
+            assert!(frames < 1_000, "the auto-scroll terminates at the end");
+        }
+        assert!(frames > 0, "the trailing edge advances at least one frame");
+        assert_eq!(
+            start - scroll.0.borrow().base_handle.offset().y,
+            SIDEBAR_DRAG_SCROLL_STEP,
+            "the first frame moves the tree one fixed step"
+        );
+        assert_eq!(
+            px(0.) - scroll.0.borrow().base_handle.offset().y,
+            max_offset,
+            "the tree stops exactly at its end"
+        );
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert_eq!(
+                state.sidebar_drag_scroll_edge(),
+                None,
+                "reaching the end retires the scroll token"
+            );
+            assert!(
+                state.sidebar_drag().is_some(),
+                "the drag itself is still in progress"
+            );
+        });
     }
 
     #[test]

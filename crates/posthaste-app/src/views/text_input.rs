@@ -27,7 +27,7 @@ use crate::views::text_engine::{TextEngine, TextMode};
 use crate::views::text_history::{EditKind, Selection};
 use crate::views::text_layout::{LayoutSpec, LineHandle, TextLayout};
 use crate::views::text_selection::{Drag, Granularity};
-use crate::views::ui::text_field_shell;
+use crate::views::ui::{TextTooltip, text_field_shell};
 
 // `views/mod.rs` is outside this change's file ownership, so the shared assist
 // module is declared here and the file stays beside the two widgets.
@@ -1872,6 +1872,20 @@ impl Render for TextInput {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down));
         let shell = if self.context_menu_enabled {
             shell.on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+        } else {
+            shell
+        };
+        // A field clips its text to one line, so hovering a field that is not
+        // being edited names the whole value — but only when the line does not
+        // fit, so short values do not flash a card. Focused fields are
+        // skipped: the caret and selection already show where the user is.
+        let content = self.engine.content.clone();
+        let padding = if flat { layout::COLUMN_INSET } else { px(6.) };
+        let clipped = self
+            .last_bounds
+            .is_some_and(|bounds| self.layout.max_width() > bounds.size.width - padding * 2.);
+        let shell = if !focused && !content.is_empty() && clipped {
+            shell.tooltip(move |_, cx| cx.new(|_| TextTooltip::new(content.clone())).into())
         } else {
             shell
         };

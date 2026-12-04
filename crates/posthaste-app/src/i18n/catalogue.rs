@@ -113,6 +113,9 @@ text_table! {
     CurlImportRequestNameReason => "applies to a single command; these requests kept their inferred names" / "仅适用于单条命令；这些请求保留了推断的名称",
     DestinationCollectionGone => "the destination collection is no longer available" / "目标集合已不再可用",
     ImportNotRecognized => "the file is not a recognizable collection document; expected a .posthaste.json bundle or a Postman collection" / "无法识别该集合文档；应为 .posthaste.json 打包文件或 Postman 集合",
+    // Dropped-collection refusals.
+    ImportDropOneFile => "Only one file can be imported at a time" / "一次只能导入一个文件",
+    ImportDropFolderRefused => "Folders cannot be imported" / "无法导入文件夹",
 
     // Export warnings.
     ExportBundleWarning => "The bundle is plain text and is not encrypted. Headers, auth values, and anything else you saved in this collection are written as-is, so anyone who can read the file can read them." / "打包文件是纯文本，未加密。请求头、认证值以及你在该集合中保存的其他内容都会原样写入，任何能读取此文件的人都能读到它们。",
@@ -147,6 +150,7 @@ text_table! {
     SidebarClear => "Clear" / "清除",
     SidebarClearSearch => "Clear search" / "清除搜索",
     SidebarRename => "Rename" / "重命名",
+    SidebarRevealCollection => "Show in File Manager" / "在文件管理器中显示",
     SidebarDuplicate => "Duplicate" / "复制",
     SidebarMoveTo => "Move to" / "移动到",
     SidebarMoveToEllipsis => "Move to…" / "移动到…",
@@ -409,6 +413,9 @@ text_table! {
     EditorChooseFile => "Choose…" / "选择…",
     EditorNoFile => "No file chosen" / "未选择文件",
     EditorMissingFile => "File not found" / "文件不存在",
+    // Dropped files the File body or a multipart file row cannot take.
+    EditorDropOneFile => "Only one file can be dropped here" / "此处只能拖入一个文件",
+    EditorDropFolderRefused => "Folders cannot be attached" / "无法附加文件夹",
     // The key/value table's row and blank-surface menu.
     EditorDuplicateRow => "Duplicate row" / "复制行",
     EditorInsertRowBelow => "Insert row below" / "在下方插入行",
@@ -508,6 +515,7 @@ message_table! {
     // Workspace notices.
     LastWorkspaceUnavailable => "The last workspace {} could not be opened; showing the default workspace instead." / "上次使用的工作区 {} 无法打开，已改为显示默认工作区。",
     WorkspaceFolderOpenFailed => "The workspace folder {} could not be opened: {}" / "无法打开工作区文件夹 {}：{}",
+    CollectionFolderOpenFailed => "The collection folder {} could not be opened: {}" / "无法打开集合文件夹 {}：{}",
     WorkspaceGone => "The workspace {} is no longer available." / "工作区 {} 已不可用。",
     WorkspaceReadFailed => "The workspace {} could not be read: {}" / "无法读取工作区 {}：{}",
     WorkspaceCreateFailed => "The workspace at {} could not be created: {}" / "无法在 {} 创建工作区：{}",

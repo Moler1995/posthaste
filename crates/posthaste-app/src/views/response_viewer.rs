@@ -4232,15 +4232,17 @@ impl ResponseViewer {
                     .flex()
                     .items_center()
                     .gap(space::S8)
-                    .child(
+                    .child(super::ui::clipped_label(
                         div()
                             .flex_1()
                             .min_w(px(0.))
                             .text_ellipsis()
                             .text_role(type_role::META)
-                            .text_color(theme::text::secondary())
-                            .child(file_name),
-                    )
+                            .text_color(theme::text::secondary()),
+                        "response-text-file-name",
+                        file_name,
+                        type_role::META,
+                    ))
                     .child(
                         div()
                             .debug_selector(|| "response-text-file-actions".to_owned())
@@ -5079,6 +5081,7 @@ fn table_header(table: &TableModel) -> AnyElement {
         .items_center()
         .h(px(24.))
         .children(table.columns.iter().enumerate().map(|(index, column)| {
+            let column = column.to_string();
             div()
                 .id(("response-table-header", index))
                 .debug_selector(move || format!("response-table-header-{index}"))
@@ -5087,7 +5090,14 @@ fn table_header(table: &TableModel) -> AnyElement {
                 .px(space::S8)
                 .text_role(type_role::MICRO)
                 .text_color(theme::text::tertiary())
-                .child(div().text_ellipsis().child(column.clone()))
+                // A table column is a fixed width; hovering names the column
+                // only when it does not fit.
+                .child(super::ui::clipped_label(
+                    div().text_ellipsis(),
+                    SharedString::from(format!("response-table-header-label-{index}")),
+                    column,
+                    type_role::MICRO,
+                ))
         }))
         .into_any_element()
 }
@@ -5101,14 +5111,25 @@ fn table_row(table: &TableModel, index: usize, roles: theme::AccentRoles) -> Any
         .items_center()
         .h(px(24.))
         .hover(move |style| style.bg(roles.hover_wash()))
-        .children(cells.iter().map(|cell| {
+        .children(cells.iter().enumerate().map(|(column_index, cell)| {
+            let cell = cell.to_string();
             div()
+                .id(SharedString::from(format!(
+                    "response-table-cell-{index}-{column_index}"
+                )))
                 .flex_none()
                 .w(px(TABLE_CELL_WIDTH))
                 .px(space::S8)
                 .text_role(type_role::CODE_COMPACT)
                 .text_color(theme::text::secondary())
-                .child(div().text_ellipsis().child(cell.clone()))
+                // A table cell is a fixed width; hovering shows the cell's
+                // text only when it does not fit.
+                .child(super::ui::clipped_label(
+                    div().text_ellipsis(),
+                    SharedString::from(format!("response-table-cell-label-{index}-{column_index}")),
+                    cell,
+                    type_role::CODE_COMPACT,
+                ))
         }))
         .into_any_element()
 }
@@ -5220,7 +5241,6 @@ fn headers_view(
                         let value_selector = row.value_selector.clone();
                         let copy_selector = row.copy_selector.clone();
                         let copied = copied == Some(CopyTarget::Header(index));
-                        let tooltip = row.full.clone();
                         div()
                             .id(("response-header-row", index))
                             .debug_selector(move || row_selector.clone())
@@ -5230,11 +5250,7 @@ fn headers_view(
                             .h(layout::CONTROL)
                             .px(space::S8)
                             .hover(move |style| style.bg(roles.hover_wash()))
-                            .tooltip(move |_, cx| {
-                                let text = tooltip.to_string();
-                                cx.new(|_| super::ui::TextTooltip::new(text)).into()
-                            })
-                            .child(
+                            .child(super::ui::clipped_label_showing(
                                 div()
                                     .debug_selector(move || name_selector.clone())
                                     .flex_none()
@@ -5247,8 +5263,11 @@ fn headers_view(
                                     .text_role(type_role::CODE_COMPACT)
                                     .text_color(roles.ink_primary())
                                     .child(ellipsize_cells(&row.name, name_cells)),
-                            )
-                            .child(
+                                SharedString::from(format!("response-header-name-{index}")),
+                                row.name.clone(),
+                                type_role::CODE_COMPACT,
+                            ))
+                            .child(super::ui::clipped_label_showing(
                                 div()
                                     .debug_selector(move || value_selector.clone())
                                     .flex_1()
@@ -5261,7 +5280,10 @@ fn headers_view(
                                         || row.value.to_string(),
                                         |cells| ellipsize_cells(&row.value, cells),
                                     )),
-                            )
+                                SharedString::from(format!("response-header-value-{index}")),
+                                row.value.clone(),
+                                type_role::CODE_COMPACT,
+                            ))
                             .child(copy_button(
                                 viewer.clone(),
                                 CopyTarget::Header(index),
@@ -5680,7 +5702,6 @@ fn cookie_row(
     let cell = |column: usize, color: Rgba, width: Option<f32>, role: TypeRole| {
         let text = cookie_cell_text(&cookies[index], jar, column);
         let selected = selection.is_some_and(|selection| selection.contains(index, column));
-        let tooltip = text.clone();
         let selector = cookie_cell_selector(index, column);
         let down_viewer = viewer.clone();
         let move_viewer = viewer.clone();
@@ -5688,7 +5709,6 @@ fn cookie_row(
         let cell_focus = focus.clone();
         let column_width = cookie_column(width, floors[column]);
         let element = column_width
-            .id(("response-cookie-cell", index * COOKIE_COLUMNS + column))
             .debug_selector(move || selector.clone())
             .pl(layout::COLUMN_INSET)
             .line_clamp(1)
@@ -5701,30 +5721,31 @@ fn cookie_row(
         } else {
             element
         };
-        element
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                window.focus(&cell_focus);
-                down_viewer.update(cx, |viewer, cx| {
-                    viewer.begin_cookie_selection(index, column, event.modifiers.shift, cx);
+        super::ui::clipped_label_showing(
+            element,
+            SharedString::from(format!("response-cookie-cell-{index}-{column}")),
+            text.clone(),
+            role,
+        )
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            window.focus(&cell_focus);
+            down_viewer.update(cx, |viewer, cx| {
+                viewer.begin_cookie_selection(index, column, event.modifiers.shift, cx);
+            });
+        })
+        .on_mouse_move(move |event, _, cx| {
+            if event.pressed_button == Some(MouseButton::Left) {
+                move_viewer.update(cx, |viewer, cx| {
+                    viewer.extend_cookie_selection(index, column, cx);
                 });
-            })
-            .on_mouse_move(move |event, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left) {
-                    move_viewer.update(cx, |viewer, cx| {
-                        viewer.extend_cookie_selection(index, column, cx);
-                    });
-                }
-            })
-            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                up_viewer.update(cx, |viewer, cx| viewer.finish_cookie_selection(cx));
-            })
-            .tooltip(move |_, cx| {
-                let text = tooltip.clone();
-                cx.new(|_| super::ui::TextTooltip::new(text)).into()
-            })
-            .child(text)
-            .into_any_element()
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            up_viewer.update(cx, |viewer, cx| viewer.finish_cookie_selection(cx));
+        })
+        .child(text)
+        .into_any_element()
     };
 
     let cookie = &cookies[index];

@@ -131,8 +131,8 @@ pub struct HttpExecutor {
     client: Client,
     config: HttpConfig,
     cookies: Arc<CookieJar>,
-    /// The workspace a recorded upload path resolves against. An absolute
-    /// legacy path never needs it; a relative path without it cannot be sent.
+    /// The workspace a recorded upload path resolves against. An absolute path
+    /// never needs it; a relative path without it cannot be sent.
     workspace: Option<WorkspaceStore>,
 }
 
@@ -1413,7 +1413,7 @@ pub(crate) fn body_length(body: &RequestBody, assets_root: Option<&Path>) -> Opt
     }
 }
 
-/// Resolves a recorded upload path: a legacy absolute path as given, a
+/// Resolves a recorded upload path: an absolute path as given, a
 /// workspace-relative one inside `assets_root` only.
 pub(crate) fn resolve_upload_path(
     path: &str,

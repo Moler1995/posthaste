@@ -502,6 +502,9 @@ impl RequestEditor {
         let remove_editor = editor.clone();
         let menu_editor = editor.clone();
         let roles = theme::accent_roles(accent);
+        // Only a multipart file row takes a dropped file; a text row has
+        // nothing to attach it to and registers no listener at all.
+        let drop_target = kind == RowKind::Multipart && row.file;
         let toggle_mark = if row.enabled { "✓" } else { "○" };
         // The glyph carries the method hue; the control itself stays quiet so
         // a table of enabled rows does not repeat the Send fill.
@@ -578,7 +581,7 @@ impl RequestEditor {
             }
         });
 
-        div()
+        let row_element = div()
             .id((prefix, row_id))
             .debug_selector(move || row_selector)
             .flex()
@@ -666,8 +669,24 @@ impl RequestEditor {
                             editor.remove_row(kind, row_id, window, cx);
                         });
                     }),
-            )
-            .into_any_element()
+            );
+        if drop_target {
+            let drop_editor = editor.clone();
+            row_element
+                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style
+                        .bg(roles.selection_wash())
+                        .shadow(vec![drop_highlight(roles.accent())])
+                })
+                .on_drop(move |paths: &ExternalPaths, window, cx| {
+                    drop_editor.update(cx, |editor, cx| {
+                        editor.drop_files_on_multipart(row_id, paths.paths(), window, cx);
+                    });
+                })
+                .into_any_element()
+        } else {
+            row_element.into_any_element()
+        }
     }
 }
 
@@ -1035,6 +1054,8 @@ impl RequestEditor {
             let row_selector = format!("generated-header-row-{index}");
             let name_selector = format!("generated-header-name-{index}");
             let value_selector = format!("generated-header-value-{index}");
+            let name = header.name.clone();
+            let value = header.value.clone();
             div()
                 .id(("generated-header", index))
                 .debug_selector(move || row_selector.clone())
@@ -1046,7 +1067,7 @@ impl RequestEditor {
                 // The empty leading slot keeps the two columns over the
                 // editable table's cells.
                 .child(div().w(px(20.)).flex_none())
-                .child(
+                .child(super::ui::clipped_label(
                     div()
                         .debug_selector(move || name_selector.clone())
                         .flex_1()
@@ -1056,10 +1077,12 @@ impl RequestEditor {
                         .text_ellipsis()
                         .overflow_hidden()
                         .text_role(type_role::CODE_COMPACT)
-                        .text_color(theme::text::secondary())
-                        .child(header.name.clone()),
-                )
-                .child(
+                        .text_color(theme::text::secondary()),
+                    ("generated-header-name", index),
+                    name,
+                    type_role::CODE_COMPACT,
+                ))
+                .child(super::ui::clipped_label(
                     div()
                         .debug_selector(move || value_selector.clone())
                         .flex_1()
@@ -1069,9 +1092,11 @@ impl RequestEditor {
                         .text_ellipsis()
                         .overflow_hidden()
                         .text_role(type_role::CODE_COMPACT)
-                        .text_color(theme::text::tertiary())
-                        .child(header.value.clone()),
-                )
+                        .text_color(theme::text::tertiary()),
+                    ("generated-header-value", index),
+                    value,
+                    type_role::CODE_COMPACT,
+                ))
                 .child(auto_header_tag())
         });
 
@@ -3674,6 +3699,164 @@ mod tests {
             let editor = editor.read(app);
             assert!(editor.rows(RowKind::Header).is_empty());
             assert_eq!(editor.spec().url, stored.url);
+        });
+    }
+
+    #[gpui::test]
+    async fn dropping_three_files_on_a_multipart_file_row_appends_them_in_order(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (editor, cx) = editor_view(cx);
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let drop_dir = tempfile::tempdir().expect("drop directory");
+        let sources = ["a.png", "b.png", "c.png"].map(|name| {
+            let path = drop_dir.path().join(name);
+            std::fs::write(&path, name.as_bytes()).expect("write the dropped file");
+            path
+        });
+        let id = cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_workspace(Some(WorkspaceStore::at(workspace.path())), cx);
+                editor.set_body_mode(BodyMode::Multipart, window, cx);
+                editor.set_tab(RequestTab::Body, cx);
+                editor.add_multipart_row(true, window, cx)
+            })
+        });
+        // Count only the changes the drop itself reports.
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let recorded = changes.clone();
+        cx.update(|_, app| {
+            editor.update(app, |editor, _| {
+                editor.set_on_change(move |change, _, _| recorded.borrow_mut().push(change));
+            });
+        });
+
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.drop_files_on_multipart(id, &sources, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            let rows = editor.rows(RowKind::Multipart);
+            assert_eq!(rows.len(), 3, "the target row plus two appended rows");
+            assert!(
+                rows.iter().all(|row| row.file),
+                "every row stays a file part"
+            );
+            let paths: Vec<String> = rows.iter().map(|row| row.value_text.clone()).collect();
+            let expected: Vec<String> = sources
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                paths, expected,
+                "every row records the dropped file's absolute path in drop order"
+            );
+            assert!(
+                !workspace.path().join("files").exists(),
+                "dropped files are not copied into the workspace"
+            );
+            let parts: Vec<MultipartPart> = paths
+                .iter()
+                .map(|path| MultipartPart::File {
+                    key: String::new(),
+                    path: path.clone(),
+                    enabled: true,
+                })
+                .collect();
+            assert_eq!(editor.spec().body, RequestBody::Multipart(parts));
+        });
+
+        let changes = changes.borrow();
+        assert_eq!(changes.len(), 3, "one edit per applied file");
+        let sizes: Vec<usize> = changes
+            .iter()
+            .map(|change| match change {
+                DraftChange::BodyMultipart(parts) => parts.len(),
+                other => panic!("unexpected change {other:?}"),
+            })
+            .collect();
+        assert_eq!(sizes, [1, 2, 3], "the draft grows one part per file");
+    }
+
+    #[gpui::test]
+    async fn a_multipart_drop_whose_target_row_was_deleted_is_discarded(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, cx) = editor_view(cx);
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let drop_dir = tempfile::tempdir().expect("drop directory");
+        let source = drop_dir.path().join("late.png");
+        std::fs::write(&source, b"png").expect("write the dropped file");
+        let id = cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_workspace(Some(WorkspaceStore::at(workspace.path())), cx);
+                editor.set_body_mode(BodyMode::Multipart, window, cx);
+                editor.add_multipart_row(true, window, cx)
+            })
+        });
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.drop_files_on_multipart(id, std::slice::from_ref(&source), window, cx);
+                // The row is gone before the import finishes.
+                editor.remove_row(RowKind::Multipart, id, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            assert!(
+                editor.rows(RowKind::Multipart).is_empty(),
+                "a deleted target row discards the whole batch"
+            );
+            assert!(editor.file_notice.is_none());
+            assert_eq!(editor.spec().body, RequestBody::Multipart(Vec::new()));
+        });
+    }
+
+    #[gpui::test]
+    async fn a_multipart_drop_on_a_text_row_changes_nothing(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = editor_view(cx);
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        let drop_dir = tempfile::tempdir().expect("drop directory");
+        let source = drop_dir.path().join("photo.png");
+        std::fs::write(&source, b"png").expect("write the dropped file");
+        let id = cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.set_workspace(Some(WorkspaceStore::at(workspace.path())), cx);
+                editor.set_body_mode(BodyMode::Multipart, window, cx);
+                editor.add_multipart_row(false, window, cx)
+            })
+        });
+        cx.update(|window, app| {
+            editor.update(app, |editor, cx| {
+                editor.drop_files_on_multipart(id, std::slice::from_ref(&source), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let editor = editor.read(app);
+            let rows = editor.rows(RowKind::Multipart);
+            assert_eq!(rows.len(), 1, "a text row takes no new row");
+            assert!(!rows[0].file, "the row keeps its part kind");
+            assert!(
+                rows[0].value_text.is_empty(),
+                "the row's value is untouched"
+            );
+            assert_eq!(
+                editor.spec().body,
+                RequestBody::Multipart(vec![MultipartPart::Text {
+                    key: String::new(),
+                    value: String::new(),
+                    enabled: true,
+                }])
+            );
         });
     }
 }

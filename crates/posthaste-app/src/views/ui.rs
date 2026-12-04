@@ -9,17 +9,21 @@
 //!     .on_click(move |_, _, cx| { ... })
 //! ```
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, BoxShadow, ClickEvent, Context, Div, FocusHandle,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, TextAlign, Window, div, point, px, relative, svg,
+    AnyElement, App, AppContext as _, BoxShadow, ClickEvent, Context, Div, ElementId, EmptyView,
+    FocusHandle, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, TextAlign, Window, div, point, px,
+    relative, svg,
 };
 use posthaste_core::model::{HttpMethod, RequestProtocol};
 
 use crate::i18n::{self, Key};
-use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
+use crate::metrics::{
+    TypeRole, TypeStyle as _, layout, radius, resolve_type_role, role_font, space, type_role,
+};
 use crate::theme;
 
 use super::shortcuts::Shortcut;
@@ -79,6 +83,17 @@ pub(crate) fn focus_ring_shadow(accent: gpui::Rgba) -> Vec<BoxShadow> {
         blur_radius: px(3.),
         spread_radius: px(1.),
     }]
+}
+
+/// The accent outline a drop target paints while a file is dragged over it.
+/// Drawn as a shadow so the highlight never shifts the target's layout.
+pub(crate) fn drop_highlight(accent: gpui::Rgba) -> BoxShadow {
+    BoxShadow {
+        color: accent.into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(1.),
+    }
 }
 
 /// The outline a request-scoped field draws. Under the pointer it is the
@@ -459,6 +474,76 @@ impl Render for TextTooltip {
             .text_color(theme::text::primary())
             .child(self.0.clone())
     }
+}
+
+/// Adds a text child and a tooltip that appears only when that text is
+/// actually clipped.
+///
+/// `label` must keep its text to one clipped line — `text_ellipsis`, and
+/// `min_w(px(0.))` wherever a row may squeeze it.
+pub(crate) fn clipped_label(
+    label: Div,
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    role: TypeRole,
+) -> Stateful<Div> {
+    let text: SharedString = text.into();
+    clipped_label_showing(label.child(text.clone()), id, text, role)
+}
+
+/// Like [`clipped_label`], for a label that already carries its rendered
+/// child. `text` is what the label would show with room, used both to measure
+/// and to fill the tooltip.
+///
+/// Hovering shapes the text once, at hover time only, to recover the width it
+/// wants, and compares it with the width prepaint recorded for the child. A
+/// label that already shows every character gets an empty, zero-sized tooltip
+/// view, so short rows stay quiet instead of explaining text the user can
+/// read.
+pub(crate) fn clipped_label_showing(
+    label: Div,
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    role: TypeRole,
+) -> Stateful<Div> {
+    let text: SharedString = text.into();
+    let slot: Rc<Cell<Option<Pixels>>> = Rc::new(Cell::new(None));
+    let measured = slot.clone();
+    let shown = text;
+    label
+        .on_children_prepainted(move |bounds, _, _| {
+            // The text child stretches to the room the label offers; that room
+            // is where the ellipsis lands, so it is the width to compare with.
+            measured.set(bounds.first().map(|bounds| bounds.size.width));
+        })
+        .id(id)
+        .tooltip(move |window, cx| {
+            let fits = slot
+                .get()
+                .is_none_or(|slot| shaped_width(window, &shown, role) <= slot + px(0.5));
+            if fits {
+                cx.new(|_| EmptyView).into()
+            } else {
+                cx.new(|_| TextTooltip::new(shown.clone())).into()
+            }
+        })
+}
+
+/// The width `text` needs when shaped at `role`, without laying anything out.
+fn shaped_width(window: &mut Window, text: &SharedString, role: TypeRole) -> Pixels {
+    let role = resolve_type_role(role);
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: role_font(role),
+        color: theme::text::primary().into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.clone(), role.size(), &[run], None)
+        .width
 }
 
 /// An item in a row's or a tab's action menu.

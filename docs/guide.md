@@ -111,15 +111,13 @@ A missing or empty workspace directory is initialized on first run:
         <uuid>.json
   environments/
     <slug>.json               # name and vars
-  files/
-    <uuid>[.<ext>]            # picked file bodies and parts, copied in unless already inside
   .gitattributes              # * text=auto eol=lf
   .gitignore                  # .posthaste-tmp, history/, Thumbs.db, .DS_Store
 ```
 
 Everything here is meant to be committed and shared: collections, environments,
-workspace defaults, uploaded files, and the two dotfiles that keep a checkout
-stable across platforms. Versioning is the user's choice — Posthaste never runs
+workspace defaults, and the two dotfiles that keep a checkout stable across
+platforms. Versioning is the user's choice — Posthaste never runs
 git and never creates a `.git` directory, and it never replaces a
 `.gitattributes` or `.gitignore` that already exists. A workspace written by an
 earlier version may still hold a `history/` directory; its entries are migrated
@@ -179,27 +177,25 @@ next save retries it.
 
 ### File assets
 
-A File body and each multipart file part record a path relative to the workspace
-root, with forward slashes, so a workspace moves or clones together with its
-uploads:
+A File body and each multipart file part record a path; the file's bytes are
+read at send:
 
-- A regular file already inside the workspace is referenced where it is; nothing
-  is copied.
-- Any other file is copied once to `files/<uuid>[.<extension>]`, and the copy is
-  recorded. The original is left untouched, the extension is preserved
-  lowercased, and a failed copy records nothing and is reported under the path.
-- The File body's generated `Content-Type` comes from that extension —
-  `application/octet-stream` when it is unknown — and its generated
+- A regular file inside the workspace is recorded relative to the workspace
+  root, with forward slashes, so a workspace moves or clones together with it.
+  Nothing is copied.
+- A file outside the workspace is recorded by its absolute path where it
+  already lives. Nothing is copied, so the request keeps pointing at the file
+  the user picked and the original name stays visible.
+- The File body's generated `Content-Type` comes from the recorded file's
+  extension — `application/octet-stream` when it is unknown — and its generated
   `Content-Length` from the file's size. A user row of either name wins. A
   multipart body always sends the boundary-bearing `Content-Type` that reqwest
   computes at send, so a user row is ignored rather than duplicated, and its
   length is unknown until then.
 
-A newly recorded path is always relative and stays inside the workspace; an
-absolute path, a parent-directory component, or an empty path is rejected.
-Absolute paths are accepted only as the legacy form written before relative
-paths were introduced, and are used exactly as written. The request document
-stores only the path; the file's bytes are read at send.
+A relative path must stay inside the workspace: a parent-directory component or
+an empty path is rejected. An absolute path is used exactly as written. The
+request document stores only the path; the file's bytes are read at send.
 
 If the file is missing — moved, renamed, or deleted — the editor still shows the
 recorded path and mode, with a muted "File not found" hint and no validation

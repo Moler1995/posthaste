@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    AnyElement, Entity, ExternalPaths, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, WeakEntity, div, img, px,
 };
 
@@ -53,6 +53,10 @@ pub(super) fn render(
     // The bar's wrapper outlives the content branches below, which consume the
     // original handle to build their actions.
     let scroll_state = state.clone();
+    // The whole panel is the drop target, including its margins and the
+    // recent lists below the cover block.
+    let drop_state = state.clone();
+    let drop_roles = theme::accent_roles(theme::accent::base());
     // A workspace that failed to load has no requests to start and no
     // collections to add, so the standing actions would only fail. The panel
     // reports why instead, and offers the recovery paths that can succeed.
@@ -138,6 +142,16 @@ pub(super) fn render(
     .flex()
     .flex_col()
     .items_center()
+    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+        style
+            .bg(drop_roles.selection_wash())
+            .shadow(vec![ui::drop_highlight(drop_roles.accent())])
+    })
+    .on_drop(move |paths: &ExternalPaths, _window, cx| {
+        drop_state.update(cx, |state, cx| {
+            state.drop_import_paths(paths.paths(), cx);
+        });
+    })
     .into_any_element()
 }
 
@@ -391,15 +405,17 @@ fn saved_request_row(
         .cursor_pointer()
         .hover(|style| style.bg(theme::interaction::hover_wash()))
         .child(method_label(method))
-        .child(
+        .child(super::ui::clipped_label(
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .truncate()
                 .text_role(type_role::BODY)
-                .text_color(theme::text::primary())
-                .child(name),
-        )
+                .text_color(theme::text::primary()),
+            gpui::SharedString::from(format!("welcome-saved-name-{id}")),
+            name,
+            type_role::BODY,
+        ))
         .on_click(move |_, window, cx| {
             if let Some(shell) = shell.upgrade() {
                 shell.update(cx, |shell, cx| {
@@ -432,6 +448,7 @@ fn history_row(shell: WeakEntity<AppShell>, entry: &HistoryEntry) -> AnyElement 
     let click_shell = shell.clone();
     let press_shell = shell;
     let menu_url = entry.request.url.clone();
+    let tooltip_url = entry.request.url.to_string();
     let selector = format!("welcome-recent-history-{id}");
     let outcome = outcome_label(&entry.outcome);
     let outcome_color = match &entry.outcome {
@@ -456,15 +473,17 @@ fn history_row(shell: WeakEntity<AppShell>, entry: &HistoryEntry) -> AnyElement 
         .cursor_pointer()
         .hover(|style| style.bg(theme::interaction::hover_wash()))
         .child(protocol_label(entry.request.protocol, entry.request.method))
-        .child(
+        .child(super::ui::clipped_label(
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .truncate()
                 .text_role(type_role::CODE_COMPACT)
-                .text_color(theme::text::secondary())
-                .child(entry.request.url.clone()),
-        )
+                .text_color(theme::text::secondary()),
+            gpui::SharedString::from(format!("welcome-history-url-{id}")),
+            tooltip_url,
+            type_role::CODE_COMPACT,
+        ))
         .child(
             div()
                 .flex_none()

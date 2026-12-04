@@ -12,15 +12,15 @@
 //!         <uuid>.json            # optional `folder_id` reference
 //!   environments/
 //!     <slug>.json
-//!   files/
-//!     <uuid>[.<ext>]           # picked file assets, copied in on first import
 //!   .gitattributes
 //!   .gitignore
 //! ```
 //!
-//! The layout is meant to be committed: files a request references live inside
-//! the workspace, and the two dotfiles keep a checkout byte-stable across
-//! platforms. Bootstrap writes a dotfile only when it is absent and never runs
+//! The layout is meant to be committed, and the two dotfiles keep a checkout
+//! byte-stable across platforms. Files attached to a request are recorded where
+//! the user keeps them: one inside the workspace is recorded by its
+//! workspace-relative path and travels with the checkout, while one outside it
+//! is recorded by its absolute path and stays in place. Bootstrap writes a dotfile only when it is absent and never runs
 //! git.
 //!
 //! A collection's folders are stored as a flat list inside `collection.json`.
@@ -92,9 +92,6 @@ const COLLECTION_FILE: &str = "collection.json";
 const COLLECTIONS_DIR: &str = "collections";
 const REQUESTS_DIR: &str = "requests";
 const ENVIRONMENTS_DIR: &str = "environments";
-/// Directory holding files the user picked into a request body or part. They
-/// live inside the workspace so a shared checkout carries its own assets.
-const FILES_DIR: &str = "files";
 
 /// Root file that pins line endings for every checkout of a versioned
 /// workspace.
@@ -897,8 +894,9 @@ struct IndexState {
 /// Resolves a workspace-relative asset path under `root`.
 ///
 /// `None` means the path does not name a place inside the workspace: an
-/// absolute path, a parent-directory component, or an empty path. A document's
-/// legacy absolute path is the caller's to use as given.
+/// absolute path, a parent-directory component, or an empty path. An absolute
+/// path a request records for a file outside the workspace is the caller's to
+/// use as given.
 pub fn resolve_asset_under(root: &Path, relative: &str) -> Option<PathBuf> {
     let mut resolved = root.to_path_buf();
     let mut parts = 0;
@@ -1383,22 +1381,14 @@ impl WorkspaceStore {
         self.root.join(ENVIRONMENTS_DIR)
     }
 
-    /// `<root>/files`, where picked file assets are copied. The directory is
-    /// created on the first import, so a workspace that never attaches a file
-    /// has none.
-    pub fn files_dir(&self) -> PathBuf {
-        self.root.join(FILES_DIR)
-    }
-
-    /// Records `source` as a workspace-owned asset and returns its path
-    /// relative to the workspace root, with forward slashes.
+    /// Records `source` as an attachment and returns the path to store for it.
     ///
-    /// A regular file already inside the workspace is referenced where it is.
-    /// Any other file is copied to `files/<uuid>[.<extension>]` — the source is
-    /// left untouched, and its extension is preserved, lowercased. The copy is
-    /// staged in a temporary file and renamed, so a failed copy leaves nothing
-    /// behind and the returned path is only produced on success.
-    pub fn import_file(&self, source: &Path) -> Result<String, StorageError> {
+    /// A regular file already inside the workspace is recorded relative to the
+    /// workspace root, with forward slashes, so a shared checkout carries it.
+    /// Any other file is recorded by its absolute path where it already lives:
+    /// the file is not copied, read, or moved, so the request keeps pointing at
+    /// the file the user picked.
+    pub fn record_file(&self, source: &Path) -> Result<String, StorageError> {
         let metadata = fs::metadata(source).map_err(|error| io_error(source, error))?;
         if !metadata.is_file() {
             return Err(StorageError::InvalidEntry {
@@ -1409,29 +1399,15 @@ impl WorkspaceStore {
         if let Some(relative) = relative_under(&self.root, source) {
             return Ok(slash_path(&relative));
         }
-
-        let files = self.files_dir();
-        let name = match source
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_lowercase)
-        {
-            Some(extension) if !extension.is_empty() => format!("{}.{extension}", Uuid::now_v7()),
-            _ => Uuid::now_v7().to_string(),
-        };
-        let destination = files.join(&name);
-
-        let bytes = fs::read(source).map_err(|error| io_error(source, error))?;
-        persist_bytes_atomic(&destination, &bytes)?;
-
-        Ok(format!("{FILES_DIR}/{name}"))
+        Ok(source.to_string_lossy().into_owned())
     }
 
     /// Resolves a workspace-relative asset path against the workspace root.
     ///
     /// `None` means the path does not name a place inside the workspace: an
-    /// absolute path, a parent-directory component, or an empty path. A
-    /// document's legacy absolute path is the caller's to use as given.
+    /// absolute path, a parent-directory component, or an empty path. An
+    /// absolute path a request records for a file outside the workspace is the
+    /// caller's to use as given.
     pub fn resolve_asset(&self, relative: &str) -> Option<PathBuf> {
         resolve_asset_under(&self.root, relative)
     }
@@ -5044,29 +5020,29 @@ mod tests {
     }
 
     #[test]
-    fn a_picked_file_outside_the_workspace_is_copied_into_files() {
+    fn a_picked_file_outside_the_workspace_is_recorded_by_its_absolute_path() {
         let dir = tempfile::tempdir().expect("dir");
         let store = WorkspaceStore::at(dir.path().join("workspace"));
         store.bootstrap().expect("bootstrap");
         let source = dir.path().join("Payload.BIN");
         fs::write(&source, b"\x00\x01payload").expect("write source");
 
-        let relative = store.import_file(&source).expect("import");
+        let recorded = store.record_file(&source).expect("record");
 
-        assert!(relative.starts_with("files/"), "{relative}");
-        assert!(relative.ends_with(".bin"), "the extension is lowercased");
-        let stored = store.resolve_asset(&relative).expect("resolve the record");
-        assert!(stored.starts_with(store.files_dir()));
-        assert_eq!(fs::read(&stored).expect("read copy"), b"\x00\x01payload");
+        assert_eq!(recorded, source.to_string_lossy());
+        assert!(
+            !store.root().join("files").exists(),
+            "nothing is copied into the workspace"
+        );
         assert_eq!(
             fs::read(&source).expect("read source"),
             b"\x00\x01payload",
-            "the picked file is copied, never moved"
+            "the picked file stays where it is"
         );
     }
 
     #[test]
-    fn a_file_inside_the_workspace_is_referenced_where_it_is() {
+    fn a_file_inside_the_workspace_is_recorded_relative_to_it() {
         let dir = tempfile::tempdir().expect("dir");
         let store = WorkspaceStore::at(dir.path());
         store.bootstrap().expect("bootstrap");
@@ -5074,43 +5050,38 @@ mod tests {
         fs::create_dir_all(inside.parent().expect("parent")).expect("samples dir");
         fs::write(&inside, "{}").expect("write inside file");
 
-        let relative = store.import_file(&inside).expect("import");
+        let relative = store.record_file(&inside).expect("record");
 
         assert_eq!(relative, "samples/body.json");
-        assert!(!store.files_dir().exists(), "nothing is copied");
     }
 
-    #[cfg(windows)]
     #[test]
-    fn a_failed_copy_leaves_no_partial_file() {
-        use std::os::windows::fs::OpenOptionsExt;
-
+    fn a_directory_cannot_be_recorded_as_a_file() {
         let dir = tempfile::tempdir().expect("dir");
         let store = WorkspaceStore::at(dir.path().join("workspace"));
         store.bootstrap().expect("bootstrap");
-        let source = dir.path().join("locked.bin");
-        fs::write(&source, b"payload").expect("write source");
-        // Denying every other opener makes the read fail before anything is
-        // staged.
-        let _locked = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&source)
-            .expect("lock the source");
 
-        let error = store.import_file(&source).expect_err("the copy must fail");
+        let error = store
+            .record_file(dir.path())
+            .expect_err("a directory is refused");
+
+        assert!(
+            matches!(error, StorageError::InvalidEntry { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_missing_source_is_reported_as_an_io_error() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = WorkspaceStore::at(dir.path().join("workspace"));
+        store.bootstrap().expect("bootstrap");
+
+        let error = store
+            .record_file(&dir.path().join("absent.bin"))
+            .expect_err("a missing file cannot be recorded");
 
         assert!(matches!(error, StorageError::Io { .. }), "{error}");
-        match fs::read_dir(store.files_dir()) {
-            Ok(entries) => {
-                assert_eq!(entries.count(), 0, "no partial or temporary file remains");
-            }
-            Err(error) => assert_eq!(
-                error.kind(),
-                std::io::ErrorKind::NotFound,
-                "an unreadable files directory that is not missing"
-            ),
-        }
     }
 
     #[test]

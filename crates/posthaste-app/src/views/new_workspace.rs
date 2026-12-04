@@ -71,7 +71,7 @@ pub(crate) fn new_workspace_modal(
                     .flex()
                     .items_center()
                     .gap(space::S8)
-                    .child(
+                    .child(super::ui::clipped_label(
                         // A deep parent path ends in an ellipsis rather than
                         // pushing Browse… out of the dialog.
                         div()
@@ -85,9 +85,11 @@ pub(crate) fn new_workspace_modal(
                             .rounded(radius::ROW)
                             .bg(theme::surface::input())
                             .text_role(type_role::MICRO)
-                            .text_color(theme::text::secondary())
-                            .child(location),
-                    )
+                            .text_color(theme::text::secondary()),
+                        "new-workspace-location",
+                        location,
+                        type_role::MICRO,
+                    ))
                     .child(
                         quiet_button("new-workspace-browse", i18n::t(Key::CommonBrowse))
                             .debug_selector(|| "new-workspace-browse".to_owned())
