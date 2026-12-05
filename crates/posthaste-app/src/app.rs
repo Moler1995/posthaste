@@ -3367,9 +3367,11 @@ impl AppState {
             prompt: Some(i18n::t(Key::PromptOpenWorkspace).into()),
         });
         // The widget bundle belongs to the shell, so the pending choice opens
-        // through it once the picker returns.
+        // through it once the picker returns. Update the shell entity itself:
+        // `choose_workspace_path` reaches the state through `with_state`, and
+        // leasing `AppState` here as well would re-enter its lease.
         let shell = widgets.shell.clone();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
             };
@@ -3379,12 +3381,11 @@ impl AppState {
             let Some(shell) = shell.upgrade() else {
                 return;
             };
-            this.update_in(cx, |_state, window, cx| {
-                shell.update(cx, |shell, cx| {
+            shell
+                .update_in(cx, |shell, window, cx| {
                     shell.choose_workspace_path(path, window, cx);
-                });
-            })
-            .ok();
+                })
+                .ok();
         })
         .detach();
     }
