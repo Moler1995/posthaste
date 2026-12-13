@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-13
+
+### Changed
+
+- Updated `cookie` from 0.18.2 to 0.18.4 for the private-cookie nonce advisory.
+- Release notes now substitute the tagged version into the download names.
+
+### Fixed
+
+- Windows and Linux Clippy runs no longer fail on the macOS-only app menu list;
+  the menu is stored on every platform and rendered only on macOS.
+- Release and platform docs now describe the unsigned macOS universal build,
+  the Linux source-build status, and the Xcode Metal toolchain prerequisite.
+
+### Added
+
+- A README screenshot of the request editor beside a formatted JSON response.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
