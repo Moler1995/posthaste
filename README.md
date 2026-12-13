@@ -16,8 +16,8 @@
 
 Posthaste is a lightweight, local-first API client. Collections, requests, and
 environments are plain JSON files you can commit and review, requests run
-natively, and the whole app ships as one small binary — no account, no cloud,
-no telemetry.
+natively, and the app ships as a single small native executable (inside an
+`.app` bundle on macOS) — no account, no cloud, no telemetry.
 
 > **Status:** early (0.1.0). The HTTP and WebSocket request loop, collections,
 > environments and variables, history, cookies, response viewer, imports, and
@@ -64,7 +64,8 @@ no telemetry.
 ## Performance
 
 Posthaste is a native GPUI application: no browser engine or web runtime sits
-between the process and the window.
+between the process and the window. The numbers below are Windows 10
+measurements; macOS has not been benchmarked yet.
 
 | Scenario | Time |
 | --- | --- |
@@ -142,6 +143,9 @@ Each release offers three downloads:
   notarized, so the first launch after download needs right-click → **Open**, or
   `xattr -dr com.apple.quarantine /Applications/Posthaste.app`.
 
+Linux builds and runs from source; the project publishes no prebuilt Linux
+artifact yet.
+
 The release also publishes a release-level `SHA256SUMS` listing all three
 downloads; verify them with `sha256sum -c SHA256SUMS` in Git Bash or macOS, or
 by comparing `Get-FileHash` output on PowerShell. The Windows executable and
@@ -164,7 +168,9 @@ cargo build
 cargo run -p posthaste-app
 ```
 
-The first build compiles several hundred crates and takes roughly 5–10 minutes.
+Running the bare binary does not create a macOS `.app` bundle, so it has no
+Dock icon; use the release zip when you want the bundled app. The first build
+compiles several hundred crates and takes roughly 5–10 minutes.
 To build the release artifacts instead, run `pwsh scripts/build-dist.ps1` for
 the portable archive and `pwsh scripts/build-installer.ps1` for the per-user
 installer; the installer build needs NSIS 3. On macOS, run
