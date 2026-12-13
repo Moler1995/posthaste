@@ -4105,6 +4105,7 @@ dependencies = [
  "chrono",
  "embed-resource",
  "gpui",
+ "objc",
  "posthaste-core",
  "raw-window-handle",
  "serde_json",

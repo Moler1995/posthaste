@@ -44,6 +44,27 @@ the tests pass) and, where the automated launch applies, **runtime-checked**
    hardware. This is the only step that verifies behavior beyond window
    creation and painting.
 
+### macOS window chrome and sizing
+
+macOS uses the same single-row caption as Windows, with the native traffic
+lights kept at the window's top-left and the workspace switcher at the caption
+row's right edge. The sidebar and the content reach the window's top edge; no
+system title bar band or extra inset sits above them. An empty caption area
+drags the window and follows the system's double-click preference.
+
+A clean launch sizes the window to 80% of the display's visible area (the menu
+bar and Dock excluded), capped at 1280 x 800 and floored at the 1080 x 600
+minimum, centered in that area. A restored frame is clamped into the visible
+area so the window cannot reopen under the Dock. Linux keeps its native title
+bar and the canvas inset above the sidebar.
+
+macOS also installs an application menu with **Posthaste** (About Posthaste,
+Settings…, Quit) and **Help** (Guide, Report an Issue, About Posthaste); its
+labels follow the interface language and are rebuilt when the language changes.
+Every platform carries a circled question-mark Help control at the status
+bar's bottom-left corner, and About shows the running version with links to the
+repository, guide, and issue tracker.
+
 The launch log names the font families selected at startup, for example
 `resolved font families interface=Posthaste Sans SC source=Bundled
 companion_registered=true mono=Consolas mono_source=Preferred
@@ -64,7 +85,8 @@ Cmd on macOS.
 | 1 | Window creation and painting | The window opens at a usable size and shows the full interface; no blank or half-painted frame after a second. |
 | 2 | UI and code fonts | Interface text uses the bundled companion (`Posthaste Sans SC`, the startup log says `source=Bundled`) and code uses a monospace face; neither has visible metrics glitches. |
 | 3 | Chinese text | A request name and a response body containing Chinese render as glyphs, not missing-glyph boxes. |
-| 4 | Window chrome and controls | The title bar shows the workspace, recents, and settings; minimize, maximize/restore, and close work. On Windows the in-app bar also drags, snaps, and resizes from every edge and corner. Linux and macOS use native decorations. |
+| 4 | Window chrome and controls | The caption row shows the workspace, recents, and settings; minimize, maximize/restore, and close work. On Windows and macOS the in-app caption row is the only top chrome: it drags, follows the system double-click preference, and never leaves a system title bar band above the content. On Windows it also snaps and resizes from every edge and corner. Linux uses native decorations. |
+| 5 | Help and About | The status bar's circled `?` opens Guide, Report an Issue, and About Posthaste. About names the running version and opens its links in the browser. On macOS the Posthaste and Help menus offer the same items, and switching language relabels them. |
 | 5 | Display scaling | At a non-100% scale factor (or after moving the window between displays), text and controls stay sharp and correctly sized. |
 | 6 | Keyboard shortcuts | Ctrl/Cmd+Enter sends, Ctrl/Cmd+S saves, Ctrl/Cmd+Q quits, and the editor shortcuts use the platform modifier. |
 | 7 | Input-method composition | Compose Chinese in the URL field and in the body editor; the preedit appears in place and the committed text is correct. |

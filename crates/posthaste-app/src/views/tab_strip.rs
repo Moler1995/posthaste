@@ -21,6 +21,7 @@ use crate::shell_widgets::ShellWidgets;
 use crate::theme;
 use crate::views::AppShell;
 use crate::views::context_menu::{self, ContextMenuItem};
+use crate::views::scroll_edge;
 use crate::views::ui::{menu_action, menu_separator};
 
 /// Width of the edge the chips run out of view behind: the gradient's span, and
@@ -34,11 +35,6 @@ const EDGE_WIDTH: f32 = 22.;
 /// and the arrow would read as "jump to the end". Two chips' worth moves the
 /// strip visibly and leaves the rest to the next press.
 pub(super) const SCROLL_STEP: Pixels = px(240.);
-
-/// One frame of a scroll arrow's glide, and how many of them it takes: ten
-/// frames of a 60 Hz display, so the step takes about 160 ms.
-const GLIDE_FRAME: Duration = Duration::from_millis(16);
-const GLIDE_FRAMES: u32 = 10;
 
 /// How often the drag auto-scroll advances, and how far. Sixteen pixels a
 /// frame is roughly a chip a second at 60 Hz: fast enough to reach the end of
@@ -178,20 +174,34 @@ pub(crate) fn render(
             )),
         )
         .children((scrolled > px(0.)).then(|| {
-            scroll_edge(
+            scroll_edge::render(scroll_edge::ScrollEdge {
                 scroll,
-                Edge::Leading,
-                "tab-strip-scroll-left",
-                glide.clone(),
-            )
+                glide: glide.clone(),
+                leading: true,
+                step: SCROLL_STEP,
+                width: EDGE_WIDTH,
+                outer: theme::surface::canvas(),
+                inner: theme::surface::canvas_fade(),
+                selector: "tab-strip-scroll-left",
+                group: "tab-strip-scroll-leading",
+                tooltip: Key::TabScrollHint,
+                tooltip_selector: "tab-strip-scroll-hint",
+            })
         }))
         .children((max_offset > px(0.) && scrolled < max_offset).then(|| {
-            scroll_edge(
+            scroll_edge::render(scroll_edge::ScrollEdge {
                 scroll,
-                Edge::Trailing,
-                "tab-strip-scroll-right",
-                glide.clone(),
-            )
+                glide: glide.clone(),
+                leading: false,
+                step: SCROLL_STEP,
+                width: EDGE_WIDTH,
+                outer: theme::surface::canvas_fade(),
+                inner: theme::surface::canvas(),
+                selector: "tab-strip-scroll-right",
+                group: "tab-strip-scroll-trailing",
+                tooltip: Key::TabScrollHint,
+                tooltip_selector: "tab-strip-scroll-hint",
+            })
         }));
     // The strip takes the row's leftover width, and the chips get first claim on
     // it: the add control follows the last chip, so the "+" moves right with
@@ -290,151 +300,6 @@ enum Edge {
     Leading,
     /// The side the strip ends on; its arrow scrolls on toward the last tab.
     Trailing,
-}
-
-/// One edge of the strip's viewport, where chips are cut off.
-///
-/// The gradient dissolves the chip that runs under the edge, and the chevron
-/// turns it into a control: hovering the edge reveals the arrow, and a press
-/// moves the strip a fixed step that way. The arrow is drawn only under the
-/// pointer, because it lies over the last visible chip and a permanent chevron
-/// there would compete with the chip's own label; the gradient already says
-/// there is more. Both edges are drawn from the same code, so the two arrows
-/// appear and behave alike however far the strip is scrolled.
-fn scroll_edge(
-    scroll: &ScrollHandle,
-    edge: Edge,
-    selector: &'static str,
-    glide: Rc<Cell<u64>>,
-) -> AnyElement {
-    let leading = edge == Edge::Leading;
-    let handle = scroll.clone();
-    let (outer, inner) = if leading {
-        (theme::surface::canvas(), theme::surface::canvas_fade())
-    } else {
-        (theme::surface::canvas_fade(), theme::surface::canvas())
-    };
-    let glyph = if leading {
-        crate::assets::CHEVRON_LEFT
-    } else {
-        crate::assets::CHEVRON_RIGHT
-    };
-    let group = if leading {
-        "tab-strip-scroll-leading"
-    } else {
-        "tab-strip-scroll-trailing"
-    };
-    let control = div()
-        .id(group)
-        .debug_selector(move || selector.to_owned())
-        .group(group)
-        .absolute()
-        .top_0()
-        .w(px(EDGE_WIDTH))
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        // The edge lies over the chip that is cut off there, and gpui delivers
-        // a press to every hitbox under the pointer: without this the chip
-        // beneath would take the same press and become the active tab. Scroll
-        // events still pass through, so the wheel keeps working over the edge.
-        .block_mouse_except_scroll()
-        .bg(gpui::linear_gradient(
-            90.,
-            gpui::linear_color_stop(outer, 0.),
-            gpui::linear_color_stop(inner, 1.),
-        ))
-        .tooltip(|_, cx| {
-            cx.new(|_| TabTooltip {
-                label: i18n::t(Key::TabScrollHint).to_owned(),
-                debug_selector: Some("tab-strip-scroll-hint"),
-            })
-            .into()
-        })
-        // The offset is negative and grows toward the end of the strip, so
-        // scrolling on subtracts from it. Clamping here keeps the arrow from
-        // pushing past either end; gpui clamps again at prepaint.
-        .on_click(move |_, window, cx| {
-            let scrolled = px(0.) - handle.offset().x;
-            let max_offset = handle.max_offset().width;
-            let target = if leading {
-                scrolled - SCROLL_STEP
-            } else {
-                scrolled + SCROLL_STEP
-            }
-            .clamp(px(0.), max_offset);
-            // This press takes over from any glide still running, so a second
-            // press mid-flight continues from where the strip is now instead of
-            // fighting the first one for the same frames.
-            let token = glide.get().wrapping_add(1);
-            glide.set(token);
-            glide_to(&handle, glide.clone(), token, scrolled, target, window, cx);
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .opacity(0.)
-                .group_hover(group, |style| style.opacity(1.))
-                .child(
-                    svg()
-                        .path(glyph)
-                        .w(layout::ICON)
-                        .h(layout::ICON)
-                        .text_color(theme::text::secondary()),
-                ),
-        );
-    if leading {
-        control.left_0().into_any_element()
-    } else {
-        control.right_0().into_any_element()
-    }
-}
-
-/// Moves the strip from `start` to `target` a frame at a time.
-///
-/// gpui animates an element's style (`with_animation`), and a scroll offset is
-/// not a style property: the chips' positions come from the handle, so the
-/// glide writes the offset itself and asks for the next frame. The easing is
-/// cubic ease-out, so the strip leaves at once and settles into place instead
-/// of stopping dead on the last frame. `token` is the press's generation: a
-/// newer press replaces it, and this glide leaves the strip to its successor.
-fn glide_to(
-    scroll: &ScrollHandle,
-    glide: Rc<Cell<u64>>,
-    token: u64,
-    start: Pixels,
-    target: Pixels,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) {
-    let distance = target - start;
-    if distance.abs() < px(0.5) {
-        return;
-    }
-    let handle = scroll.clone();
-    let y = scroll.offset().y;
-    window
-        .spawn(cx, async move |cx| {
-            for frame in 1..=GLIDE_FRAMES {
-                cx.background_executor().timer(GLIDE_FRAME).await;
-                if glide.get() != token {
-                    return;
-                }
-                let progress = frame as f32 / GLIDE_FRAMES as f32;
-                let eased = 1. - (1. - progress).powi(3);
-                let scrolled = start + distance * eased;
-                cx.update(|window, _| {
-                    handle.set_offset(point(px(0.) - scrolled, y));
-                    window.refresh();
-                })
-                .ok();
-            }
-        })
-        .detach();
 }
 
 /// Which of the viewport's edge zones the pointer is in, if any.

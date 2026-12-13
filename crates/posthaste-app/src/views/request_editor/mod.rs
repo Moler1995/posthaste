@@ -811,6 +811,10 @@ pub struct RequestEditor {
     /// narrowest request pane, and the group scrolls rather than pushing the
     /// save state or the revert control out of the row.
     section_tab_scroll: ScrollHandle,
+    /// The section row's scroll-arrow generation, so a new press takes over
+    /// from a glide still running. The tab strip keeps its own generation on
+    /// the shell; this row owns its handle here, so its token lives here too.
+    section_tab_glide: Rc<Cell<u64>>,
     /// Set while a table waits for the frame after its first paint, which
     /// measures the tab scroller so the table can virtualize. The first frame
     /// of a long table paints only a leading window rather than every row.
@@ -1230,6 +1234,7 @@ impl RequestEditor {
             tab: RequestTab::Params,
             tab_scroll: ScrollHandle::new(),
             section_tab_scroll: ScrollHandle::new(),
+            section_tab_glide: Rc::new(Cell::new(0)),
             first_frame_table_repaint: false,
             table_scroll: UniformListScrollHandle::new(),
             focused_table_cell: None,
@@ -1954,6 +1959,11 @@ impl RequestEditor {
     /// chips.
     pub(crate) fn section_tab_scroll(&self) -> ScrollHandle {
         self.section_tab_scroll.clone()
+    }
+
+    /// The section row's scroll-arrow generation, shared by its two edges.
+    pub(crate) fn section_tab_glide(&self) -> Rc<Cell<u64>> {
+        self.section_tab_glide.clone()
     }
 
     #[cfg(test)]

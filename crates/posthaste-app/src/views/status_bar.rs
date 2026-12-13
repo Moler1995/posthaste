@@ -7,17 +7,25 @@
 //! are not repeated here.
 
 use gpui::{
-    AnyElement, InteractiveElement, IntoElement, ParentElement, Rgba, StatefulInteractiveElement,
-    Styled, div, px, svg,
+    AnyElement, AppContext as _, InteractiveElement, IntoElement, ParentElement, Rgba,
+    StatefulInteractiveElement, Styled, WeakEntity, div, px, svg,
 };
 
+use super::AppShell;
+use super::help_panel;
+use super::ui::TextTooltip;
 use crate::app::{AppState, WorkspaceSaveIndicator};
 use crate::assets;
 use crate::i18n::{self, Key, MessageKey, counted};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
+use crate::shell_widgets::ShellWidgets;
 use crate::theme;
 
-pub(crate) fn render(app: &AppState) -> AnyElement {
+pub(crate) fn render(
+    app: &AppState,
+    widgets: &ShellWidgets,
+    shell: WeakEntity<AppShell>,
+) -> AnyElement {
     let roles = theme::accent_roles(theme::protocol_accent(
         app.draft_protocol(),
         app.draft_method(),
@@ -25,6 +33,7 @@ pub(crate) fn render(app: &AppState) -> AnyElement {
     let save = save_status(app.workspace_save_indicator(), roles);
     div()
         .debug_selector(|| "status-bar".to_owned())
+        .relative()
         .flex_none()
         .h(layout::PANEL_FOOTER)
         .flex()
@@ -34,8 +43,10 @@ pub(crate) fn render(app: &AppState) -> AnyElement {
         .border_t_1()
         .border_color(roles.border_subtle())
         .bg(theme::surface::canvas())
-        // The save sentence owns the free width; the cookie entry keeps its
-        // natural size on the trailing edge.
+        // The Help entry holds the leading corner at a fixed size; the save
+        // sentence owns the free width and the cookie entry keeps its natural
+        // size, so changing status text never moves the entry.
+        .child(help_button(shell.clone()))
         .child(
             div()
                 .flex_1()
@@ -45,6 +56,48 @@ pub(crate) fn render(app: &AppState) -> AnyElement {
                 .children(save),
         )
         .child(cookies_button(app, roles))
+        .children(
+            widgets
+                .help_menu_open()
+                .then(|| help_panel::popover(shell, widgets)),
+        )
+        .into_any_element()
+}
+
+/// The Help entry: a circled question mark at the bar's leading corner.
+fn help_button(shell: WeakEntity<AppShell>) -> AnyElement {
+    div()
+        .id("status-help")
+        .debug_selector(|| "status-help".to_owned())
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .w(px(22.))
+        .h(px(22.))
+        .rounded(radius::ROW)
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::interaction::hover_wash()))
+        .active(|style| style.bg(theme::interaction::pressed_wash()))
+        .tooltip(|_, cx| {
+            cx.new(|_| TextTooltip::new(i18n::t(Key::HelpTooltip)))
+                .into()
+        })
+        .on_click(move |_, window, cx| {
+            // The shell's outside-click pass closes anchored overlays on the
+            // same click; the entry's own press must not reach it.
+            cx.stop_propagation();
+            if let Some(shell) = shell.upgrade() {
+                shell.update(cx, |shell, cx| shell.toggle_help_menu(window, cx));
+            }
+        })
+        .child(
+            svg()
+                .path(assets::HELP)
+                .w(px(14.))
+                .h(px(14.))
+                .text_color(theme::text::secondary()),
+        )
         .into_any_element()
 }
 

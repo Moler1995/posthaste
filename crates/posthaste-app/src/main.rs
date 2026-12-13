@@ -7,8 +7,11 @@ mod app;
 mod assets;
 mod draft;
 mod fonts;
+mod help;
 mod history;
 mod i18n;
+#[cfg(target_os = "macos")]
+mod mac_window;
 mod metrics;
 mod overlay;
 mod persistence;
@@ -106,23 +109,16 @@ fn main() {
             }
             let theme_choice = preferences.appearance.theme;
 
-            let default_bounds = Bounds::centered(None, DEFAULT_WINDOW_SIZE, cx);
+            let default_bounds = default_window_bounds(cx);
             let displays: Vec<Bounds<Pixels>> = cx
                 .displays()
                 .iter()
                 .map(|display| display.bounds())
                 .collect();
             let options = WindowOptions {
-                window_bounds: Some(window_bounds_for(preferences, &displays, default_bounds)),
+                window_bounds: Some(launch_window_bounds(preferences, &displays, default_bounds)),
                 window_min_size: Some(MIN_WINDOW_SIZE),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Posthaste".into()),
-                    // The shell draws its own title bar, so the system one must not
-                    // be painted. Only Windows needs this: the other platforms use
-                    // native decorations the in-app bar does not replace yet.
-                    appears_transparent: cfg!(target_os = "windows"),
-                    ..Default::default()
-                }),
+                titlebar: Some(titlebar_options()),
                 ..Default::default()
             };
 
@@ -167,8 +163,62 @@ fn main() {
                 Err(error) => panic!("failed to open the Posthaste window: {error:?}"),
             }
 
+            // The shell's startup preferences have configured the interface
+            // language by now, so the menu labels are built in it.
+            #[cfg(target_os = "macos")]
+            help::install_menus(cx);
+
             cx.activate(true);
         });
+}
+
+/// The title bar the window is created with.
+///
+/// Windows and macOS draw their own caption row, so the system title bar is
+/// transparent and titleless on both. macOS also centers its native traffic
+/// lights in the 40 px caption band instead of leaving them at the title bar's
+/// own height.
+fn titlebar_options() -> TitlebarOptions {
+    let titlebar = TitlebarOptions {
+        title: Some("Posthaste".into()),
+        appears_transparent: cfg!(any(target_os = "windows", target_os = "macos")),
+        ..Default::default()
+    };
+    #[cfg(target_os = "macos")]
+    let titlebar = TitlebarOptions {
+        traffic_light_position: Some(point(px(20.), px(14.))),
+        ..titlebar
+    };
+    titlebar
+}
+
+/// Bounds a clean launch should use. macOS derives them from the menu-bar and
+/// Dock-free visible area; the other platforms center the default size on the
+/// primary display.
+fn default_window_bounds(cx: &App) -> Bounds<Pixels> {
+    #[cfg(target_os = "macos")]
+    if let Some(visible) = mac_window::primary_visible_area() {
+        return mac_window::default_bounds(visible, DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE);
+    }
+    Bounds::centered(None, DEFAULT_WINDOW_SIZE, cx)
+}
+
+/// The launch frame after the platform's own constraints. macOS clamps a
+/// restored window into the visible area so it cannot reopen under the Dock;
+/// the other platforms use the recorded frame unchanged.
+fn launch_window_bounds(
+    preferences: &Preferences,
+    displays: &[Bounds<Pixels>],
+    default: Bounds<Pixels>,
+) -> WindowBounds {
+    let bounds = window_bounds_for(preferences, displays, default);
+    #[cfg(target_os = "macos")]
+    if let WindowBounds::Windowed(frame) = bounds
+        && let Some(visible) = mac_window::visible_area_for(frame)
+    {
+        return WindowBounds::Windowed(mac_window::clamp_frame(frame, visible, MIN_WINDOW_SIZE));
+    }
+    bounds
 }
 
 /// The frame a launch should use. A recorded frame must meet the minimum window

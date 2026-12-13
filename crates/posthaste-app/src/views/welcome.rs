@@ -142,7 +142,14 @@ pub(super) fn render(
     .min_h_0()
     .min_w(px(0.))
     .bg(theme::surface::surface())
-    .rounded(radius::PANEL)
+    // The caption row above shares this surface on macOS, so only the bottom
+    // corners round there; the other platforms keep all four.
+    .rounded_t(if cfg!(target_os = "macos") {
+        px(0.)
+    } else {
+        radius::PANEL
+    })
+    .rounded_b(radius::PANEL)
     .flex()
     .flex_col()
     .items_center()

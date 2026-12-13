@@ -10,7 +10,7 @@
 //! static label.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Entity, FocusHandle, SharedString, WeakEntity, div, px, svg};
+use gpui::{AnyElement, App, Entity, FocusHandle, SharedString, WeakEntity, div, img, px, svg};
 use posthaste_core::storage::same_directory;
 use std::path::{Path, PathBuf};
 
@@ -31,12 +31,25 @@ const MENU_WIDTH: f32 = 320.;
 /// must keep their room.
 const NAME_MAX_WIDTH: f32 = 220.;
 
-/// The brand row's workspace control, with its menu when the menu is open.
+/// Where the workspace control is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// The sidebar's brand row: a compact chip at the bar's left end. macOS
+    /// renders the control in the caption row instead.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Sidebar,
+    /// The caption row on macOS: a taller chip at the row's right edge, with
+    /// the application mark, and a menu anchored to its right edge.
+    Caption,
+}
+
+/// The workspace control, with its menu when the menu is open.
 pub(crate) fn render(
     state: Entity<AppState>,
     widgets: &ShellWidgets,
     shell: WeakEntity<AppShell>,
     cx: &App,
+    placement: Placement,
 ) -> AnyElement {
     let (name, menu_open, recent, has_workspace) = {
         let app = state.read(cx);
@@ -60,10 +73,12 @@ pub(crate) fn render(
     };
 
     let click_shell = shell.clone();
+    let caption = placement == Placement::Caption;
     // A compact chip rather than a full-height caption button: the workspace
     // is the window's document, and a chip reads as a selector instead of
-    // competing with the window controls on the right.
-    let control = div()
+    // competing with the window controls on the right. The caption placement
+    // is taller, carries the mark, and lives opposite the macOS traffic lights.
+    let mut control = div()
         .id("workspace-control")
         .debug_selector(|| "workspace-control".to_owned())
         .group("workspace-control")
@@ -72,8 +87,8 @@ pub(crate) fn render(
         .justify_center()
         .gap(space::S6)
         .flex_shrink_0()
-        .h(px(22.))
-        .px(space::S8)
+        .h(if caption { px(30.) } else { px(22.) })
+        .px(if caption { px(10.) } else { space::S8 })
         .rounded(radius::CONTROL)
         .cursor_pointer()
         .hover(|style| style.bg(theme::interaction::hover_wash()))
@@ -86,7 +101,11 @@ pub(crate) fn render(
                     window.focus(&focus);
                 }
             }
-        })
+        });
+    if caption {
+        control = control.child(img(assets::MARK).flex_none().w(px(20.)).h(px(20.)));
+    }
+    control = control
         .child(super::ui::clipped_label(
             div()
                 .max_w(px(NAME_MAX_WIDTH))
@@ -122,6 +141,7 @@ pub(crate) fn render(
             shell,
             recent,
             has_workspace,
+            placement,
         )
     });
     control.children(panel).into_any_element()
@@ -138,6 +158,7 @@ fn menu_panel(
     shell: WeakEntity<AppShell>,
     recent: Vec<(PathBuf, bool)>,
     has_workspace: bool,
+    placement: Placement,
 ) -> AnyElement {
     let rows: Vec<AnyElement> = recent
         .into_iter()
@@ -155,10 +176,15 @@ fn menu_panel(
         .debug_selector(|| "workspace-menu-panel".to_owned())
         .key_context("WorkspaceMenu")
         .absolute()
-        .top(layout::CAPTION)
-        // The control sits at the bar's left end now, so the panel opens from
-        // its left edge and grows rightwards.
-        .left(px(0.))
+        .top(layout::CAPTION);
+    // The sidebar control sits at the bar's left end, so its panel opens from
+    // the left edge and grows rightwards. The macOS caption control sits at the
+    // window's right edge, so its panel grows leftwards instead.
+    let panel = match placement {
+        Placement::Sidebar => panel.left(px(0.)),
+        Placement::Caption => panel.right(px(0.)),
+    };
+    let panel = panel
         .w(px(MENU_WIDTH))
         .p(space::S4)
         .flex()

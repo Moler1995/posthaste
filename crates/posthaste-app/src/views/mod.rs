@@ -1,6 +1,6 @@
 //! Root view of the Posthaste shell.
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod caption;
 mod code_lines;
 pub(crate) mod context_menu;
@@ -10,6 +10,7 @@ pub(crate) mod description_read;
 mod editor_suite;
 pub(crate) mod environment_panel;
 mod event_stream;
+mod help_panel;
 mod json_syntax;
 #[cfg(test)]
 mod line_budget;
@@ -21,6 +22,7 @@ mod resolved_request;
 pub(crate) mod response_pane;
 pub(crate) mod response_viewer;
 pub(crate) mod script_preview;
+mod scroll_edge;
 pub(crate) mod scrollbar;
 mod settings;
 pub(crate) mod shortcuts;
@@ -66,12 +68,20 @@ use posthaste_core::preferences::WindowFrame;
 
 use crate::Quit;
 use crate::app::{AppState, ContentView, LoadedStartupPreferences, TabId};
+use crate::help;
 use crate::i18n::{self, Key, MessageKey};
 use crate::metrics::{TypeStyle as _, layout, radius, space, type_role};
 use crate::overlay::{Layer, OverlayKind};
 use crate::shell_widgets::ShellWidgets;
 use crate::theme;
 use crate::workspace::{DeleteTarget, WorkspaceState};
+
+/// Whether the shell paints its own caption row and lets the sidebar and the
+/// content reach the window's top edge. Windows and macOS both hide the system
+/// title bar; Linux keeps a painted one.
+pub(crate) const fn uses_in_app_caption() -> bool {
+    cfg!(any(target_os = "windows", target_os = "macos"))
+}
 
 actions!(
     posthaste_shell,
@@ -82,7 +92,10 @@ actions!(
         NextTab,
         PreviousTab,
         FindInBody,
-        OpenSettings
+        OpenSettings,
+        AboutPosthaste,
+        OpenGuide,
+        ReportIssue
     ]
 );
 
@@ -543,6 +556,51 @@ impl AppShell {
         self.with_state(cx, |state, cx, widgets| {
             state.open_settings(window, cx, widgets)
         });
+        cx.notify();
+    }
+
+    /// Opens the sidebar Help popover, or closes it when already open.
+    pub(crate) fn toggle_help_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.widgets.help_menu_open() {
+            self.close_help_menu(window, cx);
+            return;
+        }
+        let focus = self.with_state(cx, |state, cx, widgets| widgets.open_help_menu(state, cx));
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    /// Closes the Help popover and returns the keyboard to the active request.
+    pub(crate) fn close_help_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            if widgets.close_help_menu() {
+                state.focus_active_editor(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Opens the About dialog and gives it the keyboard.
+    pub(crate) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.with_state(cx, |state, cx, widgets| widgets.open_about(state, cx));
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    /// Closes the About dialog and returns the keyboard to the active request.
+    pub(crate) fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, widgets| {
+            if widgets.close_about() {
+                state.focus_active_editor(window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Opens a fixed help destination in the browser. The URL comes from the
+    /// shared help model, never from the interface.
+    pub(crate) fn open_help_link(&mut self, url: &'static str, cx: &mut Context<Self>) {
+        self.state.read(cx).open_help_link(url);
         cx.notify();
     }
 
@@ -1413,6 +1471,17 @@ impl Render for AppShell {
                     shell.open_settings(window, cx);
                 }),
             )
+            .on_action(
+                cx.listener(|shell: &mut AppShell, _: &AboutPosthaste, window, cx| {
+                    shell.open_about(window, cx);
+                }),
+            )
+            .on_action(cx.listener(|shell: &mut AppShell, _: &OpenGuide, _, cx| {
+                shell.open_help_link(help::GUIDE, cx);
+            }))
+            .on_action(cx.listener(|shell: &mut AppShell, _: &ReportIssue, _, cx| {
+                shell.open_help_link(help::ISSUES, cx);
+            }))
             // Ctrl+S fires from any focused field, so the shell handles it.
             .on_action(
                 cx.listener(|shell: &mut AppShell, _: &SaveRequest, window, cx| {
@@ -1524,10 +1593,11 @@ impl Render for AppShell {
                     });
                 },
             ));
-        // The caption row is the strip's row: on Windows it is always drawn
-        // (the drag area carries the welcome screen), and elsewhere it exists
-        // only while a tab strip does.
-        let show_caption = show_tabs || cfg!(target_os = "windows");
+        // The caption row is the strip's row: where the shell draws its own
+        // chrome it is always drawn (the drag area carries the welcome screen),
+        // and on a native title bar platform it exists only while a tab strip
+        // does.
+        let show_caption = show_tabs || uses_in_app_caption();
         let captioned = {
             let mut row = div()
                 .debug_selector(|| "caption-row".to_owned())
@@ -1537,7 +1607,13 @@ impl Render for AppShell {
                 .flex()
                 .items_end()
                 .gap(layout::TAB_GAP)
-                .bg(theme::background())
+                // On macOS the row shares the content surface so the module
+                // reads as one card flush with the window's top edge.
+                .bg(if cfg!(target_os = "macos") {
+                    theme::surface::surface()
+                } else {
+                    theme::background()
+                })
                 // The leading inset gives up half a tab gap: the first chip's
                 // slot pads it back inside its clipped bounds (see
                 // `tab_strip::slot`), so the chip lines up with the rows below.
@@ -1554,17 +1630,43 @@ impl Render for AppShell {
                     self.tab_strip_glide.clone(),
                 ));
             }
-            // Only Windows hides the native title bar, so only Windows supplies
-            // a drag area and the caption controls. The strip carries its own
-            // drag area past the add control, so the empty stretch of caption
-            // belongs to it and the chips keep first claim on the row's width;
-            // only the tab-less welcome screen needs one here.
+            // Windows supplies in-app controls and a drag area for the
+            // tab-less welcome screen; macOS keeps the native traffic lights
+            // and puts the workspace switcher at the row's right edge. The
+            // strip carries its own drag area past the add control, so only the
+            // tab-less welcome screen needs a drag area here.
             #[cfg(target_os = "windows")]
             {
                 if !show_tabs {
                     row = row.child(caption::drag_area());
                 }
                 row = row.child(caption::controls(window));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if !show_tabs {
+                    row = row.child(caption::drag_area());
+                }
+                row = row.child(
+                    div()
+                        .id("workspace-caption-slot")
+                        .debug_selector(|| "workspace-caption-slot".to_owned())
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .h_full()
+                        // A small right inset keeps the chip off the window's
+                        // rounded edge.
+                        .pr(px(8.))
+                        .child(workspace_menu::render(
+                            self.state.clone(),
+                            &self.widgets,
+                            cx.entity().downgrade(),
+                            cx,
+                            workspace_menu::Placement::Caption,
+                        )),
+                );
             }
             row
         };
@@ -1574,9 +1676,10 @@ impl Render for AppShell {
                 .flex()
                 .flex_1()
                 .min_h_0()
-                // Windows lets the sidebar and the caption row reach the
-                // window's top edge; a native title bar keeps them below it.
-                .pt(if cfg!(target_os = "windows") {
+                // The in-app caption platforms let the sidebar and the caption
+                // row reach the window's top edge; a native title bar keeps
+                // them below it.
+                .pt(if uses_in_app_caption() {
                     px(0.)
                 } else {
                     layout::GUTTER
@@ -1692,7 +1795,11 @@ impl Render for AppShell {
         // The status bar spans the window below the padded panes: the save
         // state on the left, the live request state and the cookie entry on
         // the right.
-        .child(status_bar::render(app))
+        .child(status_bar::render(
+            app,
+            &self.widgets,
+            cx.entity().downgrade(),
+        ))
         // Storage reports and import/export results float above the status
         // bar in one column. They are positioned out of the layout, so they
         // never shrink the panes or cover each other.
@@ -1787,6 +1894,7 @@ fn window_overlays(
                     shell.clone(),
                     app,
                 )),
+                OverlayKind::About => Some(help_panel::about_modal(widgets, shell.clone(), app)),
                 OverlayKind::HistoryMenu(_) => history_menu_overlay(widgets, shell.downgrade()),
                 OverlayKind::WelcomeMenu(_) => welcome_menu_overlay(widgets, shell.downgrade()),
                 OverlayKind::CloseConfirm(_) => Some(tab_strip::close_confirmation_modal(
@@ -9539,7 +9647,95 @@ mod tests {
         assert!(cx.debug_bounds("response-idle").is_some());
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn the_caption_row_holds_the_workspace_switcher_on_macos(cx: &mut TestAppContext) {
+        let (_dir, _view, cx) = shell_window(cx);
+        redraw(cx);
+
+        let width = cx.update(|window, _| window.viewport_size().width);
+        let gutter = layout::GUTTER;
+        let sidebar = cx
+            .debug_bounds("sidebar")
+            .expect("sidebar should be laid out");
+        let row = cx
+            .debug_bounds("caption-row")
+            .expect("caption row should be laid out");
+        assert_eq!(
+            row.origin.y,
+            gpui::px(0.),
+            "the caption row starts at the window's top edge"
+        );
+        assert_eq!(row.size.height, layout::CAPTION);
+        assert_eq!(
+            row.origin.x,
+            sidebar.origin.x + sidebar.size.width + gutter,
+            "the row starts at the sidebar's right edge plus the gutter"
+        );
+        assert_eq!(
+            row.origin.x + row.size.width,
+            width - gutter,
+            "the row ends at the window's right edge minus the gutter"
+        );
+
+        let slot = cx
+            .debug_bounds("workspace-caption-slot")
+            .expect("the workspace switcher should be laid out");
+        assert_eq!(
+            slot.origin.y, row.origin.y,
+            "the switcher occupies the caption band"
+        );
+        assert_eq!(
+            slot.origin.x + slot.size.width,
+            row.origin.x + row.size.width,
+            "the workspace switcher sits at the row's right edge"
+        );
+        assert!(
+            cx.debug_bounds("caption-controls").is_none(),
+            "macOS keeps the native traffic lights instead of in-app controls"
+        );
+        assert!(
+            cx.debug_bounds("request-tab-chip-0").is_some(),
+            "the tab strip shares the row"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn a_full_tab_strip_leaves_the_workspace_switcher_on_screen(cx: &mut TestAppContext) {
+        let (_dir, _view, cx) = shell_window(cx);
+        for _ in 0..6 {
+            click(cx, "new-tab");
+            redraw(cx);
+        }
+        cx.simulate_resize(gpui::size(px(1080.), px(600.)));
+        redraw(cx);
+
+        let row = cx
+            .debug_bounds("caption-row")
+            .expect("caption row should be laid out");
+        let slot = cx
+            .debug_bounds("workspace-caption-slot")
+            .expect("the workspace switcher should be laid out");
+        let strip = cx
+            .debug_bounds("request-tab-strip")
+            .expect("the tab strip should be laid out");
+        assert_eq!(
+            slot.origin.x + slot.size.width,
+            row.origin.x + row.size.width,
+            "the workspace switcher stays at the row's right edge"
+        );
+        assert!(
+            strip.origin.x + strip.size.width <= slot.origin.x,
+            "the tab strip shrinks instead of pushing the switcher off screen"
+        );
+        assert!(
+            slot.origin.x >= row.origin.x,
+            "the switcher remains inside the caption row"
+        );
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[gpui::test]
     async fn the_caption_row_survives_the_welcome_screen(cx: &mut TestAppContext) {
         let (_dir, _view, cx) = welcome_window(cx);
@@ -9559,16 +9755,28 @@ mod tests {
             "the empty caption row carries the window's drag area"
         );
         for selector in ["caption-minimize", "caption-maximize", "caption-close"] {
-            assert!(
-                cx.debug_bounds(selector).is_some(),
-                "{selector} stays reachable on the welcome screen"
-            );
+            if cfg!(target_os = "windows") {
+                assert!(
+                    cx.debug_bounds(selector).is_some(),
+                    "{selector} stays reachable on the welcome screen"
+                );
+            } else {
+                assert!(
+                    cx.debug_bounds(selector).is_none(),
+                    "macOS keeps the native traffic lights, not in-app controls"
+                );
+            }
         }
+        #[cfg(target_os = "macos")]
+        assert!(
+            cx.debug_bounds("workspace-caption-slot").is_some(),
+            "the welcome screen keeps the workspace switcher in the caption row"
+        );
     }
 
-    /// The title bar names the open workspace, and its control opens a menu
+    /// The caption names the open workspace, and its control opens a menu
     /// that lists the recents and closes on Escape without switching anything.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[gpui::test]
     async fn the_workspace_menu_names_the_open_workspace_and_lists_recents(
         cx: &mut TestAppContext,
@@ -9610,6 +9818,21 @@ mod tests {
         click(cx, "workspace-control");
         redraw(cx);
         assert!(cx.debug_bounds("workspace-menu-panel").is_some());
+        let row = cx
+            .debug_bounds("caption-row")
+            .expect("the caption row should be laid out");
+        let panel = cx
+            .debug_bounds("workspace-menu-panel")
+            .expect("the workspace menu should be laid out");
+        assert!(
+            panel.origin.y >= row.origin.y + row.size.height,
+            "the menu opens below the caption row"
+        );
+        let width = cx.update(|window, _| window.viewport_size().width);
+        assert!(
+            panel.origin.x >= gpui::px(0.) && panel.origin.x + panel.size.width <= width,
+            "the menu stays inside the window"
+        );
         assert!(cx.debug_bounds("workspace-recent-0").is_some());
         assert!(cx.debug_bounds("workspace-recent-1").is_some());
         assert!(
@@ -17914,11 +18137,13 @@ mod tests {
             bar.origin.x >= split.origin.x && bar.right() <= split.right(),
             "the command bar stays inside the content width"
         );
-        // On Windows the caption row ends with the window controls, so the
-        // strip gives up their width plus the row's gap before the edge.
+        // The caption row ends with a fixed trailing control: the window
+        // controls on Windows, or the workspace switcher on macOS. The strip
+        // gives up that width plus the row's gap before the edge.
         let trailing = cx
             .debug_bounds("caption-controls")
-            .map_or(px(0.), |controls| controls.size.width + layout::TAB_GAP);
+            .or_else(|| cx.debug_bounds("workspace-caption-slot"))
+            .map_or(px(0.), |control| control.size.width + layout::TAB_GAP);
         assert!(
             strip.right() >= split.right() - layout::PANE_PADDING - trailing,
             "the tab strip spans the content width, inset by the pane's padding"
@@ -18363,23 +18588,28 @@ mod tests {
         );
 
         // At the start of the group only its trailing edge hides a chip. The
-        // leading fade was never rendered in this window, so its absence is a
+        // leading edge was never rendered in this window, so its absence is a
         // trustworthy reading here.
         assert!(
-            cx.debug_bounds("request-section-tabs-fade-right").is_some(),
+            cx.debug_bounds("request-section-tabs-scroll-right")
+                .is_some(),
             "the trailing edge has a chip running under it"
         );
         assert!(
-            cx.debug_bounds("request-section-tabs-fade-left").is_none(),
+            cx.debug_bounds("request-section-tabs-scroll-left")
+                .is_none(),
             "nothing is cut off at the leading edge yet"
         );
 
-        // The wheel over the group scrolls it horizontally. Halfway along, both
-        // edges cut a chip.
-        let tabs = cx.debug_bounds("request-tabs").expect("the tab group");
-        cx.simulate_mouse_move(tabs.center(), None, Modifiers::default());
+        // The wheel over the edge scrollers still works, even though the edge
+        // now owns a click. It must not move the section selection.
+        let active = cx.update(|_, app| editor.read(app).tab());
+        let arrow = cx
+            .debug_bounds("request-section-tabs-scroll-right")
+            .expect("the trailing edge");
+        cx.simulate_mouse_move(arrow.center(), None, Modifiers::default());
         cx.simulate_event(ScrollWheelEvent {
-            position: tabs.center(),
+            position: arrow.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
@@ -18390,14 +18620,25 @@ mod tests {
             scrolled > px(0.) && scrolled < scroll.max_offset().width,
             "the wheel moves the group part way"
         );
-        assert!(cx.debug_bounds("request-section-tabs-fade-left").is_some());
-        assert!(cx.debug_bounds("request-section-tabs-fade-right").is_some());
+        assert_eq!(
+            cx.update(|_, app| editor.read(app).tab()),
+            active,
+            "the wheel over an arrow does not fire its click"
+        );
+        assert!(
+            cx.debug_bounds("request-section-tabs-scroll-left")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("request-section-tabs-scroll-right")
+                .is_some()
+        );
 
         // Scrolled to the end, only the leading edge still hides a chip. The
-        // trailing fade has already been drawn once in this window, so the
+        // trailing edge has already been drawn once in this window, so the
         // stale selector map cannot prove it is gone; the side rule can.
         cx.simulate_event(ScrollWheelEvent {
-            position: tabs.center(),
+            position: arrow.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-1_000_000.))),
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
@@ -18409,11 +18650,121 @@ mod tests {
             scroll.max_offset().width,
             "the wheel stops at the end"
         );
-        assert!(cx.debug_bounds("request-section-tabs-fade-left").is_some());
+        assert!(
+            cx.debug_bounds("request-section-tabs-scroll-left")
+                .is_some()
+        );
         assert_eq!(
             super::request_pane::section_fade_sides(scrolled, scroll.max_offset().width),
             (true, false),
-            "the end retires the trailing fade"
+            "the end retires the trailing edge"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_section_arrows_appear_at_the_default_window_width(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        cx.simulate_resize(gpui::size(px(1176.), px(677.)));
+        // The overflow and the edges are read from the previous frame's layout.
+        redraw(cx);
+        redraw(cx);
+
+        let state = shell_state(&view, cx);
+        let editor = cx.update(|_, app| state.read(app).request_editor().clone());
+        let scroll = cx.update(|_, app| editor.read(app).section_tab_scroll());
+        assert!(
+            scroll.max_offset().width > px(0.),
+            "Description overflows the section row at the default width"
+        );
+        assert!(
+            cx.debug_bounds("request-section-tabs-scroll-right")
+                .is_some(),
+            "the hidden trailing side offers its arrow"
+        );
+        assert!(
+            cx.debug_bounds("request-section-tabs-scroll-left")
+                .is_none(),
+            "nothing is hidden at the start of the group"
+        );
+
+        let arrow = cx
+            .debug_bounds("request-section-tabs-scroll-right")
+            .expect("the trailing edge");
+        cx.simulate_mouse_move(arrow.center(), None, Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        redraw(cx);
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("request-section-tabs-scroll-hint")
+                .is_some(),
+            "hovering the arrow explains the scrolling"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_section_arrow_scrolls_without_activating_the_chip(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, request) = seeded_shell(cx, "Demo", "Ping");
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        click_row(cx, leaked(format!("request-row-{}", request.id)));
+        redraw(cx);
+
+        let state = shell_state(&view, cx);
+        let editor = cx.update(|_, app| state.read(app).request_editor().clone());
+        let scroll = cx.update(|_, app| editor.read(app).section_tab_scroll());
+
+        // Narrow the request pane to its minimum so the section row overflows.
+        let region = cx
+            .debug_bounds("request-response-split")
+            .expect("split region");
+        let divider = cx
+            .debug_bounds("request-response-divider")
+            .expect("divider");
+        let y = divider.center().y;
+        cx.simulate_mouse_down(divider.center(), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            point(region.origin.x + px(1.), y),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(region.origin.x - px(40.), y),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(divider.center(), MouseButton::Left, Modifiers::default());
+        redraw(cx);
+        assert!(scroll.max_offset().width > px(0.));
+
+        let active = cx.update(|_, app| editor.read(app).tab());
+        let before = px(0.) - scroll.offset().x;
+        let arrow = cx
+            .debug_bounds("request-section-tabs-scroll-right")
+            .expect("the trailing edge");
+        cx.simulate_click(arrow.center(), Modifiers::default());
+        cx.run_until_parked();
+        // The press glides over a handful of frames; the test clock only moves
+        // when it is told to.
+        for _ in 0..12 {
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        redraw(cx);
+
+        let after = px(0.) - scroll.offset().x;
+        let expected = (before + px(160.)).min(scroll.max_offset().width);
+        assert!(
+            after > before,
+            "the arrow scrolls the group toward the trailing edge"
+        );
+        assert!(
+            (after - expected).abs() < px(0.5),
+            "one press moves the group a fixed step or to the end"
+        );
+        assert_eq!(
+            cx.update(|_, app| editor.read(app).tab()),
+            active,
+            "the arrow takes the press instead of the chip beneath it"
         );
     }
 
@@ -23243,6 +23594,11 @@ mod tests {
         );
         assert_eq!(crate::i18n::current(), crate::i18n::Lang::Chinese);
         assert_eq!(crate::i18n::t(crate::i18n::Key::SettingsTitle), "设置");
+        assert_eq!(
+            crate::help::menus()[1].name.as_ref(),
+            "帮助",
+            "the macOS menu labels follow the language without a restart"
+        );
 
         // Both names stay in the control, so switching back is always possible.
         click(cx, "settings-language-en");
@@ -23252,6 +23608,178 @@ mod tests {
             crate::i18n::Lang::English
         );
         assert_eq!(crate::i18n::current(), crate::i18n::Lang::English);
+        assert_eq!(
+            crate::help::menus()[1].name.as_ref(),
+            "Help",
+            "the menu returns to English with the interface"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_help_popover_lists_its_entries_and_dismisses(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        redraw(cx);
+
+        // The entry sits at the status bar's leading corner, on the save
+        // status's row, and keeps a fixed size so changing status text cannot
+        // move it.
+        let bar = cx.debug_bounds("status-bar").expect("status bar");
+        let help = cx.debug_bounds("status-help").expect("Help entry");
+        assert_eq!(help.size, gpui::size(px(22.), px(22.)));
+        assert!(
+            (f32::from(help.center().y) - f32::from(bar.center().y)).abs() < 1.,
+            "the Help entry shares the save status's row"
+        );
+        assert!(
+            (f32::from(help.origin.x - bar.origin.x) - f32::from(layout::GUTTER)).abs() < 1.,
+            "the Help entry keeps the bar's leading inset"
+        );
+
+        click(cx, "status-help");
+        redraw(cx);
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().help_menu_open()),
+            "the Help control opens the popover"
+        );
+        for selector in ["help-guide", "help-report-issue", "help-about"] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector} is offered");
+        }
+
+        // A second activation is a toggle.
+        click(cx, "status-help");
+        redraw(cx);
+        assert!(
+            !cx.update(|_, app| view.read(app).widgets().help_menu_open()),
+            "a second press closes the popover"
+        );
+
+        // Escape closes it too.
+        click(cx, "status-help");
+        redraw(cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            !cx.update(|_, app| view.read(app).widgets().help_menu_open()),
+            "Escape closes the popover"
+        );
+
+        // A press outside it closes it through the shell's anchored-overlay
+        // rule.
+        click(cx, "status-help");
+        redraw(cx);
+        let status = cx.debug_bounds("status-bar").expect("status bar");
+        cx.simulate_click(
+            point(status.origin.x + px(4.), status.center().y),
+            Modifiers::default(),
+        );
+        redraw(cx);
+        assert!(
+            !cx.update(|_, app| view.read(app).widgets().help_menu_open()),
+            "an outside press closes the popover"
+        );
+    }
+
+    #[gpui::test]
+    async fn the_about_dialog_shows_the_version_links_and_dismissals(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let log = opened.clone();
+        cx.update(|_, app| {
+            state.update(app, |state, _| {
+                state.set_url_opener(move |url| {
+                    log.lock().expect("url log").push(url);
+                    Ok(())
+                });
+            });
+        });
+
+        // Opening from the Help popover closes the popover.
+        click(cx, "status-help");
+        redraw(cx);
+        click(cx, "help-about");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(cx.update(|_, app| view.read(app).widgets().about_open()));
+        assert!(
+            !cx.update(|_, app| view.read(app).widgets().help_menu_open()),
+            "opening About closes the Help popover"
+        );
+        for selector in [
+            "about-dialog",
+            "about-mark",
+            "about-version",
+            "about-license",
+            "about-repository",
+            "about-guide",
+            "about-issue",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector} is shown");
+        }
+        assert!(
+            super::help_panel::version_line().contains(env!("CARGO_PKG_VERSION")),
+            "the dialog names the running version"
+        );
+
+        // A link opens the fixed destination and leaves the dialog open.
+        click(cx, "about-repository");
+        redraw(cx);
+        click(cx, "about-guide");
+        click(cx, "about-issue");
+        assert_eq!(
+            opened.lock().expect("url log").clone(),
+            vec![help::REPOSITORY, help::GUIDE, help::ISSUES]
+        );
+        assert!(
+            cx.update(|_, app| view.read(app).widgets().about_open()),
+            "links do not dismiss About"
+        );
+
+        // The menu's Guide and Report actions reach the same destinations.
+        opened.lock().expect("url log").clear();
+        cx.update(|window, app| {
+            window.dispatch_action(Box::new(OpenGuide), app);
+            window.dispatch_action(Box::new(ReportIssue), app);
+        });
+        assert_eq!(
+            opened.lock().expect("url log").clone(),
+            vec![help::GUIDE, help::ISSUES]
+        );
+
+        // The close control, Escape, and the backdrop all dismiss.
+        click(cx, "about-close");
+        redraw(cx);
+        assert!(!cx.update(|_, app| view.read(app).widgets().about_open()));
+
+        // The menu's action path opens the same dialog.
+        cx.update(|window, app| window.dispatch_action(Box::new(AboutPosthaste), app));
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(cx.update(|_, app| view.read(app).widgets().about_open()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            !cx.update(|_, app| view.read(app).widgets().about_open()),
+            "Escape dismisses About"
+        );
+
+        cx.update(|window, app| window.dispatch_action(Box::new(AboutPosthaste), app));
+        cx.run_until_parked();
+        redraw(cx);
+        let backdrop = cx
+            .debug_bounds("about-dialog-backdrop")
+            .expect("the backdrop");
+        cx.simulate_click(
+            point(backdrop.origin.x + px(4.), backdrop.center().y),
+            Modifiers::default(),
+        );
+        redraw(cx);
+        assert!(
+            !cx.update(|_, app| view.read(app).widgets().about_open()),
+            "the backdrop dismisses About"
+        );
     }
 
     #[gpui::test]
@@ -23410,7 +23938,7 @@ mod tests {
         let brand = cx
             .debug_bounds("sidebar-brand")
             .expect("the brand row should be laid out");
-        let expected_top = if cfg!(target_os = "windows") {
+        let expected_top = if cfg!(any(target_os = "windows", target_os = "macos")) {
             gpui::px(0.)
         } else {
             layout::GUTTER
@@ -23427,21 +23955,35 @@ mod tests {
             brand.origin.x >= sidebar.origin.x,
             "the brand row sits inside the card"
         );
-        let mark = cx
-            .debug_bounds("brand-mark")
-            .expect("the brand mark should be laid out");
-        assert_eq!(
-            (mark.size.width, mark.size.height),
-            (gpui::px(18.), gpui::px(18.)),
-            "the brand row draws the mark at 18 px"
-        );
-        let slot = cx
-            .debug_bounds("workspace-slot")
-            .expect("the workspace slot should be laid out");
-        assert!(
-            brand.contains(&slot.center()),
-            "the brand row still holds the workspace slot"
-        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mark = cx
+                .debug_bounds("brand-mark")
+                .expect("the brand mark should be laid out");
+            assert_eq!(
+                (mark.size.width, mark.size.height),
+                (gpui::px(18.), gpui::px(18.)),
+                "the brand row draws the mark at 18 px"
+            );
+            let slot = cx
+                .debug_bounds("workspace-slot")
+                .expect("the workspace slot should be laid out");
+            assert!(
+                brand.contains(&slot.center()),
+                "the brand row still holds the workspace slot"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                cx.debug_bounds("workspace-slot").is_none(),
+                "macOS moves the workspace control to the caption row"
+            );
+            assert!(
+                cx.debug_bounds("workspace-caption-slot").is_some(),
+                "the macOS caption row carries the workspace control"
+            );
+        }
         // The settings control is drawn on every platform: on Windows it is the
         // only entry point, and elsewhere it sits beside the OS caption.
         assert!(cx.debug_bounds("sidebar-settings").is_some());

@@ -1,6 +1,9 @@
 //! Request pane with the URL primary row, the request tabs, and the Send /
 //! Cancel command.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, App, AppContext as _, Entity, InteractiveElement, IntoElement, KeyBinding,
     ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
@@ -9,6 +12,7 @@ use gpui::{
 use posthaste_core::model::{FolderId, HttpMethod, RequestProtocol};
 
 use super::request_editor::{RequestEditor, RequestTab};
+use super::scroll_edge;
 use super::tree;
 use crate::app::{AppState, DraftOrigin, SaveDestination};
 use crate::i18n::{self, Key, MessageKey};
@@ -20,10 +24,14 @@ use crate::ws_session::WsPhase;
 
 actions!(posthaste_request_pane, [SendRequest]);
 
-/// Width of the fade that dissolves the section tabs under an overflow edge.
-/// The row is only as tall as a compact control, so the fade stays narrow
-/// enough that the chip beside it keeps its label legible.
-const SECTION_FADE_WIDTH: f32 = 16.;
+/// Width of the section row's scroll edge: the gradient and its click target.
+/// It matches the request tab strip's edge so the two rows read as one set.
+const SECTION_EDGE_WIDTH: f32 = 22.;
+
+/// How far one press of a section arrow moves the row. The labels are short,
+/// so a tab-strip-sized 240 px step would jump straight to the end; 160 px
+/// moves roughly two chips and brings Description into view.
+const SECTION_SCROLL_STEP: Pixels = px(160.);
 
 /// Which overflow edges of the section row need a fade, as
 /// `(leading, trailing)`.
@@ -160,7 +168,14 @@ pub fn render_head(
                 .px(layout::PANE_PADDING)
                 .py(space::S8)
                 .bg(theme::surface::surface())
-                .rounded_t(radius::PANEL)
+                // On macOS the caption row above shares this surface and
+                // reaches the window's top edge, so the module's head does not
+                // round its top corners.
+                .rounded_t(if cfg!(target_os = "macos") {
+                    px(0.)
+                } else {
+                    radius::PANEL
+                })
                 .border_b_1()
                 .border_color(roles.border_subtle())
                 .child(name_row)
@@ -391,6 +406,7 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
     let protocol = app.draft_protocol();
     let tab = editor.read(cx).tab();
     let section_tab_scroll = editor.read(cx).section_tab_scroll();
+    let section_tab_glide = editor.read(cx).section_tab_glide();
     // The fades describe the previous frame's scroll, the same one-frame lag
     // the document strip accepts for its edges. `ScrollHandle` reports the
     // content's displacement, which is zero at the leading edge and becomes
@@ -500,8 +516,12 @@ pub fn render(state: Entity<AppState>, app: &AppState, cx: &App) -> impl IntoEle
                                         .track_scroll(&section_tab_scroll)
                                         .children(tabs),
                                 )
-                                .children(fade_leading.then(|| section_fade(true)))
-                                .children(fade_trailing.then(|| section_fade(false))),
+                                .children(fade_leading.then(|| {
+                                    section_edge(true, &section_tab_scroll, &section_tab_glide)
+                                }))
+                                .children(fade_trailing.then(|| {
+                                    section_edge(false, &section_tab_scroll, &section_tab_glide)
+                                })),
                         ),
                 )
                 // The tab owns its scroll region so it can pin a toolbar of
@@ -1059,44 +1079,39 @@ fn save_create_edit_row(
         .into_any_element()
 }
 
-/// One overflow edge of the section row, where the chips run under the row's
-/// edge.
+/// One overflow edge of the section row.
 ///
-/// The gradient is opaque in the pane's surface color at the edge and
-/// dissolves to the same tone at zero alpha, so the cut chip reads as fading
-/// out rather than ending at a hard line. It carries no hitbox and no event
-/// handler, so a click reaches the chip beneath and the wheel keeps scrolling
-/// the group.
-fn section_fade(leading: bool) -> AnyElement {
+/// It is the shared scroll edge, fading into the pane surface rather than the
+/// canvas, with the row's own step and hint. The edge lies over the chip cut
+/// off there: a press scrolls the group instead of activating that chip, while
+/// the wheel still reaches the scroller beneath.
+fn section_edge(leading: bool, scroll: &gpui::ScrollHandle, glide: &Rc<Cell<u64>>) -> AnyElement {
     let (outer, inner) = if leading {
         (theme::surface::surface(), theme::surface::surface_fade())
     } else {
         (theme::surface::surface_fade(), theme::surface::surface())
     };
-    let selector = if leading {
-        "request-section-tabs-fade-left"
-    } else {
-        "request-section-tabs-fade-right"
-    };
-    let edge = div()
-        .debug_selector(move || selector.to_owned())
-        .absolute()
-        .top_0()
-        .h_full()
-        .w(px(SECTION_FADE_WIDTH));
-    let edge = if leading {
-        edge.left_0()
-    } else {
-        edge.right_0()
-    };
-    // 0 degrees points up and increases clockwise, so 90 runs left to right:
-    // the first stop lands on the edge and the second inside.
-    edge.bg(gpui::linear_gradient(
-        90.,
-        gpui::linear_color_stop(outer, 0.),
-        gpui::linear_color_stop(inner, 1.),
-    ))
-    .into_any_element()
+    scroll_edge::render(scroll_edge::ScrollEdge {
+        scroll,
+        glide: glide.clone(),
+        leading,
+        step: SECTION_SCROLL_STEP,
+        width: SECTION_EDGE_WIDTH,
+        outer,
+        inner,
+        selector: if leading {
+            "request-section-tabs-scroll-left"
+        } else {
+            "request-section-tabs-scroll-right"
+        },
+        group: if leading {
+            "request-section-tabs-scroll-leading"
+        } else {
+            "request-section-tabs-scroll-trailing"
+        },
+        tooltip: Key::SectionScrollHint,
+        tooltip_selector: "request-section-tabs-scroll-hint",
+    })
 }
 
 /// A confirmation control in the request name row, matching the history

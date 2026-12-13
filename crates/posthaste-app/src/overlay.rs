@@ -53,11 +53,15 @@ pub enum OverlayKind {
     /// editor state, so the variant carries no payload.
     TableMenu,
     WorkspaceMenu,
+    /// The sidebar footer's Help popover.
+    HelpMenu,
     ScriptPreview,
     Cookies,
     /// The resolved-request inspector, for the tab it was opened from.
     Inspector(TabId),
     Settings,
+    /// The About Posthaste dialog.
+    About,
     SavePicker(TabId),
     ExportConfirm(String),
     CloseConfirm(PendingClose),
@@ -81,11 +85,13 @@ impl OverlayKind {
             | Self::CurlImport
             | Self::MethodMenu
             | Self::TableMenu
-            | Self::WorkspaceMenu => Layer::Anchored,
+            | Self::WorkspaceMenu
+            | Self::HelpMenu => Layer::Anchored,
             Self::ScriptPreview
             | Self::Cookies
             | Self::Inspector(_)
             | Self::Settings
+            | Self::About
             | Self::SavePicker(_)
             | Self::ExportConfirm(_)
             | Self::CloseConfirm(_)

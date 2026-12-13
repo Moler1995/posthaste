@@ -7,12 +7,14 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
+#[cfg(not(target_os = "macos"))]
+use gpui::img;
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Div, Entity, ExternalPaths, FocusHandle,
     InteractiveElement, IntoElement, KeyBinding, ListSizingBehavior, MouseButton, ParentElement,
     Pixels, Point, Render, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, TextAlign, UniformListDecoration, UniformListScrollHandle, Window, actions, div, img,
-    list, px, relative, svg, uniform_list,
+    Styled, TextAlign, UniformListDecoration, UniformListScrollHandle, Window, actions, div, list,
+    px, relative, svg, uniform_list,
 };
 
 use posthaste_core::history::{HistoryEntry, HistoryId};
@@ -37,6 +39,7 @@ use crate::views::ui::{
     accent_button, drop_highlight, menu_action, menu_action_disabled, menu_separator,
     overlay_button,
 };
+#[cfg(not(target_os = "macos"))]
 use crate::views::workspace_menu;
 use crate::workspace::{
     DeleteTarget, MoveDestination, MoveTarget, RenameTarget, RowMenuTarget, WorkspaceState,
@@ -73,6 +76,9 @@ pub fn render(
     cx: &App,
 ) -> impl IntoElement {
     let shell = widgets.shell.clone();
+    // macOS renders the workspace control in the caption row instead.
+    #[cfg(target_os = "macos")]
+    let _ = cx;
     // The card pads 12 px on each side, so anchored overlays can span at most
     // the card's content width before running past its edge.
     let content_width = width - px(24.);
@@ -251,7 +257,10 @@ pub fn render(
 
     // The brand row is the sidebar's caption: the mark, then the open
     // workspace's name. On Windows the card reaches the window's top edge, so
-    // this row takes the place the title bar used to hold.
+    // this row takes the place the title bar used to hold. On macOS the
+    // workspace control moves to the caption row's right edge, and the band is
+    // left bare for the traffic lights to float over.
+    #[cfg(not(target_os = "macos"))]
     let brand = div()
         .debug_selector(|| "sidebar-brand".to_owned())
         .flex_none()
@@ -282,8 +291,14 @@ pub fn render(
                     widgets,
                     shell.clone(),
                     cx,
+                    workspace_menu::Placement::Sidebar,
                 )),
         );
+    #[cfg(target_os = "macos")]
+    let brand = div()
+        .debug_selector(|| "sidebar-brand".to_owned())
+        .flex_none()
+        .h(layout::CAPTION);
 
     // The tree list is built only while the section shows and holds a row. A
     // closed section builds no row elements at all; an empty one renders the
@@ -547,9 +562,9 @@ pub fn render(
         // Where the card is flush with the window's top edge it rounds only
         // its bottom corners.
         .overflow_hidden();
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     let card = card.rounded_b(radius::PANEL);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let card = card.rounded(radius::PANEL);
     card.child(brand)
         .child(
@@ -602,6 +617,7 @@ pub fn render(
                 .children(fatal)
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .items_center()
                         .gap(space::S6)

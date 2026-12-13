@@ -2206,6 +2206,10 @@ type WorkspaceLauncher = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>
 /// Opens a directory in the operating system's file manager.
 type DirectoryOpener = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
 
+/// Opens a fixed help URL in the default browser. Tests replace it so no
+/// browser is launched.
+type UrlOpener = Arc<dyn Fn(&'static str) -> std::io::Result<()> + Send + Sync>;
+
 /// The platform command that opens `path` in the default file manager.
 fn file_manager_command(path: &Path) -> std::process::Command {
     #[cfg(target_os = "windows")]
@@ -2245,6 +2249,52 @@ fn file_manager_command(path: &Path) -> std::process::Command {
 /// so the child is never waited on.
 fn open_in_file_manager(path: &Path) -> std::io::Result<()> {
     file_manager_command(path).spawn().map(|_child| ())
+}
+
+/// The platform command that opens a URL in the default browser.
+///
+/// `target` is always one of the compile-time help constants; no interface or
+/// user text reaches this command.
+fn external_open_command(target: &str) -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(target);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        // `start` treats the first quoted argument as the window title, so the
+        // empty title keeps the URL as the target.
+        command.args(["/C", "start", "", target]);
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(target);
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        /// Start without a console window.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    command
+}
+
+/// Opens a fixed help URL in the default browser. The launcher exits on its
+/// own, so the child is never waited on.
+fn open_external_url(target: &'static str) -> std::io::Result<()> {
+    external_open_command(target).spawn().map(|_child| ())
 }
 
 /// The child command that opens `path` in a fresh instance.
@@ -2512,6 +2562,9 @@ pub struct AppState {
     /// it so no window or file manager is opened.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     open_directory: DirectoryOpener,
+    /// Opens a fixed help URL in the default browser. Tests replace it so no
+    /// browser is opened.
+    open_url: UrlOpener,
     /// Incremented on every preference change so only the newest debounce
     /// timer writes.
     prefs_generation: u64,
@@ -2684,6 +2737,7 @@ impl AppState {
         } = startup;
         let launch_workspace = Arc::new(spawn_workspace_instance);
         let open_directory = Arc::new(open_in_file_manager);
+        let open_url = Arc::new(open_external_url);
         let (events, receiver) = async_channel::bounded(HTTP_EVENT_QUEUE);
 
         cx.spawn(async move |this, cx| {
@@ -2971,6 +3025,7 @@ impl AppState {
             new_workspace_error: None,
             launch_workspace,
             open_directory,
+            open_url,
             prefs_generation: 0,
             prefs_error: None,
             #[cfg(test)]
@@ -4201,6 +4256,10 @@ impl AppState {
         if i18n::current() != language {
             i18n::set_language(language);
             cx.refresh_windows();
+            // NSMenu does not relocalize itself; rebuild it in the new
+            // language without restarting.
+            #[cfg(target_os = "macos")]
+            crate::help::install_menus(cx);
         }
 
         let autosave = self.preferences.editing.autosave;
@@ -11370,6 +11429,23 @@ impl AppState {
         open: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
     ) {
         self.open_directory = Arc::new(open);
+    }
+
+    /// Replaces the browser opener so a test never launches a browser.
+    #[cfg(test)]
+    pub(crate) fn set_url_opener(
+        &mut self,
+        open: impl Fn(&'static str) -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.open_url = Arc::new(open);
+    }
+
+    /// Opens a fixed help destination. The URL comes from [`crate::help`] and
+    /// never from the interface or the user.
+    pub(crate) fn open_help_link(&self, url: &'static str) {
+        if let Err(error) = (self.open_url)(url) {
+            tracing::warn!(%error, %url, "could not open the help link");
+        }
     }
 
     #[cfg(test)]

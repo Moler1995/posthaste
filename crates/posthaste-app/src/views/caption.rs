@@ -1,12 +1,14 @@
 //! In-app window caption.
 //!
-//! The window is created with a transparent system title bar, so Windows
-//! resolves the caption from this view rather than from a band of chrome above
-//! the content: the tab strip's row *is* the caption row, and this module
-//! supplies its two non-tab parts — the window controls at the right edge and
-//! the drag area that fills the rest of the row.
+//! Windows and macOS create the window with a transparent system title bar, so
+//! the application resolves the caption from this view rather than from a band
+//! of chrome above the content: the tab strip's row *is* the caption row. On
+//! Windows this module supplies the row's two non-tab parts — the window
+//! controls at the right edge and the drag area that fills the rest of the row.
+//! On macOS the native traffic lights stay at the left edge and only the drag
+//! area is shared; the workspace switcher owns the right edge.
 //!
-//! Both parts are ordinary client-area controls. The platform's own caption
+//! Windows' parts are ordinary client-area controls. The platform's own caption
 //! routing ([`WindowControlArea`](gpui::WindowControlArea)) was tried first and
 //! proved unreliable here: it resolves the area from the hit test taken at the
 //! previous mouse position, so a press could arrive with a stale area and do
@@ -14,26 +16,40 @@
 //! buttons, and the drag hands the window to the system's move loop itself (see
 //! [`window_frame::queue_move`](super::window_frame::queue_move)) — which keeps
 //! snapping and double-click maximize, because that is the same loop a native
-//! caption enters.
+//! caption enters. macOS asks AppKit for the same behavior through
+//! [`Window::start_window_move`] and [`Window::titlebar_double_click`].
 
 use gpui::prelude::*;
-use gpui::{App, IntoElement, MouseButton, Pixels, Window, div, px, svg};
+#[cfg(target_os = "windows")]
+use gpui::svg;
+use gpui::{App, IntoElement, MouseButton, Pixels, Window, div, px};
 
+#[cfg(target_os = "windows")]
 use crate::assets;
+#[cfg(target_os = "windows")]
 use crate::metrics::layout;
+#[cfg(target_os = "windows")]
 use crate::theme;
 
+#[cfg(target_os = "windows")]
 use super::window_frame;
 
 /// Width of each window control, matching the Windows caption button metric.
+#[cfg(target_os = "windows")]
 pub(crate) const CONTROL_WIDTH: f32 = 46.;
 
 /// How much caption the drag area keeps even when the chips want the whole row.
 /// Without a floor the strip can eat the area outright on a busy tab bar, and
 /// the window stops being movable — which is exactly what happened. It is one
-/// caption cell wide, so the add control stays next to the window controls
-/// instead of drifting away from them.
+/// caption cell wide, so on Windows the add control stays next to the window
+/// controls instead of drifting away from them.
+#[cfg(target_os = "windows")]
 pub(crate) const DRAG_MIN: Pixels = px(CONTROL_WIDTH);
+
+/// The drag area's flexible width on macOS, where there are no in-app controls
+/// to reserve room for.
+#[cfg(target_os = "macos")]
+pub(crate) const DRAG_MIN: Pixels = px(0.);
 
 /// The minimize, maximize-or-restore, and close controls at the caption row's
 /// right edge, and the bare caption above them.
@@ -42,6 +58,7 @@ pub(crate) const DRAG_MIN: Pixels = px(CONTROL_WIDTH);
 /// space too, so it carries the same drag press as the rest of the row's top;
 /// the buttons begin below it, so their presses stay clicks. The tab strip's
 /// add control follows the chips instead, so it does not share their height.
+#[cfg(target_os = "windows")]
 pub(crate) fn controls(window: &Window) -> impl IntoElement {
     let maximized = window.is_maximized();
     div()
@@ -79,6 +96,7 @@ pub(crate) fn controls(window: &Window) -> impl IntoElement {
 /// edge covers the first
 /// [`window_frame::TOP_BAND`](super::window_frame::TOP_BAND) of it, so the
 /// pressable part starts below that, just as it does above the chips.
+#[cfg(target_os = "windows")]
 fn controls_band() -> impl IntoElement {
     div()
         .debug_selector(|| "caption-controls-drag".to_owned())
@@ -112,14 +130,21 @@ pub(crate) fn drag_area() -> impl IntoElement {
 /// toggles maximize, a single press hands the window to the system's move loop.
 ///
 /// It is shared with the tab strip's caption band, which is caption space above
-/// the chips rather than beside them. The move is queued rather than started
-/// here, so the system's loop does not run inside gpui's input dispatch; see
-/// [`window_frame::queue_move`](super::window_frame::queue_move).
+/// the chips rather than beside them. On Windows the move is queued rather than
+/// started here, so the system's loop does not run inside gpui's input dispatch;
+/// see [`window_frame::queue_move`](super::window_frame::queue_move). On macOS
+/// AppKit's own window move and the system double-click preference handle both.
 pub(crate) fn press(event: &gpui::MouseDownEvent, window: &mut Window, _: &mut App) {
     if event.click_count >= 2 {
+        #[cfg(target_os = "windows")]
         window_frame::zoom_or_restore(window);
+        #[cfg(target_os = "macos")]
+        window.titlebar_double_click();
     } else {
+        #[cfg(target_os = "windows")]
         window_frame::queue_move(window);
+        #[cfg(target_os = "macos")]
+        window.start_window_move();
     }
 }
 
@@ -129,6 +154,7 @@ pub(crate) fn press(event: &gpui::MouseDownEvent, window: &mut Window, _: &mut A
 /// The glyphs are drawn from the same asset style as the tab strip's add
 /// control: one stroke width, one color, and the same rendered size, so the
 /// caption reads as a single set of controls.
+#[cfg(target_os = "windows")]
 fn control(
     id: &'static str,
     glyph: &'static str,
@@ -168,6 +194,7 @@ fn control(
 
 /// The maximize glyph doubles as the restore glyph while the window is
 /// maximized.
+#[cfg(target_os = "windows")]
 fn maximize_glyph(is_maximized: bool) -> &'static str {
     if is_maximized {
         assets::RESTORE
@@ -176,7 +203,7 @@ fn maximize_glyph(is_maximized: bool) -> &'static str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
 

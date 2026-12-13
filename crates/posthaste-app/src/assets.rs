@@ -65,6 +65,8 @@ pub(crate) const CODE: &str = "icons/code.svg";
 pub(crate) const INFO: &str = "icons/info.svg";
 /// Sliders, for the settings control in the sidebar's footer.
 pub(crate) const SETTINGS: &str = "icons/settings.svg";
+/// Circled question mark, for the status bar's Help entry.
+pub(crate) const HELP: &str = "icons/help.svg";
 /// Pencil, for the request head's inline rename control.
 pub(crate) const PENCIL: &str = "icons/pencil.svg";
 /// Counter-clockwise arrow, for the request head's restore action.
@@ -155,6 +157,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "icons/settings.svg",
         include_bytes!("../../../resources/icons/settings.svg"),
+    ),
+    (
+        "icons/help.svg",
+        include_bytes!("../../../resources/icons/help.svg"),
     ),
     (
         "icons/pencil.svg",

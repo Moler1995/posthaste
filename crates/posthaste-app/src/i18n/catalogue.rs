@@ -9,6 +9,20 @@
 //! review can walk the catalogue top to bottom.
 
 text_table! {
+    // The Help popover, About dialog, and macOS application menu.
+    HelpTooltip => "Help" / "帮助",
+    HelpGuide => "Guide" / "使用指南",
+    HelpReportIssue => "Report an Issue" / "报告问题",
+    HelpAbout => "About Posthaste" / "关于 Posthaste",
+    HelpMenu => "Help" / "帮助",
+    MenuSettings => "Settings…" / "设置…",
+    MenuQuit => "Quit Posthaste" / "退出 Posthaste",
+    AboutTitle => "About Posthaste" / "关于 Posthaste",
+    AboutVersion => "Version" / "版本",
+    AboutDescription => "A fast, native API client built with Rust and GPUI." / "用 Rust 与 GPUI 构建的原生 API 客户端。",
+    AboutLicense => "MIT License" / "MIT 许可证",
+    AboutRepository => "Repository" / "代码仓库",
+
     // The settings dialog.
     SettingsTitle => "Settings" / "设置",
     SettingsSubtitle => "Changes apply immediately and save automatically." / "修改会立即生效并自动保存。",
@@ -287,6 +301,7 @@ text_table! {
     TabMenuCloseAll => "Close all tabs" / "关闭全部标签页",
     TabMenuSaveAs => "Save as…" / "另存为…",
     TabScrollHint => "Scroll to see more tabs" / "滚动以查看更多标签页",
+    SectionScrollHint => "Scroll to see more sections" / "滚动以查看更多分区",
     TabNew => "New tab" / "新建标签页",
     TabTooltipRunning => "Sending request…" / "正在发送请求…",
     TabTooltipConnected => "WebSocket connected" / "WebSocket 已连接",

@@ -104,6 +104,10 @@ pub(crate) struct ShellWidgets {
     /// Focus for the open settings dialog. Created when it opens, so `Escape`
     /// reaches the panel while an editor field would otherwise own the key.
     pub(crate) settings_focus: Option<FocusHandle>,
+    /// Focus for the Help popover, created lazily and reused afterwards.
+    pub(crate) help_menu_focus: Option<FocusHandle>,
+    /// Focus for the About dialog, created lazily and reused afterwards.
+    pub(crate) about_focus: Option<FocusHandle>,
     /// Focus for the open inspector, created when it first opens.
     pub(crate) inspector_focus: Option<FocusHandle>,
     /// Focus for the open tab menu.
@@ -314,6 +318,8 @@ impl ShellWidgets {
             shell,
             overlays: OverlayHost::new(),
             settings_focus: None,
+            help_menu_focus: None,
+            about_focus: None,
             inspector_focus: None,
             tab_menu_focus: None,
             row_menu_focus: None,
@@ -463,6 +469,17 @@ impl ShellWidgets {
     /// Whether the settings dialog is open.
     pub(crate) fn settings_open(&self) -> bool {
         self.overlays.contains(&OverlayKind::Settings)
+    }
+
+    /// Whether the sidebar Help popover is open.
+    pub(crate) fn help_menu_open(&self) -> bool {
+        self.overlays.contains(&OverlayKind::HelpMenu)
+    }
+
+    /// Whether the About dialog is open.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn about_open(&self) -> bool {
+        self.overlays.contains(&OverlayKind::About)
     }
 
     /// The tab the open inspector describes.
@@ -679,6 +696,48 @@ impl ShellWidgets {
     pub(crate) fn close_blank_menu(&mut self) {
         self.blank_menu = None;
         self.overlays.close(&OverlayKind::BlankMenu);
+    }
+
+    /// Opens the sidebar Help popover and returns its focus handle.
+    pub(crate) fn open_help_menu(
+        &mut self,
+        state: &mut AppState,
+        cx: &mut Context<AppState>,
+    ) -> FocusHandle {
+        self.open_overlay(state, OverlayKind::HelpMenu, cx);
+        let focus = self
+            .help_menu_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        cx.notify();
+        focus
+    }
+
+    /// Closes the Help popover without notifying. Returns whether one was
+    /// open.
+    pub(crate) fn close_help_menu(&mut self) -> bool {
+        self.overlays.close(&OverlayKind::HelpMenu)
+    }
+
+    /// Opens the About dialog and returns its focus handle. Opening it
+    /// dismisses any other capturing overlay, including the Help popover.
+    pub(crate) fn open_about(
+        &mut self,
+        state: &mut AppState,
+        cx: &mut Context<AppState>,
+    ) -> FocusHandle {
+        self.open_overlay(state, OverlayKind::About, cx);
+        let focus = self
+            .about_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        cx.notify();
+        focus
+    }
+
+    /// Closes the About dialog without notifying. Returns whether it was open.
+    pub(crate) fn close_about(&mut self) -> bool {
+        self.overlays.close(&OverlayKind::About)
     }
 
     /// Opens the history row menu at `position` and returns its focus handle.
