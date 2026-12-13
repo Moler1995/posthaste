@@ -24,8 +24,15 @@ natively, and the app ships as a single small native executable (inside an
 > session restore are implemented. See [ROADMAP.md](ROADMAP.md) for what is
 > next.
 
+## Screenshots
+
+![Posthaste showing request parameters beside a formatted JSON response](docs/images/editor-response.png)
+
+Request parameters on the left, the pretty-printed JSON response on the right.
+
 ## Contents
 
+- [Screenshots](#screenshots)
 - [Features](#features)
 - [Performance](#performance)
 - [Download](#download)
