@@ -204,6 +204,3 @@ and JSON; the UI is [gpui](https://github.com/zed-industries/zed/tree/main/crate
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-Posthaste is not affiliated with Digital Rebellion's Post Haste or with
-EasyPost.
