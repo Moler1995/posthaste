@@ -21,7 +21,7 @@ plain `cargo` invocation uses that toolchain once it is installed.
 
 - Git and, for a release build, PowerShell 7 (`pwsh`).
 
-### Windows (the release platform)
+### Windows (GNU release build)
 
 The verified host target is `x86_64-pc-windows-gnu` (MinGW), not MSVC. The
 MinGW-w64 toolchain must provide `x86_64-w64-mingw32-gcc`, `windres`, `ld`,
@@ -77,13 +77,20 @@ runtime launch check additionally needs `xvfb`, `openbox`, and
 
 ### macOS
 
-Install the command-line developer tools:
+A full Xcode installation is required: gpui compiles Metal shaders during the
+build, and the command-line tools alone do not provide the `metal` compiler.
+With recent Xcode versions the Metal toolchain is a separate component:
 
 ```bash
-xcode-select --install
+xcodebuild -runFirstLaunch
+xcodebuild -downloadComponent MetalToolchain
+xcrun -f metal
 ```
 
-No additional packages are needed.
+The macOS release zip is universal, so `scripts/build-macos-dist.sh` installs
+and builds the `aarch64-apple-darwin` and `x86_64-apple-darwin` targets and
+`lipo`s them together. `sips` and `iconutil` (both part of macOS) generate the
+app icon.
 
 ## Common commands
 

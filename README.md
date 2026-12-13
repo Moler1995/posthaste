@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://github.com/Moler1995/posthaste/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Moler1995/posthaste/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
-  <img alt="Platform: Windows x86_64" src="https://img.shields.io/badge/platform-Windows%20x86__64-lightgrey.svg">
+  <img alt="Platforms: Windows x86_64 and macOS universal" src="https://img.shields.io/badge/platforms-Windows%20x86__64%20%7C%20macOS%20universal-lightgrey.svg">
   <img alt="Rust 1.99.1" src="https://img.shields.io/badge/rust-1.99.1-orange.svg">
 </p>
 
@@ -57,6 +57,9 @@ no telemetry.
   and their presented responses.
 - **Made to live in** — English and 简体中文, dark/light/system themes, configurable
   limits, and a compact native window.
+- **Help and About** — a Help popover at the status bar's bottom-left corner,
+  an About dialog with the running version and project links, and a native
+  Posthaste/Help menu on macOS.
 
 ## Performance
 
@@ -122,7 +125,7 @@ with every per-user path redirected to a scratch directory.
 Prebuilt downloads are attached to [GitHub Releases](https://github.com/Moler1995/posthaste/releases);
 0.1.0 is the current release.
 
-Each release offers two Windows x86_64 downloads:
+Each release offers three downloads:
 
 - `posthaste-<version>-windows-x86_64-setup.exe` — a per-user installer. It
   installs under `%LOCALAPPDATA%\Programs\Posthaste` without administrator
@@ -133,17 +136,25 @@ Each release offers two Windows x86_64 downloads:
 - `posthaste-<version>-windows-x86_64.zip` — the portable archive containing
   `posthaste.exe`, `README.md`, `OFL.txt` (the bundled font's licence), and its
   own `SHA256SUMS`. It needs no installer.
+- `posthaste-<version>-macos-universal.zip` — the macOS app for Apple Silicon
+  and Intel, macOS 11 or newer. Unzip it and move `Posthaste.app` to
+  Applications. The app is ad-hoc signed but not Developer ID signed or
+  notarized, so the first launch after download needs right-click → **Open**, or
+  `xattr -dr com.apple.quarantine /Applications/Posthaste.app`.
 
-The release also publishes a release-level `SHA256SUMS` listing both downloads;
-verify them with `sha256sum -c SHA256SUMS` in Git Bash or by comparing
-`Get-FileHash` output on PowerShell. The executable and the installer are
-currently unsigned, so Windows SmartScreen may warn on first launch or install;
-see [Signing status](CONTRIBUTING.md#signing-status).
+The release also publishes a release-level `SHA256SUMS` listing all three
+downloads; verify them with `sha256sum -c SHA256SUMS` in Git Bash or macOS, or
+by comparing `Get-FileHash` output on PowerShell. The Windows executable and
+installer are unsigned and the macOS app is not notarized, so SmartScreen and
+Gatekeeper may warn on first use; see
+[Signing status](CONTRIBUTING.md#signing-status) and
+[Unsigned binaries](docs/release.md#unsigned-binaries).
 
 ## Build from source
 
 Prerequisites: Rust 1.99.1 through rustup. On Windows the GNU host target and a
-MinGW-w64 toolchain are required — the full per-platform list is in
+MinGW-w64 toolchain are required; on macOS a full Xcode install with the Metal
+toolchain is required. The full per-platform list is in
 [CONTRIBUTING.md](CONTRIBUTING.md#prerequisites).
 
 ```bash
@@ -156,8 +167,9 @@ cargo run -p posthaste-app
 The first build compiles several hundred crates and takes roughly 5–10 minutes.
 To build the release artifacts instead, run `pwsh scripts/build-dist.ps1` for
 the portable archive and `pwsh scripts/build-installer.ps1` for the per-user
-installer; the installer build needs NSIS 3, and the release prerequisites are
-in [Building a release](docs/release.md).
+installer; the installer build needs NSIS 3. On macOS, run
+`sh scripts/build-macos-dist.sh` for the unsigned universal app zip. The full
+release prerequisites are in [Building a release](docs/release.md).
 
 ## Documentation
 
@@ -166,7 +178,7 @@ in [Building a release](docs/release.md).
 | [User guide](docs/guide.md) | Workspaces, storage, preferences, imports, variables, cookies, WebSocket sessions, response viewer, history, layout |
 | [Contributing](CONTRIBUTING.md) | Prerequisites, commands, pull requests, required checks, release process, design tokens |
 | [Platform support](docs/platform-support.md) | Per-platform status, the automated launch check, and the manual verification checklist |
-| [Building a release](docs/release.md) | Portable archive, per-user installer, checksum verification, shader shim, icon regeneration |
+| [Building a release](docs/release.md) | Portable archive, per-user installer, unsigned macOS app, checksum verification, shader shim, icon regeneration |
 | [Changelog](CHANGELOG.md) | Released and unreleased changes |
 | [Roadmap](ROADMAP.md) | Current state and planned work |
 | [Security policy](SECURITY.md) | Supported versions and private vulnerability reporting |
@@ -181,7 +193,7 @@ crates/
   posthaste-app/    # gpui views and the `posthaste` binary
 docs/               # user guide, platform status, release build, gpui checklist
 resources/          # brand assets, application icons, installer script, window glyphs
-scripts/            # release archive and installer, icon packers, startup benchmark
+scripts/            # release archives and installer, macOS app packager, icon packers, startup benchmark
 tools/fxc-shim/     # shader compiler for builds without the Windows SDK
 ```
 
