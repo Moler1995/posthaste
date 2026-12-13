@@ -4257,8 +4257,8 @@ impl AppState {
             i18n::set_language(language);
             cx.refresh_windows();
             // NSMenu does not relocalize itself; rebuild it in the new
-            // language without restarting.
-            #[cfg(target_os = "macos")]
+            // language without restarting. The other platforms only refresh
+            // their stored list.
             crate::help::install_menus(cx);
         }
 

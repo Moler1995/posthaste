@@ -70,9 +70,8 @@ pub(crate) fn menus() -> Vec<Menu> {
     ]
 }
 
-/// Installs the menu bar. Windows and Linux only store the list, so the call
-/// is limited to macOS.
-#[cfg(target_os = "macos")]
+/// Installs the application menu. macOS renders it; Windows and Linux store
+/// the list without drawing a menu bar.
 pub(crate) fn install_menus(cx: &gpui::App) {
     cx.set_menus(menus());
 }

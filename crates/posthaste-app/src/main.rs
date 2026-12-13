@@ -164,8 +164,8 @@ fn main() {
             }
 
             // The shell's startup preferences have configured the interface
-            // language by now, so the menu labels are built in it.
-            #[cfg(target_os = "macos")]
+            // language by now, so the menu labels are built in it. Only macOS
+            // renders the menu; the other platforms keep it stored.
             help::install_menus(cx);
 
             cx.activate(true);
