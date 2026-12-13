@@ -261,6 +261,12 @@ jobs:
           sha256sum posthaste-* > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Render release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed "s/<version>/${GITHUB_REF_NAME#v}/g" .github/release-notes.md > release-notes.md
+
       - name: Publish the release
         shell: bash
         env:
@@ -280,11 +286,11 @@ jobs:
           # instead of failing on the tag or creating a second release.
           if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber --repo "$REPO"
-            gh release edit "$TAG" --notes-file .github/release-notes.md --repo "$REPO"
+            gh release edit "$TAG" --notes-file release-notes.md --repo "$REPO"
           else
             gh release create "$TAG" "${assets[@]}" \
               --title "$TAG" \
-              --notes-file .github/release-notes.md \
+              --notes-file release-notes.md \
               --verify-tag \
               --repo "$REPO"
           fi
