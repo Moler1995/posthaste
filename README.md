@@ -19,7 +19,7 @@ environments are plain JSON files you can commit and review, requests run
 natively, and the app ships as a single small native executable (inside an
 `.app` bundle on macOS) — no account, no cloud, no telemetry.
 
-> **Status:** early (0.1.0). The HTTP and WebSocket request loop, collections,
+> **Status:** early (0.1.1). The HTTP and WebSocket request loop, collections,
 > environments and variables, history, cookies, response viewer, imports, and
 > session restore are implemented. See [ROADMAP.md](ROADMAP.md) for what is
 > next.
@@ -131,7 +131,7 @@ with every per-user path redirected to a scratch directory.
 ## Download
 
 Prebuilt downloads are attached to [GitHub Releases](https://github.com/Moler1995/posthaste/releases);
-0.1.0 is the current release.
+0.1.1 is the current release.
 
 Each release offers three downloads:
 

@@ -4096,7 +4096,7 @@ dependencies = [
 
 [[package]]
 name = "posthaste-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -4120,7 +4120,7 @@ dependencies = [
 
 [[package]]
 name = "posthaste-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
