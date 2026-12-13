@@ -4,8 +4,8 @@ on:
   push:
     tags: ['v*']
 
-# Repository write access is granted only to the publish job, never to the job
-# that compiles the workspace.
+# Repository write access is granted only to the publish job, never to the jobs
+# that compile the workspace.
 permissions:
   contents: read
 
@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build release archive
+  build-windows:
+    name: Build Windows release
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -176,58 +176,115 @@ jobs:
       - name: Upload release assets
         uses: actions/upload-artifact@v7
         with:
-          name: release-assets
+          name: release-assets-windows
           path: |
             dist/posthaste-*-windows-x86_64.zip
             dist/posthaste-*-windows-x86_64-setup.exe
-            dist/SHA256SUMS
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS release
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install 1.99.1 --profile minimal
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Verify tag matches the posthaste-app version
+        run: |
+          set -eu
+          version=$(cargo metadata --no-deps --format-version 1 |
+            python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "posthaste-app"))')
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "Tag $GITHUB_REF_NAME names version $tag, but posthaste-app is $version." >&2
+            exit 1
+          fi
+
+      - name: Build universal app archive
+        run: sh scripts/build-macos-dist.sh
+
+      - name: Verify the built asset
+        run: |
+          set -eu
+          version=$(cargo metadata --no-deps --format-version 1 |
+            python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "posthaste-app"))')
+          asset="dist/posthaste-$version-macos-universal.zip"
+          test -f "$asset"
+          unzip -l "$asset" | grep -q 'Posthaste.app/Contents/MacOS/posthaste'
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets-macos
+          path: dist/posthaste-*-macos-*.zip
           if-no-files-found: error
 
   publish:
     name: Publish release
-    needs: build
+    needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
 
     steps:
-      - name: Download release assets
+      - name: Check out notes
+        uses: actions/checkout@v7
+
+      - name: Download Windows assets
         uses: actions/download-artifact@v8
         with:
-          name: release-assets
+          name: release-assets-windows
           path: release-assets
-          merge-multiple: true
+
+      - name: Download macOS assets
+        uses: actions/download-artifact@v8
+        with:
+          name: release-assets-macos
+          path: release-assets
+
+      - name: Write the combined checksum file
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum posthaste-* > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-          # The publish job has no checkout, so gh cannot infer the repository
-          # from a working tree; name it explicitly.
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          assets=()
-          for file in release-assets/posthaste-*-windows-x86_64.zip \
-                      release-assets/posthaste-*-windows-x86_64-setup.exe \
-                      release-assets/SHA256SUMS; do
-            if [ ! -f "$file" ]; then
-              echo "Expected release asset '$file' is missing." >&2
-              exit 1
-            fi
-            assets+=("$file")
-          done
+          shopt -s nullglob
+          assets=(release-assets/posthaste-* release-assets/SHA256SUMS)
+          if [ ${#assets[@]} -lt 2 ]; then
+            echo "Expected the Windows and macOS archives plus the checksum file." >&2
+            exit 1
+          fi
 
-          # A re-run replaces the assets of the existing release instead of
-          # failing on the tag or creating a second release.
+          # A re-run replaces the assets and notes of the existing release
+          # instead of failing on the tag or creating a second release.
           if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber --repo "$REPO"
+            gh release edit "$TAG" --notes-file .github/release-notes.md --repo "$REPO"
           else
             gh release create "$TAG" "${assets[@]}" \
               --title "$TAG" \
-              --generate-notes \
+              --notes-file .github/release-notes.md \
               --verify-tag \
               --repo "$REPO"
           fi

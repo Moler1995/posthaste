@@ -1,9 +1,10 @@
 # Platform support
 
-Posthaste builds, tests, and starts on Windows, Linux, and macOS. Only Windows
-produces release artifacts. This page states what has been verified on each
-platform, how CI verifies it, and the manual checklist a person runs before a
-platform is described as supported.
+Posthaste builds, tests, and starts on Windows, Linux, and macOS. Windows
+produces the official release artifacts and macOS also publishes an unsigned
+universal build; Linux publishes none. This page states what has been verified
+on each platform, how CI verifies it, and the manual checklist a person runs
+before a platform is described as supported.
 
 ## Status
 
@@ -11,7 +12,7 @@ platform is described as supported.
 | --- | --- | --- | --- | --- |
 | Windows (x86_64-pc-windows-gnu) | CI, every pull request | Scripted locally (hosted runners have no desktop) | Passed through ordinary use; formal run pending | Portable zip |
 | Linux (x86_64) | CI, every pull request | CI under Xvfb with Mesa's software Vulkan driver and openbox | Not run | None |
-| macOS | CI, every pull request | CI in the runner's session | Not run | None |
+| macOS | CI, every pull request | CI in the runner's session | Not run | Unsigned universal zip (unofficial) |
 
 The automated launch proves that the application creates its window and paints
 a first frame. It does not exercise the features below; on Linux and macOS
@@ -125,9 +126,11 @@ verification; replace it once the checklist is completed.
 
 ## Current limits
 
-- **Windows only ships.** The Linux and macOS jobs prove that the code builds,
-  the tests pass, and the application launches; they publish no artifacts.
-  Linux and macOS release builds, packaging, icons, and signing are open work.
+- **Windows and macOS ship; Linux does not.** The Linux job proves that the
+  code builds, the tests pass, and the application launches; it publishes no
+  artifact. The macOS release is built by the same tag-driven workflow as a
+  universal app zip, but it is unsigned and not notarized, so Gatekeeper warns
+  on first launch. Signing and notarization are open work.
 - **The manual checklist is the gate.** A green CI run, including the automated
   launch, is not a statement that a platform's features work.
 - **Windows is unsigned.** SmartScreen may warn on first launch; see the

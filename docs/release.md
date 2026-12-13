@@ -1,9 +1,9 @@
 # Building a release
 
 Releases are published automatically: pushing a `v*` tag that matches the
-workspace package version builds the portable Windows x86_64 zip and the
-per-user installer, and creates a GitHub Release containing both artifacts and
-a release-level `SHA256SUMS`. The tag steps are in
+workspace package version builds the portable Windows x86_64 zip, the per-user
+installer, and a universal unsigned macOS app zip, and creates a GitHub Release
+containing every artifact and a release-level `SHA256SUMS`. The tag steps are in
 [Releasing](../CONTRIBUTING.md#releasing).
 
 This page covers the same artifacts built locally, their contents, checksum
@@ -118,6 +118,32 @@ history, or cache data, so reinstalling finds them unchanged.
 
 The installer is unsigned; see [Unsigned binaries](#unsigned-binaries).
 
+## Build the macOS archive
+
+The macOS build is produced on a macOS host. From the repository root:
+
+```sh
+sh scripts/build-macos-dist.sh
+```
+
+The script:
+
+1. reads the package version from `Cargo.toml` via `cargo metadata`;
+2. builds `posthaste-app` with the `dist` profile for both
+   `aarch64-apple-darwin` and `x86_64-apple-darwin`;
+3. `lipo`s the two binaries into one universal executable;
+4. assembles `Posthaste.app` with `Info.plist` and an `.icns` generated from
+   the brand seal (the small cut below 128 px, the detailed seal above it);
+5. ad-hoc signs the bundle and zips it with `ditto` as
+   `dist/posthaste-<version>-macos-universal.zip`.
+
+The app is ad-hoc signed, **not** Developer ID signed or notarized. Gatekeeper
+warns after a download; the release notes explain the right-click Open and
+`xattr` bypass. macOS 11 or newer is required.
+
+`sh scripts/build-macos-dist.sh --package-only <binary>` packages an existing
+executable without building, which is useful for checking the bundle layout.
+
 ## Shader compilation without the Windows SDK
 
 In release mode gpui precompiles its HLSL shaders during the build. Its build
@@ -130,10 +156,10 @@ to use it instead.
 
 ## Verify the download
 
-Download the portable zip, the installer, and the release-level `SHA256SUMS`
-into one folder. That file lists both downloads; it is not the same file as the
-`SHA256SUMS` inside the zip, which covers the extracted archive members. With
-Git Bash:
+Download the portable zip, the installer, the macOS zip, and the release-level
+`SHA256SUMS` into one folder. That file lists every download; it is not the
+same file as the `SHA256SUMS` inside the Windows zip, which covers the extracted
+archive members. With Git Bash or macOS:
 
 ```bash
 sha256sum -c SHA256SUMS
@@ -145,6 +171,7 @@ On PowerShell, compare the values manually:
 Get-Content .\SHA256SUMS
 Get-FileHash .\posthaste-<version>-windows-x86_64.zip -Algorithm SHA256
 Get-FileHash .\posthaste-<version>-windows-x86_64-setup.exe -Algorithm SHA256
+Get-FileHash .\posthaste-<version>-macos-universal.zip -Algorithm SHA256
 ```
 
 Check the archive's own checksum after extracting it:
@@ -160,14 +187,21 @@ workspace next to itself; the workspace lives under
 
 ## Unsigned binaries
 
-The executable and the installer are not code-signed. Windows SmartScreen may
-warn on first launch or install, especially after downloading a file from the
-browser, and the project provides no way to bypass that warning. Signing would
-need an Authenticode code-signing certificate from a public certificate
+The Windows executable and installer are not code-signed. Windows SmartScreen
+may warn on first launch or install, especially after downloading a file from
+the browser, and the project provides no way to bypass that warning. Signing
+would need an Authenticode code-signing certificate from a public certificate
 authority, a `signtool` step with a timestamp server before the zip and the
 installer are packaged, and the certificate stored as a release secret. None of
 that is configured; see
 [Signing status](../CONTRIBUTING.md#signing-status).
+
+The macOS app is ad-hoc signed only, not Developer ID signed or notarized.
+Gatekeeper may refuse the first launch after download. Right-click → Open, or
+run `xattr -dr com.apple.quarantine /Applications/Posthaste.app`. Removing the
+warning for everyone needs an Apple Developer ID certificate, `codesign` with
+the hardened runtime, `notarytool` notarization, and a stapled ticket, all
+stored as release secrets.
 
 ## Regenerate the icon
 

@@ -231,10 +231,11 @@ updates. An upgrade:
 ## Releasing
 
 Releases are driven by a version tag. `release.yml` verifies that the tag
-names the workspace package version, builds the portable archive with
-`scripts/build-dist.ps1` and the per-user installer with
-`scripts/build-installer.ps1`, then publishes a GitHub Release containing the
-zip, the installer, and a release-level `SHA256SUMS` covering both downloads.
+names the workspace package version, builds the Windows portable archive with
+`scripts/build-dist.ps1`, the per-user installer with
+`scripts/build-installer.ps1`, and the unsigned universal macOS app with
+`scripts/build-macos-dist.sh`, then publishes a GitHub Release containing all
+three downloads and a release-level `SHA256SUMS` covering them.
 
 To cut a release:
 
@@ -250,11 +251,11 @@ To cut a release:
    ```
 
 5. Watch the **Release** workflow. A matching tag publishes the release with
-   generated notes plus the archive, the installer, and the release checksum; a
-   mismatched tag fails before building, and a failed build publishes nothing.
-   The workflow also silently installs and uninstalls the built installer
-   before publishing, so a package that cannot complete that cycle fails the
-   release.
+   the notes in `.github/release-notes.md`, the Windows archive and installer,
+   the unsigned macOS zip, and the release checksum; a mismatched tag fails
+   before building, and a failed build publishes nothing. The workflow also
+   silently installs and uninstalls the built Windows installer before
+   publishing, so a package that cannot complete that cycle fails the release.
 6. Re-running the workflow for an existing release replaces its assets
    (`gh release upload --clobber`); it never creates a second release.
 
@@ -274,6 +275,11 @@ consumes that staging directory and writes
 `dist/SHA256SUMS` listing the zip and the installer. Prerequisites, archive and
 installer contents, checksum verification, the shader shim, and icon
 regeneration are covered in [Building a release](docs/release.md).
+
+On macOS, `sh scripts/build-macos-dist.sh` builds a universal `Posthaste.app`
+for both Apple Silicon and Intel, ad-hoc signs it, and writes
+`dist/posthaste-<version>-macos-universal.zip`. The app is not Developer ID
+signed or notarized; see [Unsigned binaries](docs/release.md#unsigned-binaries).
 
 ### Signing status
 
