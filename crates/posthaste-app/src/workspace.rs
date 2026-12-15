@@ -498,7 +498,28 @@ impl WorkspaceState {
             return Err(error);
         };
         match store.load_request(slug, id) {
-            Ok(spec) => {
+            Ok(mut spec) => {
+                // A document can still name a folder that is gone (an earlier
+                // failed delete or a hand-edited workspace). Re-root it in
+                // memory exactly as the startup loader does; the file keeps
+                // its bytes and the next save persists the clear.
+                let stale_folder = spec.folder_id.filter(|folder_id| {
+                    self.collection(slug)
+                        .is_none_or(|loaded| loaded.folder(*folder_id).is_none())
+                });
+                if let Some(folder_id) = stale_folder {
+                    spec.folder_id = None;
+                    if let Some(store) = &self.store
+                        && let Ok(path) = store.request_file(slug, id)
+                    {
+                        self.issues.push(StorageIssue {
+                            path,
+                            message: posthaste_core::storage::unknown_folder_message(
+                                &spec.name, folder_id,
+                            ),
+                        });
+                    }
+                }
                 if let Some(entry) = self.collection_mut(slug)
                     && let Some(request) =
                         entry.requests.iter_mut().find(|request| request.id() == id)
@@ -5190,6 +5211,75 @@ mod tests {
         assert!(
             !state.issues.iter().any(|issue| issue.path == path),
             "no issue is recorded for a cached document"
+        );
+    }
+
+    #[test]
+    fn selecting_an_orphaned_request_re_roots_it_without_rewriting_the_file() {
+        let (root, cache) = cached_workspace();
+        let store = WorkspaceStore::at_cached(root.path(), cache.path());
+        let mut state = WorkspaceState::load(store.clone());
+        let demo = state.create_collection("Demo").expect("demo");
+        let auth = state.create_folder(&demo.id, None, "Auth").expect("auth");
+        let login = state
+            .create_request_in_folder(&demo.id, "Login", Some(auth.id))
+            .expect("login");
+
+        // Remove the folder from collection.json without touching the request
+        // file, leaving a stale reference that the cached summary still names.
+        let mut collection = state
+            .collection(&demo.id)
+            .expect("collection")
+            .collection
+            .clone();
+        collection.folders.retain(|folder| folder.id != auth.id);
+        store.save_collection(&collection).expect("save collection");
+
+        // Startup sees the folder is gone, clears the summary in memory, and
+        // leaves the document unread for selection to load.
+        let mut state = WorkspaceState::load(store.clone());
+        let entry = state.request_entry(&demo.id, login.id).expect("entry");
+        assert!(entry.spec().is_none(), "startup leaves the request unread");
+        assert_eq!(entry.folder_id(), None, "startup re-roots the summary");
+        let path = store.request_file(&demo.id, login.id).expect("path");
+        let bytes_before = std::fs::read(&path).expect("read request");
+
+        // Selection re-reads the stale document and must re-root it again.
+        state.issues.clear();
+        assert!(state.ensure_request_loaded(&demo.id, login.id).is_ok());
+        let entry = state.request_entry(&demo.id, login.id).expect("entry");
+        assert_eq!(entry.folder_id(), None, "selection clears the stale folder");
+        assert!(entry.spec().is_some(), "the request stays usable");
+        assert_eq!(
+            state
+                .request(&demo.id, login.id)
+                .map(|spec| spec.name.as_str()),
+            Some("Login"),
+            "the entry stays in the sorted request list"
+        );
+        assert_eq!(state.issues.len(), 1, "a storage issue is reported");
+        assert_eq!(state.issues[0].path, path);
+        assert!(state.issues[0].message.contains("unknown folder"));
+        assert!(
+            state.issues[0]
+                .message
+                .contains("moved to the collection root")
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read request"),
+            bytes_before,
+            "selection does not rewrite the file"
+        );
+
+        // A second selection reuses the loaded document and reads nothing.
+        std::fs::write(&path, "not json").expect("corrupt the file");
+        assert!(state.ensure_request_loaded(&demo.id, login.id).is_ok());
+        assert_eq!(state.issues.len(), 1, "no second issue is recorded");
+        assert_eq!(
+            state
+                .request(&demo.id, login.id)
+                .map(|spec| spec.name.as_str()),
+            Some("Login")
         );
     }
 
