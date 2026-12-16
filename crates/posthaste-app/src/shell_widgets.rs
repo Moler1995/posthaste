@@ -25,7 +25,8 @@ use crate::views::AppShell;
 use crate::views::environment_panel::{ChangeCause, EnvironmentPanel};
 use crate::views::text_area::TextArea;
 use crate::views::text_input::TextInput;
-use crate::workspace::{MoveTarget, RowMenuTarget, VariableTarget};
+use crate::workspace::{BulkRowMenu, MovePickerState};
+use crate::workspace::{RowMenuTarget, VariableTarget};
 
 /// Which kind of workspace item the save dialog is creating.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,6 +109,8 @@ pub(crate) struct ShellWidgets {
     pub(crate) help_menu_focus: Option<FocusHandle>,
     /// Focus for the About dialog, created lazily and reused afterwards.
     pub(crate) about_focus: Option<FocusHandle>,
+    /// Focus for the cancel control of a bulk delete confirmation.
+    pub(crate) bulk_delete_focus: Option<FocusHandle>,
     /// Focus for the open inspector, created when it first opens.
     pub(crate) inspector_focus: Option<FocusHandle>,
     /// Focus for the open tab menu.
@@ -320,6 +323,7 @@ impl ShellWidgets {
             settings_focus: None,
             help_menu_focus: None,
             about_focus: None,
+            bulk_delete_focus: None,
             inspector_focus: None,
             tab_menu_focus: None,
             row_menu_focus: None,
@@ -488,9 +492,14 @@ impl ShellWidgets {
         self.overlays.inspector_tab()
     }
 
-    /// The item whose move destination is being chosen, if any.
-    pub(crate) fn move_picker(&self) -> Option<&MoveTarget> {
+    /// The open move picker's state, if any.
+    pub(crate) fn move_picker(&self) -> Option<&MovePickerState> {
         self.overlays.move_picker()
+    }
+
+    /// The open bulk row menu snapshot, if any.
+    pub(crate) fn bulk_row_menu(&self) -> Option<&BulkRowMenu> {
+        self.overlays.bulk_row_menu()
     }
 
     /// Whether the variables popover is open.
@@ -867,7 +876,10 @@ impl ShellWidgets {
     /// makes stale.
     pub(crate) fn dismiss_row_menu(&mut self) {
         self.overlays.close_where(|kind| {
-            matches!(kind, OverlayKind::RowMenu(_) | OverlayKind::MovePicker(_))
+            matches!(
+                kind,
+                OverlayKind::RowMenu(_) | OverlayKind::BulkRowMenu(_) | OverlayKind::MovePicker(_)
+            )
         });
     }
 }

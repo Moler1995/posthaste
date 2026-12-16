@@ -16,7 +16,7 @@ use posthaste_core::history::HistoryId;
 use posthaste_core::model::RequestId;
 
 use crate::app::{PendingClose, TabId};
-use crate::workspace::{MoveTarget, RowMenuTarget};
+use crate::workspace::{BulkRowMenu, MovePickerState, RowMenuTarget};
 
 /// Paint order of an overlay, bottom to top.
 ///
@@ -41,7 +41,9 @@ pub enum OverlayKind {
     HistoryMenu(HistoryId),
     /// The welcome screen's Recent row menu, for the saved request it targets.
     WelcomeMenu(RequestId),
-    MovePicker(MoveTarget),
+    MovePicker(MovePickerState),
+    /// The bulk row menu snapshot anchored to the right-clicked row.
+    BulkRowMenu(BulkRowMenu),
     Variables,
     TabMenu(TabId),
     CollectionsMenu,
@@ -78,6 +80,7 @@ impl OverlayKind {
             | Self::HistoryMenu(_)
             | Self::WelcomeMenu(_)
             | Self::MovePicker(_)
+            | Self::BulkRowMenu(_)
             | Self::Variables
             | Self::TabMenu(_)
             | Self::CollectionsMenu
@@ -304,10 +307,18 @@ impl OverlayHost {
         })
     }
 
-    /// The open move picker's target.
-    pub fn move_picker(&self) -> Option<&MoveTarget> {
+    /// The open move picker's state.
+    pub fn move_picker(&self) -> Option<&MovePickerState> {
         self.entries.iter().find_map(|entry| match &entry.kind {
-            OverlayKind::MovePicker(target) => Some(target),
+            OverlayKind::MovePicker(state) => Some(state),
+            _ => None,
+        })
+    }
+
+    /// The open bulk row menu snapshot.
+    pub fn bulk_row_menu(&self) -> Option<&BulkRowMenu> {
+        self.entries.iter().find_map(|entry| match &entry.kind {
+            OverlayKind::BulkRowMenu(menu) => Some(menu),
             _ => None,
         })
     }

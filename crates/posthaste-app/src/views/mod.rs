@@ -916,7 +916,17 @@ impl AppShell {
     }
 
     pub(crate) fn close_row_menu(&mut self, cx: &mut Context<Self>) {
-        self.with_state(cx, |state, cx, widgets| state.close_row_menu(cx, widgets));
+        self.with_state(cx, |_state, cx, widgets| {
+            if widgets.overlays.close_where(|kind| {
+                matches!(
+                    kind,
+                    crate::overlay::OverlayKind::RowMenu(_)
+                        | crate::overlay::OverlayKind::BulkRowMenu(_)
+                )
+            }) {
+                cx.notify();
+            }
+        });
     }
 
     pub(crate) fn open_blank_menu(
@@ -1027,6 +1037,54 @@ impl AppShell {
     ) -> bool {
         self.with_state(cx, |state, cx, widgets| {
             state.confirm_move(destination, cx, widgets)
+        })
+    }
+
+    pub(crate) fn open_bulk_move_picker(
+        &mut self,
+        anchor: crate::workspace::MoveTarget,
+        targets: Vec<crate::workspace::MoveTarget>,
+        selected_count: usize,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.with_state(cx, |state, cx, widgets| {
+            state.open_bulk_move_picker(anchor, targets, selected_count, cx, widgets)
+        })
+    }
+
+    pub(crate) fn click_sidebar_target(
+        &mut self,
+        target: crate::workspace::MoveTarget,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        // A row click is outside any open menu, so it dismisses the anchored
+        // overlays before the click itself runs. The row stops propagation, so
+        // the shell's own close pass does not see the event.
+        self.close_anchored_overlays(cx);
+        self.with_state(cx, |state, cx, widgets| {
+            state.click_sidebar_target(target, modifiers, cx, widgets)
+        });
+    }
+
+    pub(crate) fn right_click_sidebar_target(
+        &mut self,
+        target: crate::workspace::RowMenuTarget,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.with_state(cx, |state, cx, widgets| {
+            state.right_click_sidebar_target(target, cx, widgets)
+        })
+    }
+
+    pub(crate) fn request_bulk_delete(
+        &mut self,
+        anchor: crate::workspace::MoveTarget,
+        targets: Vec<crate::workspace::MoveTarget>,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        self.with_state(cx, |state, cx, widgets| {
+            state.request_bulk_delete(anchor, targets, cx, widgets)
         })
     }
 
@@ -1573,24 +1631,38 @@ impl Render for AppShell {
             // their own Escape behavior.
             .on_key_down(cx.listener(
                 |shell: &mut AppShell, event: &gpui::KeyDownEvent, window, cx| {
-                    let (tab_drag, sidebar_drag) = {
-                        let app = shell.state.read(cx);
-                        (app.tab_drag().is_some(), app.sidebar_drag().is_some())
-                    };
-                    if event.keystroke.key != "escape" || (!tab_drag && !sidebar_drag) {
+                    if event.keystroke.key != "escape" {
                         return;
                     }
-                    cx.stop_propagation();
-                    cx.stop_active_drag(window);
-                    let state = shell.state.clone();
-                    state.update(cx, |state, cx| {
-                        if tab_drag {
-                            state.cancel_tab_drag(cx);
-                        }
-                        if sidebar_drag {
-                            state.cancel_sidebar_drag(cx);
-                        }
-                    });
+                    let (tab_drag, sidebar_drag, can_clear_selection) = {
+                        let app = shell.state.read(cx);
+                        (
+                            app.tab_drag().is_some(),
+                            app.sidebar_drag().is_some(),
+                            app.workspace().rename_target.is_none()
+                                && !app.sidebar_selection().is_empty(),
+                        )
+                    };
+                    if tab_drag || sidebar_drag {
+                        cx.stop_propagation();
+                        cx.stop_active_drag(window);
+                        let state = shell.state.clone();
+                        state.update(cx, |state, cx| {
+                            if tab_drag {
+                                state.cancel_tab_drag(cx);
+                            }
+                            if sidebar_drag {
+                                state.cancel_sidebar_drag(cx);
+                            }
+                        });
+                        return;
+                    }
+                    let no_overlay = shell.widgets.overlays().is_empty();
+                    if no_overlay && can_clear_selection && !shell.widgets.settings_open() {
+                        cx.stop_propagation();
+                        let state = shell.state.clone();
+                        state.update(cx, |state, cx| state.clear_sidebar_selection(cx));
+                    }
                 },
             ));
         // The caption row is the strip's row: where the shell draws its own
@@ -12877,17 +12949,14 @@ mod tests {
         cx.run_until_parked();
         redraw(cx);
 
-        let drag = SidebarDrag {
-            collection: "Demo".to_owned(),
-            target: MoveTarget::Folder {
-                slug: "Demo".to_owned(),
-                id: FolderId::new(),
-            },
-        };
+        let drag = SidebarDrag::single(MoveTarget::Folder {
+            slug: "Demo".to_owned(),
+            id: FolderId::new(),
+        });
         let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(600.)));
         cx.update(|_, app| {
             state.update(app, |state, cx| {
-                state.begin_sidebar_drag(cx);
+                state.begin_sidebar_drag(&drag, cx);
                 state.mark_sidebar_drag_live();
                 state.observe_sidebar_drag(&drag, bounds, point(px(10.), px(10.)), cx);
                 assert!(state.sidebar_drag().is_some());
@@ -12927,17 +12996,14 @@ mod tests {
         let state = shell_state(&view, cx);
         redraw(cx);
 
-        let drag = SidebarDrag {
-            collection: "Demo".to_owned(),
-            target: MoveTarget::Folder {
-                slug: "Demo".to_owned(),
-                id: FolderId::new(),
-            },
-        };
+        let drag = SidebarDrag::single(MoveTarget::Folder {
+            slug: "Demo".to_owned(),
+            id: FolderId::new(),
+        });
         let bounds = gpui::Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(600.)));
         cx.update(|_, app| {
             state.update(app, |state, cx| {
-                state.begin_sidebar_drag(cx);
+                state.begin_sidebar_drag(&drag, cx);
                 state.mark_sidebar_drag_live();
                 state.observe_sidebar_drag(&drag, bounds, point(px(10.), px(10.)), cx);
                 assert!(

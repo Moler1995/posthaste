@@ -654,6 +654,17 @@ message_table! {
     DeleteNamed => "Delete \"{}\"?" / "删除“{}”？",
     DeleteWithOne => "Delete \"{}\" and its {}?" / "删除“{}”及其 {}？",
     DeleteWithTwo => "Delete \"{}\" and its {} and {}?" / "删除“{}”及其 {}和{}？",
+    // Bulk selection, its menu, confirmations, and result summaries.
+    BulkSelectionCount => "{} selected · Esc clears" / "已选 {} 项 · Esc 清除",
+    BulkMoveItems => "Move {}…" / "移动 {}…",
+    BulkDeleteItems => "Delete {}…" / "删除 {}…",
+    BulkDeleteConfirm => "Delete {}?" / "删除 {}？",
+    BulkDeleteCollections => "This affects {}." / "涉及 {}。",
+    BulkMoveDone => "Moved {}." / "已移动 {}。",
+    BulkMovePartial => "Moved {}; {} failed." / "已移动 {}；{} 项失败。",
+    BulkDeleteDone => "Deleted {}." / "已删除 {}。",
+    BulkDeletePartial => "Deleted {}; {} failed." / "已删除 {}；{} 项失败。",
+    BulkDragGhost => "{} selected" / "已选 {} 项",
     StorageIssueLine => "{}: {}" / "{}：{}",
 
     // Save failures. A failed save is one sentence, and the count of documents

@@ -64,10 +64,221 @@ pub enum RenameTarget {
 /// Which item an inline delete confirmation refers to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteTarget {
-    Collection { slug: String },
-    Folder { slug: String, id: FolderId },
-    Request { slug: String, id: RequestId },
-    Environment { slug: String },
+    Collection {
+        slug: String,
+    },
+    Folder {
+        slug: String,
+        id: FolderId,
+    },
+    Request {
+        slug: String,
+        id: RequestId,
+    },
+    Environment {
+        slug: String,
+    },
+    /// A confirmed multi-row deletion, anchored to the right-clicked row.
+    Selection {
+        anchor: MoveTarget,
+        plan: BulkDeletePlan,
+    },
+}
+
+/// The normalized scope of a bulk deletion, captured when the bulk menu's
+/// Delete entry is chosen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BulkDeletePlan {
+    /// Normalized operation targets, in visible row order.
+    pub targets: Vec<MoveTarget>,
+    pub folder_count: usize,
+    pub request_count: usize,
+    pub collections: usize,
+    pub request_ids: Vec<RequestId>,
+    pub open_tabs: usize,
+}
+
+/// State of the open destination picker. A single move wraps its one target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovePickerState {
+    pub anchor: MoveTarget,
+    pub targets: Vec<MoveTarget>,
+    pub selected_count: usize,
+    pub bulk: bool,
+}
+
+/// Snapshot of the bulk row menu, anchored to the right-clicked row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkRowMenu {
+    pub anchor: MoveTarget,
+    pub targets: Vec<MoveTarget>,
+    pub selected_count: usize,
+}
+
+/// The sidebar's session-only multi-item selection.
+#[derive(Debug, Clone, Default)]
+pub struct SidebarSelection {
+    members: HashSet<MoveTarget>,
+    anchor: Option<MoveTarget>,
+    lead: Option<MoveTarget>,
+}
+
+impl SidebarSelection {
+    pub fn contains(&self, target: &MoveTarget) -> bool {
+        self.members.contains(target)
+    }
+
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    pub fn members(&self) -> &HashSet<MoveTarget> {
+        &self.members
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn anchor(&self) -> Option<&MoveTarget> {
+        self.anchor.as_ref()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn lead(&self) -> Option<&MoveTarget> {
+        self.lead.as_ref()
+    }
+
+    pub fn clear(&mut self) {
+        self.members.clear();
+        self.anchor = None;
+        self.lead = None;
+    }
+
+    /// Ctrl+click toggles membership; the clicked row becomes anchor and lead.
+    pub fn toggle(&mut self, target: MoveTarget) {
+        if !self.members.remove(&target) {
+            self.members.insert(target.clone());
+        }
+        self.anchor = Some(target.clone());
+        self.lead = Some(target);
+    }
+
+    /// Replaces the set with one row, which becomes anchor and lead.
+    pub fn replace(&mut self, target: MoveTarget) {
+        self.members.clear();
+        self.members.insert(target.clone());
+        self.anchor = Some(target.clone());
+        self.lead = Some(target);
+    }
+
+    /// Shift+click: replace with the inclusive visible range.
+    pub fn replace_range(
+        &mut self,
+        target: MoveTarget,
+        visible: &[MoveTarget],
+        fallback_anchor: Option<&MoveTarget>,
+    ) {
+        match self.range_boundaries(&target, visible, fallback_anchor) {
+            Some((anchor, clicked, stored_anchor)) => {
+                let (start, end) = if anchor <= clicked {
+                    (anchor, clicked)
+                } else {
+                    (clicked, anchor)
+                };
+                self.members.clear();
+                self.members.extend(visible[start..=end].iter().cloned());
+                if let Some(anchor) = stored_anchor {
+                    self.anchor = Some(anchor);
+                }
+                self.lead = Some(target);
+            }
+            None => self.replace(target),
+        }
+    }
+
+    /// Ctrl+Shift+click: add the inclusive visible range to the set.
+    pub fn union_range(
+        &mut self,
+        target: MoveTarget,
+        visible: &[MoveTarget],
+        fallback_anchor: Option<&MoveTarget>,
+    ) {
+        match self.range_boundaries(&target, visible, fallback_anchor) {
+            Some((anchor, clicked, stored_anchor)) => {
+                let (start, end) = if anchor <= clicked {
+                    (anchor, clicked)
+                } else {
+                    (clicked, anchor)
+                };
+                self.members.extend(visible[start..=end].iter().cloned());
+                if let Some(anchor) = stored_anchor {
+                    self.anchor = Some(anchor);
+                }
+                self.lead = Some(target);
+            }
+            None => {
+                self.members.insert(target.clone());
+                self.anchor = Some(target.clone());
+                self.lead = Some(target);
+            }
+        }
+    }
+
+    /// The visible indices for a range gesture, or `None` when the anchor is
+    /// hidden and the gesture falls back to the clicked row alone.
+    fn range_boundaries(
+        &self,
+        target: &MoveTarget,
+        visible: &[MoveTarget],
+        fallback_anchor: Option<&MoveTarget>,
+    ) -> Option<(usize, usize, Option<MoveTarget>)> {
+        let clicked = visible.iter().position(|row| row == target);
+        let anchor = match &self.anchor {
+            Some(anchor) => visible
+                .iter()
+                .position(|row| row == anchor)
+                .map(|index| (index, None)),
+            None => fallback_anchor.and_then(|fallback| {
+                visible
+                    .iter()
+                    .position(|row| row == fallback)
+                    .map(|index| (index, Some(fallback.clone())))
+            }),
+        };
+        match (anchor, clicked) {
+            (Some((anchor, stored)), Some(clicked)) => Some((anchor, clicked, stored)),
+            _ => None,
+        }
+    }
+
+    /// Drops members that are no longer visible. The anchor is kept even when
+    /// hidden so the range grammar has its documented fallback.
+    pub fn retain_visible(&mut self, visible: &HashSet<MoveTarget>) {
+        self.members.retain(|member| visible.contains(member));
+        if self
+            .lead
+            .as_ref()
+            .is_some_and(|lead| !visible.contains(lead))
+        {
+            self.lead = None;
+        }
+    }
+
+    /// Replaces `from` with `to` in the members and any anchor or lead that
+    /// named it, used when a successful cross-collection move changes a key.
+    pub fn remap(&mut self, from: &MoveTarget, to: MoveTarget) {
+        if self.members.remove(from) {
+            self.members.insert(to.clone());
+        }
+        if self.anchor.as_ref() == Some(from) {
+            self.anchor = Some(to.clone());
+        }
+        if self.lead.as_ref() == Some(from) {
+            self.lead = Some(to);
+        }
+    }
 }
 
 /// Which row's `⋮` action menu is open.
@@ -80,7 +291,7 @@ pub enum RowMenuTarget {
 }
 
 /// The item whose move destination is being chosen.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MoveTarget {
     Request { slug: String, id: RequestId },
     Folder { slug: String, id: FolderId },
@@ -5904,5 +6115,117 @@ mod import_export_tests {
             loaded.environment.vars.get("base_url").map(String::as_str)
                 == Some("https://api.example.com")
         }));
+    }
+
+    fn request_target(slug: &str, id: RequestId) -> MoveTarget {
+        MoveTarget::Request {
+            slug: slug.to_owned(),
+            id,
+        }
+    }
+
+    fn folder_target(slug: &str, id: FolderId) -> MoveTarget {
+        MoveTarget::Folder {
+            slug: slug.to_owned(),
+            id,
+        }
+    }
+
+    #[test]
+    fn sidebar_selection_toggle_and_replace_update_anchor_and_lead() {
+        let mut selection = SidebarSelection::default();
+        let first = request_target("demo", RequestId::new());
+        let second = folder_target("demo", FolderId::new());
+
+        selection.toggle(first.clone());
+        assert!(selection.contains(&first));
+        assert_eq!(selection.anchor(), Some(&first));
+        assert_eq!(selection.lead(), Some(&first));
+
+        selection.toggle(second.clone());
+        assert_eq!(selection.len(), 2);
+        assert_eq!(selection.anchor(), Some(&second));
+        assert_eq!(selection.lead(), Some(&second));
+
+        selection.toggle(first.clone());
+        assert!(!selection.contains(&first));
+        assert_eq!(selection.len(), 1);
+
+        selection.replace(second.clone());
+        assert_eq!(selection.len(), 1);
+        assert_eq!(selection.anchor(), Some(&second));
+        assert_eq!(selection.lead(), Some(&second));
+
+        selection.clear();
+        assert!(selection.is_empty());
+        assert_eq!(selection.anchor(), None);
+        assert_eq!(selection.lead(), None);
+    }
+
+    #[test]
+    fn sidebar_selection_ranges_follow_visible_order_and_fall_back() {
+        let a = request_target("demo", RequestId::new());
+        let b = folder_target("demo", FolderId::new());
+        let c = request_target("demo", RequestId::new());
+        let d = request_target("demo", RequestId::new());
+        let visible = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+
+        let mut selection = SidebarSelection::default();
+        selection.replace(a.clone());
+        selection.replace_range(c.clone(), &visible, None);
+        assert_eq!(selection.len(), 3);
+        assert!(selection.contains(&a));
+        assert!(selection.contains(&b));
+        assert!(selection.contains(&c));
+        assert!(!selection.contains(&d));
+        assert_eq!(selection.anchor(), Some(&a));
+        assert_eq!(selection.lead(), Some(&c));
+
+        // Ctrl+Shift adds a range without dropping members outside it.
+        selection.union_range(d.clone(), &visible, None);
+        assert_eq!(selection.len(), 4);
+        assert_eq!(selection.anchor(), Some(&a));
+        assert_eq!(selection.lead(), Some(&d));
+
+        // A hidden anchor falls back to selecting only the clicked row.
+        selection.replace(a.clone());
+        let visible_without_a = vec![b.clone(), c.clone()];
+        selection.replace_range(c.clone(), &visible_without_a, None);
+        assert_eq!(selection.len(), 1);
+        assert!(selection.contains(&c));
+        assert_eq!(selection.anchor(), Some(&c));
+
+        // With no anchor, the open-request fallback anchors the range.
+        let mut fallback = SidebarSelection::default();
+        fallback.replace_range(c.clone(), &visible, Some(&a));
+        assert_eq!(fallback.len(), 3);
+        assert_eq!(fallback.anchor(), Some(&a));
+        assert_eq!(fallback.lead(), Some(&c));
+    }
+
+    #[test]
+    fn sidebar_selection_prunes_hidden_rows_and_remaps_moved_keys() {
+        let mut selection = SidebarSelection::default();
+        let a = request_target("demo", RequestId::new());
+        let b = request_target("demo", RequestId::new());
+        selection.replace(a.clone());
+        selection.toggle(b.clone());
+        let visible: HashSet<MoveTarget> = HashSet::from([a.clone()]);
+        selection.retain_visible(&visible);
+        assert!(selection.contains(&a));
+        assert!(!selection.contains(&b));
+        assert_eq!(selection.len(), 1);
+
+        let MoveTarget::Request { id, .. } = &a else {
+            unreachable!();
+        };
+        let moved = request_target("archive", *id);
+        selection.clear();
+        selection.replace(a.clone());
+        selection.remap(&a, moved.clone());
+        assert!(!selection.contains(&a));
+        assert!(selection.contains(&moved));
+        assert_eq!(selection.anchor(), Some(&moved));
+        assert_eq!(selection.lead(), Some(&moved));
     }
 }
