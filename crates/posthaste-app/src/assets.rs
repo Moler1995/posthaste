@@ -71,6 +71,8 @@ pub(crate) const HELP: &str = "icons/help.svg";
 pub(crate) const PENCIL: &str = "icons/pencil.svg";
 /// Counter-clockwise arrow, for the request head's restore action.
 pub(crate) const UNDO: &str = "icons/undo.svg";
+/// Check mark, for bulk-selected sidebar rows.
+pub(crate) const CHECK: &str = "icons/check.svg";
 
 /// Every embedded asset, keyed by the path views pass to gpui.
 const ASSETS: &[(&str, &[u8])] = &[
@@ -169,6 +171,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "icons/undo.svg",
         include_bytes!("../../../resources/icons/undo.svg"),
+    ),
+    (
+        "icons/check.svg",
+        include_bytes!("../../../resources/icons/check.svg"),
     ),
 ];
 

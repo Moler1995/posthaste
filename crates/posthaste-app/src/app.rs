@@ -82,8 +82,9 @@ use crate::views::variable_capture::{
 };
 use crate::views::websocket_panel::WebSocketPanel;
 use crate::workspace::{
-    DeleteTarget, ImportOutcome, ImportSkip, MoveDestination, MoveTarget, RenameTarget,
-    RowMenuTarget, SaveStatus, VariableTarget, WorkspaceState,
+    BulkDeletePlan, BulkRowMenu, DeleteTarget, ImportOutcome, ImportSkip, MoveDestination,
+    MovePickerState, MoveTarget, RenameTarget, RowMenuTarget, SaveStatus, SidebarSelection,
+    VariableTarget, WorkspaceState,
 };
 use crate::ws_session::{WsCounts, WsEnd, WsPhase, WsRows, WsSessionState};
 
@@ -686,14 +687,54 @@ pub(crate) struct TabDragState {
     pub(crate) before: Option<TabId>,
 }
 
+/// Counts from one bulk move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MoveOutcome {
+    pub(crate) moved: usize,
+    pub(crate) failed: usize,
+}
+
+/// Changes a target's collection slug while keeping its identifier.
+fn remap_target_slug(target: &MoveTarget, slug: &str) -> MoveTarget {
+    match target {
+        MoveTarget::Request { id, .. } => MoveTarget::Request {
+            slug: slug.to_owned(),
+            id: *id,
+        },
+        MoveTarget::Folder { id, .. } => MoveTarget::Folder {
+            slug: slug.to_owned(),
+            id: *id,
+        },
+    }
+}
+
 /// The payload carried while a sidebar request or folder is dragged. The
 /// collection is named separately from the target's slug so the pair can be
 /// checked for agreement at the drop, and the target is the same value the
 /// **Move to…** picker uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SidebarDrag {
-    pub(crate) collection: String,
-    pub(crate) target: MoveTarget,
+    /// Normalized targets the drag carries.
+    pub(crate) targets: Vec<MoveTarget>,
+    /// The pressed row, which must belong to `targets` and still resolve.
+    pub(crate) lead: MoveTarget,
+    /// Raw selected row count, for the ghost and summary.
+    pub(crate) selected_count: usize,
+    /// Whether the pressed row was outside the selection, so starting the drag
+    /// replaces the selection with that row.
+    pub(crate) replace_selection: bool,
+}
+
+impl SidebarDrag {
+    #[cfg(test)]
+    pub(crate) fn single(target: MoveTarget) -> Self {
+        Self {
+            targets: vec![target.clone()],
+            lead: target,
+            selected_count: 1,
+            replace_selection: false,
+        }
+    }
 }
 
 /// The transient state of a sidebar drag: which flat tree row is under the
@@ -2593,6 +2634,9 @@ pub struct AppState {
     /// Folders whose descendants are shown in the sidebar tree. Folder ids are
     /// unique across collections, so one session-only set serves every tree.
     expanded_folders: HashSet<FolderId>,
+    /// The multi-item selection in the Collections tree. Session-only and
+    /// window-level; never persisted.
+    sidebar_selection: SidebarSelection,
     /// Bumped on every expansion mutation, so the navigation key compares one
     /// integer instead of walking and hashing both sets.
     expansion_epoch: u64,
@@ -3040,6 +3084,7 @@ impl AppState {
             expanded_collections: HashSet::new(),
             // Folders start collapsed, like collections.
             expanded_folders: HashSet::new(),
+            sidebar_selection: SidebarSelection::default(),
             expansion_epoch: 0,
             reveal: None,
             // History lives at the bottom of the sidebar and starts collapsed
@@ -4174,6 +4219,7 @@ impl AppState {
             );
             return;
         }
+        self.sidebar_selection.clear();
         for index in 0..self.tabs.len() {
             self.cancel_tab(index, cx);
         }
@@ -4646,6 +4692,7 @@ impl AppState {
     fn adopt_reloaded_structure(&mut self, cx: &mut Context<Self>) {
         self.drop_missing_selection(cx);
         self.clear_missing_structure_targets();
+        self.prune_sidebar_selection();
         cx.notify();
     }
 
@@ -4669,6 +4716,12 @@ impl AppState {
                 DeleteTarget::Folder { slug, id } => self.workspace.folder(slug, *id).is_none(),
                 DeleteTarget::Request { id, .. } => self.workspace.find_request(*id).is_none(),
                 DeleteTarget::Environment { .. } => false,
+                DeleteTarget::Selection { anchor, .. } => match anchor {
+                    MoveTarget::Request { slug, id } => {
+                        self.workspace.request_entry(slug, *id).is_none()
+                    }
+                    MoveTarget::Folder { slug, id } => self.workspace.folder(slug, *id).is_none(),
+                },
             };
             if missing {
                 self.workspace.delete_target = None;
@@ -4984,10 +5037,250 @@ impl AppState {
         // row starts no drag, so a filter change ends the drag's transient
         // state and timers.
         self.reset_sidebar_drag();
+        let changed = self.sidebar_filter_lower != text.trim().to_lowercase();
         self.sidebar_filter_lower = text.trim().to_lowercase();
         self.sidebar_filter = text;
         self.reveal = None;
+        if changed {
+            self.sidebar_selection.clear();
+        }
         cx.notify();
+    }
+
+    /// Read access to the sidebar's bulk selection for painting.
+    pub(crate) fn sidebar_selection(&self) -> &SidebarSelection {
+        &self.sidebar_selection
+    }
+
+    /// Every selectable row currently visible in the Collections tree, in
+    /// paint order. Collection headers and empty-state rows are skipped.
+    fn visible_sidebar_targets(&self) -> Vec<MoveTarget> {
+        let filter = self.sidebar_filter_lower.as_str();
+        let show_collections =
+            crate::views::sidebar::section_expanded(self.collections_collapsed, filter);
+        if !show_collections {
+            return Vec::new();
+        }
+        let show_history = crate::views::sidebar::section_expanded(self.history_collapsed, filter);
+        let navigation = self.navigation(show_collections, show_history);
+        navigation
+            .rows()
+            .items
+            .iter()
+            .filter_map(Self::sidebar_item_target)
+            .collect()
+    }
+
+    fn sidebar_item_target(item: &crate::views::navigation::SidebarItem) -> Option<MoveTarget> {
+        match item {
+            crate::views::navigation::SidebarItem::Folder { slug, folder } => {
+                Some(MoveTarget::Folder {
+                    slug: slug.clone(),
+                    id: folder.id,
+                })
+            }
+            crate::views::navigation::SidebarItem::Request { slug, request } => {
+                Some(MoveTarget::Request {
+                    slug: slug.clone(),
+                    id: request.id,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Drops bulk members whose rows are no longer visible. The anchor is
+    /// kept so Shift+click has its hidden-anchor fallback.
+    pub(crate) fn prune_sidebar_selection(&mut self) {
+        if self.sidebar_selection.is_empty() {
+            return;
+        }
+        let visible: HashSet<MoveTarget> = self.visible_sidebar_targets().into_iter().collect();
+        self.sidebar_selection.retain_visible(&visible);
+    }
+
+    /// Filters `members` to visible row order and removes any target covered
+    /// by a selected folder's subtree.
+    fn normalize_targets(&self, members: impl IntoIterator<Item = MoveTarget>) -> Vec<MoveTarget> {
+        let visible = self.visible_sidebar_targets();
+        self.normalize_targets_in_order(members, &visible)
+    }
+
+    fn normalize_targets_in_order(
+        &self,
+        members: impl IntoIterator<Item = MoveTarget>,
+        visible: &[MoveTarget],
+    ) -> Vec<MoveTarget> {
+        let members: HashSet<MoveTarget> = members.into_iter().collect();
+        let selected_folders: Vec<(String, FolderId, HashSet<FolderId>)> = members
+            .iter()
+            .filter_map(|target| match target {
+                MoveTarget::Folder { slug, id } => self.workspace.collection(slug).map(|entry| {
+                    (
+                        slug.clone(),
+                        *id,
+                        entry.folder_subtree_ids(*id).into_iter().collect(),
+                    )
+                }),
+                MoveTarget::Request { .. } => None,
+            })
+            .collect();
+        let covered = |target: &MoveTarget| match target {
+            MoveTarget::Folder { slug, id } => {
+                selected_folders
+                    .iter()
+                    .any(|(folder_slug, folder_id, subtree)| {
+                        folder_slug == slug && folder_id != id && subtree.contains(id)
+                    })
+            }
+            MoveTarget::Request { slug, id } => self
+                .workspace
+                .request_entry(slug, *id)
+                .and_then(|request| request.folder_id())
+                .is_some_and(|folder_id| {
+                    selected_folders.iter().any(|(folder_slug, _, subtree)| {
+                        folder_slug == slug && subtree.contains(&folder_id)
+                    })
+                }),
+        };
+        visible
+            .iter()
+            .filter(|target| members.contains(*target) && !covered(target))
+            .cloned()
+            .collect()
+    }
+
+    /// The normalized operation set for the current bulk selection.
+    pub(crate) fn normalize_sidebar_targets(&self) -> Vec<MoveTarget> {
+        self.normalize_targets(self.sidebar_selection.members().iter().cloned())
+    }
+
+    /// The normalized operation set in the caller's visible row order, for a
+    /// drag payload built while the sidebar already holds its tree rows.
+    pub(crate) fn normalize_selection_in_order(&self, visible: &[MoveTarget]) -> Vec<MoveTarget> {
+        self.normalize_targets_in_order(self.sidebar_selection.members().iter().cloned(), visible)
+    }
+
+    /// The open request's visible target, used as the Shift range anchor when
+    /// no explicit anchor exists.
+    fn selection_fallback_anchor(&self, visible: &[MoveTarget]) -> Option<MoveTarget> {
+        let opened = self.opened_request()?;
+        visible.iter().find_map(|target| match target {
+            MoveTarget::Request { id, .. } if *id == opened => Some(target.clone()),
+            _ => None,
+        })
+    }
+
+    /// One click on a saved request or folder row with its modifiers.
+    pub fn click_sidebar_target(
+        &mut self,
+        target: MoveTarget,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) {
+        let shift = modifiers.shift;
+        let secondary = modifiers.secondary();
+        if shift {
+            let visible = self.visible_sidebar_targets();
+            let fallback = self.selection_fallback_anchor(&visible);
+            if secondary {
+                self.sidebar_selection
+                    .union_range(target, &visible, fallback.as_ref());
+            } else {
+                self.sidebar_selection
+                    .replace_range(target, &visible, fallback.as_ref());
+            }
+            cx.notify();
+            return;
+        }
+        if secondary {
+            self.sidebar_selection.toggle(target);
+            cx.notify();
+            return;
+        }
+        match target {
+            MoveTarget::Request { id, .. } => {
+                self.sidebar_selection.replace(target);
+                self.open_saved_request(id, cx, widgets);
+            }
+            MoveTarget::Folder { id, .. } => {
+                self.toggle_folder_expanded(id, cx, widgets);
+            }
+        }
+    }
+
+    /// Right-click dispatch: a row inside a multi-row selection opens the bulk
+    /// menu, a row outside replaces the selection, and a collection clears it.
+    pub fn right_click_sidebar_target(
+        &mut self,
+        target: RowMenuTarget,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
+        match &target {
+            RowMenuTarget::Request { slug, id } => {
+                let move_target = MoveTarget::Request {
+                    slug: slug.clone(),
+                    id: *id,
+                };
+                if self.sidebar_selection.contains(&move_target)
+                    && self.sidebar_selection.len() >= 2
+                {
+                    return self.open_bulk_row_menu(move_target, cx, widgets);
+                }
+                if !self.sidebar_selection.contains(&move_target) {
+                    self.sidebar_selection.replace(move_target);
+                }
+                self.open_row_menu(target, cx, widgets)
+            }
+            RowMenuTarget::Folder { slug, id } => {
+                let move_target = MoveTarget::Folder {
+                    slug: slug.clone(),
+                    id: *id,
+                };
+                if self.sidebar_selection.contains(&move_target)
+                    && self.sidebar_selection.len() >= 2
+                {
+                    return self.open_bulk_row_menu(move_target, cx, widgets);
+                }
+                if !self.sidebar_selection.contains(&move_target) {
+                    self.sidebar_selection.replace(move_target);
+                }
+                self.open_row_menu(target, cx, widgets)
+            }
+            RowMenuTarget::Collection { .. } | RowMenuTarget::Environment { .. } => {
+                self.open_row_menu(target, cx, widgets)
+            }
+        }
+    }
+
+    fn open_bulk_row_menu(
+        &mut self,
+        anchor: MoveTarget,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
+        let menu = BulkRowMenu {
+            anchor,
+            targets: self.normalize_sidebar_targets(),
+            selected_count: self.sidebar_selection.len(),
+        };
+        widgets.open_overlay(self, OverlayKind::BulkRowMenu(menu), cx);
+        let focus = widgets
+            .row_menu_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        cx.notify();
+        focus
+    }
+
+    /// Clears the bulk selection and repaints.
+    pub fn clear_sidebar_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.sidebar_selection.is_empty() {
+            self.sidebar_selection.clear();
+            cx.notify();
+        }
     }
 
     /// The current sidebar filter, exactly as typed.
@@ -5148,6 +5441,7 @@ impl AppState {
             self.expanded_collections.insert(slug);
         }
         self.touch_expansion();
+        self.prune_sidebar_selection();
         cx.notify();
     }
 
@@ -5191,6 +5485,7 @@ impl AppState {
             self.expanded_folders.insert(id);
         }
         self.touch_expansion();
+        self.prune_sidebar_selection();
         cx.notify();
     }
 
@@ -5224,10 +5519,49 @@ impl AppState {
         cx: &mut Context<Self>,
         widgets: &mut ShellWidgets,
     ) -> FocusHandle {
+        self.open_move_picker_state(
+            MovePickerState {
+                anchor: target.clone(),
+                targets: vec![target],
+                selected_count: 1,
+                bulk: false,
+            },
+            cx,
+            widgets,
+        )
+    }
+
+    /// Opens the destination picker for a bulk selection's normalized targets.
+    pub fn open_bulk_move_picker(
+        &mut self,
+        anchor: MoveTarget,
+        targets: Vec<MoveTarget>,
+        selected_count: usize,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
+        self.open_move_picker_state(
+            MovePickerState {
+                anchor,
+                targets,
+                selected_count,
+                bulk: true,
+            },
+            cx,
+            widgets,
+        )
+    }
+
+    fn open_move_picker_state(
+        &mut self,
+        state: MovePickerState,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
         self.flush_edits(cx);
         // The picker captures input, so opening it dismisses the row menu and
         // every other capturing overlay.
-        widgets.open_overlay(self, OverlayKind::MovePicker(target), cx);
+        widgets.open_overlay(self, OverlayKind::MovePicker(state), cx);
         let focus = widgets
             .move_picker_focus
             .get_or_insert_with(|| cx.focus_handle())
@@ -5259,7 +5593,7 @@ impl AppState {
         cx: &mut Context<Self>,
         widgets: &mut ShellWidgets,
     ) -> bool {
-        let Some(target) = widgets.overlays.move_picker().cloned() else {
+        let Some(state) = widgets.overlays.move_picker().cloned() else {
             return false;
         };
         let close_picker = |widgets: &mut ShellWidgets| {
@@ -5267,21 +5601,179 @@ impl AppState {
                 .overlays
                 .close_where(|kind| matches!(kind, OverlayKind::MovePicker(_)));
         };
-        let Some(current_parent) = self.move_target_parent(&target) else {
-            close_picker(widgets);
-            cx.notify();
-            return false;
-        };
-        if target.slug() == destination.slug && current_parent == destination.folder {
+        if !state.bulk {
+            let Some(target) = state.targets.first().cloned() else {
+                close_picker(widgets);
+                cx.notify();
+                return false;
+            };
+            let Some(current_parent) = self.move_target_parent(&target) else {
+                close_picker(widgets);
+                cx.notify();
+                return false;
+            };
+            if target.slug() == destination.slug && current_parent == destination.folder {
+                close_picker(widgets);
+                cx.notify();
+                return false;
+            }
+            let outcome = self.apply_moves(std::slice::from_ref(&target), &destination, false, cx);
+            let moved = outcome.moved > 0;
+            if moved {
+                close_picker(widgets);
+                cx.notify();
+            }
+            return moved;
+        }
+
+        let all_unchanged = !state.targets.is_empty()
+            && state.targets.iter().all(|target| {
+                self.move_target_parent(target).is_some_and(|parent| {
+                    target.slug() == destination.slug && parent == destination.folder
+                })
+            });
+        if all_unchanged {
             close_picker(widgets);
             cx.notify();
             return false;
         }
-        let moved = self.apply_move(&target, &destination, cx);
-        if moved {
-            close_picker(widgets);
+        if !self.selection_move_is_valid(&state.targets, &destination) {
+            return false;
         }
-        moved
+        let outcome = self.apply_moves(&state.targets, &destination, true, cx);
+        close_picker(widgets);
+        cx.notify();
+        outcome.moved > 0
+    }
+
+    /// Whether every target in `targets` may move to `destination`, at least
+    /// one would actually change, and the destination is not a selected folder
+    /// or inside one's subtree.
+    fn selection_move_is_valid(
+        &self,
+        targets: &[MoveTarget],
+        destination: &MoveDestination,
+    ) -> bool {
+        if targets.is_empty() {
+            return false;
+        }
+        if !targets
+            .iter()
+            .all(|target| self.move_is_valid(target, destination))
+        {
+            return false;
+        }
+        for target in targets {
+            if let MoveTarget::Folder { slug, id } = target
+                && destination.slug == *slug
+                && let Some(folder) = destination.folder
+                && let Some(entry) = self.workspace.collection(slug)
+                && entry.folder_subtree_ids(*id).contains(&folder)
+            {
+                return false;
+            }
+        }
+        if targets.len() < 2 {
+            // A single-item drag over its current parent stays a valid target
+            // and the drop is a no-op, matching the picker's existing feel.
+            return true;
+        }
+        targets.iter().any(|target| {
+            self.move_target_parent(target).is_some_and(|parent| {
+                target.slug() != destination.slug || parent != destination.folder
+            })
+        })
+    }
+
+    /// Applies a normalized target list to one destination. Targets already at
+    /// the destination are skipped; each remaining target goes through the
+    /// single-item move, and successful cross-collection moves remap their
+    /// selection keys (and any carried descendants) to the destination slug.
+    fn apply_moves(
+        &mut self,
+        targets: &[MoveTarget],
+        destination: &MoveDestination,
+        report: bool,
+        cx: &mut Context<Self>,
+    ) -> MoveOutcome {
+        let mut carried: HashMap<MoveTarget, Vec<MoveTarget>> = HashMap::new();
+        for target in targets {
+            let MoveTarget::Folder { slug, id } = target else {
+                continue;
+            };
+            let Some(entry) = self.workspace.collection(slug) else {
+                continue;
+            };
+            let subtree: HashSet<FolderId> = entry.folder_subtree_ids(*id).into_iter().collect();
+            let mut keys = Vec::new();
+            for member in self.sidebar_selection.members() {
+                let covered = match member {
+                    MoveTarget::Folder { slug: s, id: mid } => s == slug && subtree.contains(mid),
+                    MoveTarget::Request { slug: s, id: rid } => {
+                        s == slug
+                            && entry
+                                .requests
+                                .iter()
+                                .find(|request| request.id() == *rid)
+                                .and_then(|request| request.folder_id())
+                                .is_some_and(|folder| subtree.contains(&folder))
+                    }
+                };
+                if covered {
+                    keys.push(member.clone());
+                }
+            }
+            carried.insert(target.clone(), keys);
+        }
+
+        let mut outcome = MoveOutcome::default();
+        for target in targets {
+            let current = self.move_target_parent(target);
+            if current.is_some_and(|parent| {
+                target.slug() == destination.slug && parent == destination.folder
+            }) {
+                continue;
+            }
+            let from_slug = target.slug().to_owned();
+            if self.apply_move(target, destination, cx) {
+                outcome.moved += 1;
+                if destination.slug != from_slug {
+                    if let Some(keys) = carried.get(target) {
+                        for key in keys {
+                            let remapped = remap_target_slug(key, &destination.slug);
+                            self.sidebar_selection.remap(key, remapped);
+                        }
+                    }
+                    let remapped = remap_target_slug(target, &destination.slug);
+                    self.sidebar_selection.remap(target, remapped);
+                }
+            } else {
+                outcome.failed += 1;
+            }
+        }
+        self.prune_sidebar_selection();
+        if report && (outcome.moved > 0 || outcome.failed > 0) {
+            let line = if outcome.failed == 0 {
+                i18n::msg(MessageKey::BulkMoveDone, &[&counted::items(outcome.moved)])
+            } else {
+                i18n::msg(
+                    MessageKey::BulkMovePartial,
+                    &[
+                        &counted::items(outcome.moved),
+                        &counted::items(outcome.failed),
+                    ],
+                )
+            };
+            self.set_transfer_notice(
+                TransferNotice {
+                    lines: vec![line],
+                    failed: outcome.failed > 0,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+        outcome
     }
 
     /// Moves `target` to `destination` and applies the bookkeeping shared by
@@ -5409,6 +5901,7 @@ impl AppState {
 
     pub fn toggle_collections_collapsed(&mut self, cx: &mut Context<Self>) {
         self.collections_collapsed = !self.collections_collapsed;
+        self.prune_sidebar_selection();
         cx.notify();
     }
 
@@ -5467,6 +5960,9 @@ impl AppState {
         cx: &mut Context<Self>,
         widgets: &mut ShellWidgets,
     ) -> FocusHandle {
+        if matches!(target, RowMenuTarget::Collection { .. }) {
+            self.sidebar_selection.clear();
+        }
         // A row menu captures input, so it dismisses every other capturing
         // overlay: another row menu, the move picker, a tab menu, or a dialog.
         widgets.open_overlay(self, OverlayKind::RowMenu(target), cx);
@@ -5493,16 +5989,6 @@ impl AppState {
     pub fn close_blank_menu(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
         if widgets.blank_menu_open() {
             widgets.close_blank_menu();
-            cx.notify();
-        }
-    }
-
-    /// Closes an open row menu. Clicks outside the menu use this.
-    pub fn close_row_menu(&mut self, cx: &mut Context<Self>, widgets: &mut ShellWidgets) {
-        if widgets
-            .overlays
-            .close_where(|kind| matches!(kind, OverlayKind::RowMenu(_)))
-        {
             cx.notify();
         }
     }
@@ -7046,7 +7532,10 @@ impl AppState {
     ///
     /// gpui assigns its active drag only after the drag constructor returns, so
     /// a deferred check marks the state live once the drag actually exists.
-    pub(crate) fn begin_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn begin_sidebar_drag(&mut self, drag: &SidebarDrag, cx: &mut Context<Self>) {
+        if drag.replace_selection {
+            self.sidebar_selection.replace(drag.lead.clone());
+        }
         self.stop_sidebar_drag_dwell();
         self.stop_sidebar_drag_scroll();
         self.sidebar_drag = Some(SidebarDragState {
@@ -7149,10 +7638,12 @@ impl AppState {
         let row = sidebar::sidebar_tree_row_at(&rows.items, bounds, scroll_y, pointer);
         let item = row.and_then(|index| rows.items.get(index));
         let destination = item.and_then(sidebar::drop_destination);
-        let valid = drag.collection == drag.target.slug()
-            && destination
-                .as_ref()
-                .is_some_and(|destination| self.move_is_valid(&drag.target, destination));
+        let lead_ok =
+            drag.targets.contains(&drag.lead) && self.move_target_parent(&drag.lead).is_some();
+        let valid = lead_ok
+            && destination.as_ref().is_some_and(|destination| {
+                self.selection_move_is_valid(&drag.targets, destination)
+            });
         let dwell = row.and_then(|index| match item {
             Some(SidebarItem::Folder { slug, folder }) if !folder.expanded => {
                 Some(SidebarDragDwell {
@@ -7244,10 +7735,15 @@ impl AppState {
         let Some(destination) = destination else {
             return false;
         };
-        if !had_drag || drag.collection != drag.target.slug() {
+        if !had_drag
+            || !drag.targets.contains(&drag.lead)
+            || self.move_target_parent(&drag.lead).is_none()
+            || !self.selection_move_is_valid(&drag.targets, &destination)
+        {
             return false;
         }
-        self.apply_move(&drag.target, &destination, cx)
+        let outcome = self.apply_moves(&drag.targets, &destination, drag.selected_count >= 2, cx);
+        outcome.moved > 0
     }
 
     /// The destination under `pointer` in the tree viewport `bounds`, using the
@@ -7511,9 +8007,11 @@ impl AppState {
             self.active_tab_mut().presented_run = None;
             self.shell_mut().select_collection(Some(slug));
             self.schedule_session_write(cx);
+            self.prune_sidebar_selection();
             cx.notify();
         } else {
             self.select_collection(cx, Some(slug), widgets);
+            self.prune_sidebar_selection();
         }
     }
 
@@ -10156,6 +10654,160 @@ impl AppState {
         cx.notify();
     }
 
+    /// Builds the normalized bulk-delete plan and opens its confirmation,
+    /// returning the handle the caller focuses (the cancel control).
+    pub fn request_bulk_delete(
+        &mut self,
+        anchor: MoveTarget,
+        targets: Vec<MoveTarget>,
+        cx: &mut Context<Self>,
+        widgets: &mut ShellWidgets,
+    ) -> FocusHandle {
+        self.flush_edits(cx);
+        widgets.dismiss_row_menu();
+        let plan = self.bulk_delete_plan(&targets);
+        self.workspace.delete_target = Some(DeleteTarget::Selection { anchor, plan });
+        let focus = widgets
+            .bulk_delete_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        cx.notify();
+        focus
+    }
+
+    /// Counts the normalized scope of a bulk deletion.
+    fn bulk_delete_plan(&self, targets: &[MoveTarget]) -> BulkDeletePlan {
+        let mut plan = BulkDeletePlan {
+            targets: targets.to_vec(),
+            ..BulkDeletePlan::default()
+        };
+        let mut collections: HashSet<String> = HashSet::new();
+        let mut request_ids: Vec<RequestId> = Vec::new();
+        for target in targets {
+            match target {
+                MoveTarget::Folder { slug, id } => {
+                    collections.insert(slug.clone());
+                    let Some(entry) = self.workspace.collection(slug) else {
+                        continue;
+                    };
+                    let subtree: HashSet<FolderId> =
+                        entry.folder_subtree_ids(*id).into_iter().collect();
+                    if subtree.is_empty() {
+                        continue;
+                    }
+                    plan.folder_count += subtree.len();
+                    for request in &entry.requests {
+                        if request
+                            .folder_id()
+                            .is_some_and(|folder| subtree.contains(&folder))
+                        {
+                            plan.request_count += 1;
+                            request_ids.push(request.id());
+                        }
+                    }
+                }
+                MoveTarget::Request { slug, id } => {
+                    collections.insert(slug.clone());
+                    if self.workspace.request_entry(slug, *id).is_some() {
+                        plan.request_count += 1;
+                        request_ids.push(*id);
+                    }
+                }
+            }
+        }
+        plan.collections = collections.len();
+        let affected: HashSet<RequestId> = request_ids.iter().copied().collect();
+        plan.open_tabs = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.opened_request()
+                    .is_some_and(|id| affected.contains(&id))
+            })
+            .count();
+        plan.request_ids = request_ids;
+        plan
+    }
+
+    /// Deletes every target in a bulk plan, reporting per-item results.
+    fn confirm_bulk_delete(
+        &mut self,
+        plan: &BulkDeletePlan,
+        cx: &mut Context<Self>,
+    ) -> MoveOutcome {
+        let mut outcome = MoveOutcome::default();
+        for target in plan
+            .targets
+            .iter()
+            .filter(|target| matches!(target, MoveTarget::Folder { .. }))
+        {
+            match target {
+                MoveTarget::Folder { slug, id } => {
+                    if self.workspace.delete_folder(slug, *id) {
+                        outcome.moved += 1;
+                    } else {
+                        outcome.failed += 1;
+                    }
+                }
+                MoveTarget::Request { .. } => {}
+            }
+        }
+        for target in plan
+            .targets
+            .iter()
+            .filter(|target| matches!(target, MoveTarget::Request { .. }))
+        {
+            match target {
+                MoveTarget::Request { slug, id } => {
+                    if self.workspace.delete_request(slug, *id) {
+                        outcome.moved += 1;
+                    } else {
+                        outcome.failed += 1;
+                    }
+                }
+                MoveTarget::Folder { .. } => {}
+            }
+        }
+        self.workspace.delete_target = None;
+        let deleted_ids: HashSet<RequestId> = plan.request_ids.iter().copied().collect();
+        let positions_before = self.request_positions.len();
+        self.request_positions.retain(|id, _| {
+            !deleted_ids.contains(id) || self.workspace.find_request(*id).is_some()
+        });
+        let positions_pruned = self.request_positions.len() != positions_before;
+        self.drop_missing_selection(cx);
+        self.prune_sidebar_selection();
+        self.refresh_variable_catalog(cx);
+        if positions_pruned {
+            self.schedule_session_write(cx);
+        }
+        if outcome.moved > 0 || outcome.failed > 0 {
+            let line = if outcome.failed == 0 {
+                i18n::msg(
+                    MessageKey::BulkDeleteDone,
+                    &[&counted::items(outcome.moved)],
+                )
+            } else {
+                i18n::msg(
+                    MessageKey::BulkDeletePartial,
+                    &[
+                        &counted::items(outcome.moved),
+                        &counted::items(outcome.failed),
+                    ],
+                )
+            };
+            self.set_transfer_notice(
+                TransferNotice {
+                    lines: vec![line],
+                    failed: outcome.failed > 0,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+        outcome
+    }
+
     /// Dismisses the confirmation without deleting anything.
     pub fn cancel_delete(&mut self, cx: &mut Context<Self>) {
         self.workspace.delete_target = None;
@@ -10175,6 +10827,7 @@ impl AppState {
         };
         match target {
             DeleteTarget::Environment { .. } => HashSet::new(),
+            DeleteTarget::Selection { plan, .. } => plan.request_ids.iter().copied().collect(),
             DeleteTarget::Request { id, .. } => HashSet::from([*id]),
             DeleteTarget::Collection { slug } => match self.workspace.collection(slug) {
                 Some(entry) => entry.requests.iter().map(|request| request.id()).collect(),
@@ -10232,8 +10885,24 @@ impl AppState {
         };
         // The requests disappear with the delete, so their ids are read while
         // the workspace still holds them.
+        if let DeleteTarget::Selection { anchor, plan } = &target {
+            let anchor_exists = match anchor {
+                MoveTarget::Request { slug, id } => {
+                    self.workspace.request_entry(slug, *id).is_some()
+                }
+                MoveTarget::Folder { slug, id } => self.workspace.folder(slug, *id).is_some(),
+            };
+            if !anchor_exists {
+                self.workspace.delete_target = None;
+                cx.notify();
+                return false;
+            }
+            let outcome = self.confirm_bulk_delete(plan, cx);
+            return outcome.moved > 0;
+        }
         let removed_requests = self.pending_delete_request_ids();
         let deleted = match target {
+            DeleteTarget::Selection { .. } => false,
             DeleteTarget::Collection { slug } => self.workspace.delete_collection(&slug),
             DeleteTarget::Folder { slug, id } => self.workspace.delete_folder(&slug, id),
             DeleteTarget::Request { slug, id } => self.workspace.delete_request(&slug, id),
@@ -10258,6 +10927,7 @@ impl AppState {
                 .retain(|id, _| !removed_requests.contains(id));
             let positions_pruned = self.request_positions.len() != positions_before;
             self.drop_missing_selection(cx);
+            self.prune_sidebar_selection();
             self.refresh_variable_catalog(cx);
             if positions_pruned {
                 self.schedule_session_write(cx);
@@ -12985,13 +13655,10 @@ mod tests {
         });
         cx.update(|app| state.update(app, |state, _| state.expand_collection(&slug)));
 
-        let drag = SidebarDrag {
-            collection: slug.clone(),
-            target: MoveTarget::Request {
-                slug: slug.clone(),
-                id: request,
-            },
-        };
+        let drag = SidebarDrag::single(MoveTarget::Request {
+            slug: slug.clone(),
+            id: request,
+        });
         let bounds = tree_bounds();
         let (rows, _) = cx.update(|app| state.read(app).sidebar_drag_rows());
         let auth_row = tree_row_of_folder(&rows, auth).expect("auth row");
@@ -13000,7 +13667,7 @@ mod tests {
         // A collapsed, non-empty folder row is the dwell target.
         let observation = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.begin_sidebar_drag(cx);
+                state.begin_sidebar_drag(&drag, cx);
                 state.observe_sidebar_drag(&drag, bounds, tree_row_pointer(bounds, auth_row), cx)
             })
         });
@@ -13074,13 +13741,10 @@ mod tests {
 
         // Dragging a folder over a sibling is valid; over its own descendant
         // the destination is forbidden.
-        let folder_drag = SidebarDrag {
-            collection: slug.clone(),
-            target: MoveTarget::Folder {
-                slug: slug.clone(),
-                id: auth,
-            },
-        };
+        let folder_drag = SidebarDrag::single(MoveTarget::Folder {
+            slug: slug.clone(),
+            id: auth,
+        });
         let other_row = tree_row_of_folder(&rows, other).expect("other row");
         let observation = cx.update(|app| {
             state.update(app, |state, cx| {
@@ -13190,16 +13854,13 @@ mod tests {
         let tokens_row = tree_row_of_folder(&rows, tokens).expect("tokens row");
         let bounds = tree_bounds();
         let pointer = tree_row_pointer(bounds, tokens_row);
-        let drag = SidebarDrag {
-            collection: slug.clone(),
-            target: MoveTarget::Request {
-                slug: slug.clone(),
-                id: request,
-            },
-        };
+        let drag = SidebarDrag::single(MoveTarget::Request {
+            slug: slug.clone(),
+            id: request,
+        });
         let dropped = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.begin_sidebar_drag(cx);
+                state.begin_sidebar_drag(&drag, cx);
                 let observation = state.observe_sidebar_drag(&drag, bounds, pointer, cx);
                 assert_eq!(observation.row, Some(tokens_row));
                 assert!(observation.valid);
@@ -13278,16 +13939,13 @@ mod tests {
         let imported_row = tree_row_of_folder(&rows, imported).expect("imported row");
         let bounds = tree_bounds();
         let pointer = tree_row_pointer(bounds, imported_row);
-        let drag = SidebarDrag {
-            collection: slug.clone(),
-            target: MoveTarget::Folder {
-                slug: slug.clone(),
-                id: auth,
-            },
-        };
+        let drag = SidebarDrag::single(MoveTarget::Folder {
+            slug: slug.clone(),
+            id: auth,
+        });
         let dropped = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.begin_sidebar_drag(cx);
+                state.begin_sidebar_drag(&drag, cx);
                 let observation = state.observe_sidebar_drag(&drag, bounds, pointer, cx);
                 assert!(
                     observation.valid,
@@ -13376,19 +14034,16 @@ mod tests {
         let (rows, _) = cx.update(|app| state.read(app).sidebar_drag_rows());
         let collection_row = tree_row_of_collection(&rows, &slug).expect("collection row");
         let bounds = tree_bounds();
-        let drag = SidebarDrag {
-            collection: slug.clone(),
-            target: MoveTarget::Request {
-                slug: slug.clone(),
-                id: request,
-            },
-        };
+        let drag = SidebarDrag::single(MoveTarget::Request {
+            slug: slug.clone(),
+            id: request,
+        });
 
         // The current parent is a valid target; the drop itself writes nothing.
         let pointer = tree_row_pointer(bounds, collection_row);
         let dropped = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.begin_sidebar_drag(cx);
+                state.begin_sidebar_drag(&drag, cx);
                 let observation = state.observe_sidebar_drag(&drag, bounds, pointer, cx);
                 assert!(observation.valid, "the current parent is a valid target");
                 state.drop_sidebar_drag(&drag, bounds, pointer, cx)
@@ -13411,7 +14066,7 @@ mod tests {
         // A release outside the tree has no destination and changes nothing.
         let dropped = cx.update(|app| {
             state.update(app, |state, cx| {
-                state.begin_sidebar_drag(cx);
+                state.begin_sidebar_drag(&drag, cx);
                 state.drop_sidebar_drag(&drag, bounds, point(px(-10.), px(10.)), cx)
             })
         });
@@ -30996,6 +31651,525 @@ mod tests {
                 RequestBody::Form(form.clone()),
                 "the recorded snapshot carries the active body only"
             );
+        });
+    }
+
+    use gpui::Modifiers;
+
+    fn request_move_target(slug: &str, id: RequestId) -> MoveTarget {
+        MoveTarget::Request {
+            slug: slug.to_owned(),
+            id,
+        }
+    }
+
+    fn folder_move_target(slug: &str, id: FolderId) -> MoveTarget {
+        MoveTarget::Folder {
+            slug: slug.to_owned(),
+            id,
+        }
+    }
+
+    #[gpui::test]
+    async fn sidebar_selection_clicks_normalize_and_prune(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let slug = collection.id.clone();
+        let first = store.create_request(&slug, "One").expect("one").id;
+        let second = store.create_request(&slug, "Two").expect("two").id;
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
+        let (auth, login) = cx.update(|app| {
+            state.update(app, |state, _| {
+                let auth = state
+                    .workspace
+                    .create_folder(&slug, None, "Auth")
+                    .expect("auth")
+                    .id;
+                let login = state
+                    .workspace
+                    .create_request_in_folder(&slug, "Login", Some(auth))
+                    .expect("login")
+                    .id;
+                (auth, login)
+            })
+        });
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.expand_collection(&slug);
+                state.expand_folder(auth);
+            })
+        });
+
+        let one = request_move_target(&slug, first);
+        let two = request_move_target(&slug, second);
+        let login_target = request_move_target(&slug, login);
+        let auth_target = folder_move_target(&slug, auth);
+
+        // A plain request click opens it and resets the set to that row.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.click_sidebar_target(one.clone(), Modifiers::default(), cx, &mut widgets)
+            })
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(state.opened_request(), Some(first));
+            assert!(state.sidebar_selection().contains(&one));
+            assert_eq!(state.sidebar_selection().len(), 1);
+        });
+
+        // Modifier clicks change membership without opening or toggling.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.click_sidebar_target(
+                    two.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                )
+            })
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(state.opened_request(), Some(first));
+            assert_eq!(state.sidebar_selection().len(), 2);
+            assert!(state.sidebar_selection().contains(&two));
+        });
+
+        // A selected folder and its selected descendant normalize to the folder.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.click_sidebar_target(
+                    auth_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+                state.click_sidebar_target(
+                    login_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+            })
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(state.sidebar_selection().len(), 4);
+            let normalized = state.normalize_sidebar_targets();
+            assert!(normalized.contains(&auth_target));
+            assert!(!normalized.contains(&login_target));
+        });
+
+        // Collapsing the folder prunes its hidden descendant but keeps the
+        // visible folder row selected.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.click_sidebar_target(
+                    auth_target.clone(),
+                    Modifiers::default(),
+                    cx,
+                    &mut widgets,
+                )
+            })
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            assert!(state.sidebar_selection().contains(&auth_target));
+            assert!(!state.sidebar_selection().contains(&login_target));
+            assert_eq!(state.opened_request(), Some(first));
+        });
+
+        // Changing the search text clears the set; clearing it does not restore.
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.set_sidebar_filter("One".to_owned(), cx)
+            });
+        });
+        cx.update(|app| assert!(state.read(app).sidebar_selection().is_empty()));
+
+        cx.update(|app| {
+            state.update(app, |state, cx| state.set_sidebar_filter(String::new(), cx));
+        });
+        cx.update(|app| assert!(state.read(app).sidebar_selection().is_empty()));
+    }
+
+    #[gpui::test]
+    async fn bulk_move_normalizes_remaps_and_follows_open_tabs(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let slug = collection.id.clone();
+        let archive = store.create_collection("Archive", 1).expect("archive");
+        let archive_slug = archive.id.clone();
+        let health = store.create_request(&slug, "Health").expect("health").id;
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
+        let (auth, billing, login) = cx.update(|app| {
+            state.update(app, |state, _| {
+                let auth = state
+                    .workspace
+                    .create_folder(&slug, None, "Auth")
+                    .expect("auth")
+                    .id;
+                let billing = state
+                    .workspace
+                    .create_folder(&slug, None, "Billing")
+                    .expect("billing")
+                    .id;
+                let login = state
+                    .workspace
+                    .create_request_in_folder(&slug, "Login", Some(auth))
+                    .expect("login")
+                    .id;
+                (auth, billing, login)
+            })
+        });
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.expand_collection(&slug);
+                state.expand_folder(auth);
+                state.open_saved_request(login, cx, &mut widgets);
+            })
+        });
+
+        let auth_target = folder_move_target(&slug, auth);
+        let login_target = request_move_target(&slug, login);
+        let health_target = request_move_target(&slug, health);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.click_sidebar_target(
+                    login_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+                state.click_sidebar_target(
+                    auth_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+                state.click_sidebar_target(
+                    health_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+            })
+        });
+        let normalized = cx.update(|app| state.read(app).normalize_sidebar_targets());
+        assert_eq!(
+            normalized.len(),
+            2,
+            "Login rides inside Auth, not separately"
+        );
+        assert!(normalized.contains(&auth_target));
+        assert!(normalized.contains(&health_target));
+
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                let focus = state.open_bulk_move_picker(
+                    auth_target.clone(),
+                    normalized.clone(),
+                    3,
+                    cx,
+                    &mut widgets,
+                );
+                let _ = focus;
+                let destination = MoveDestination::new(&slug, Some(billing));
+                assert!(state.confirm_move(destination, cx, &mut widgets));
+            })
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            assert_eq!(
+                state
+                    .workspace
+                    .folder(&slug, auth)
+                    .and_then(|folder| folder.parent_id),
+                Some(billing),
+                "the folder moved under Billing"
+            );
+            assert_eq!(
+                state
+                    .workspace
+                    .request_entry(&slug, login)
+                    .and_then(|request| request.folder_id()),
+                Some(auth),
+                "the descendant stays inside the moved folder"
+            );
+            assert_eq!(
+                state
+                    .workspace
+                    .request_entry(&slug, health)
+                    .and_then(|request| request.folder_id()),
+                Some(billing)
+            );
+            assert_eq!(state.opened_request(), Some(login));
+            assert!(state.sidebar_selection().contains(&auth_target));
+            assert!(state.sidebar_selection().contains(&health_target));
+            let notice = state.transfer_notice().expect("bulk move summary");
+            assert!(!notice.failed);
+            assert!(notice.lines.iter().any(|line| line.contains('2')));
+        });
+
+        // Moving to another collection remaps the selected request's key.
+        let single_targets = vec![health_target.clone()];
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.open_bulk_move_picker(
+                    health_target.clone(),
+                    single_targets.clone(),
+                    1,
+                    cx,
+                    &mut widgets,
+                );
+                assert!(state.confirm_move(
+                    MoveDestination::new(&archive_slug, None),
+                    cx,
+                    &mut widgets,
+                ));
+            })
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            let moved = request_move_target(&archive_slug, health);
+            assert!(
+                state
+                    .workspace
+                    .request_entry(&archive_slug, health)
+                    .is_some()
+            );
+            assert!(state.sidebar_selection().contains(&moved));
+            assert_eq!(state.opened_request(), Some(login));
+        });
+    }
+
+    #[gpui::test]
+    async fn bulk_delete_plan_counts_and_confirmation(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let slug = collection.id.clone();
+        let archive = store.create_collection("Archive", 1).expect("archive");
+        let archive_slug = archive.id.clone();
+        let health = store.create_request(&slug, "Health").expect("health").id;
+        let remote = store
+            .create_request(&archive_slug, "Remote")
+            .expect("remote")
+            .id;
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
+        let (auth, login) = cx.update(|app| {
+            state.update(app, |state, _| {
+                let auth = state
+                    .workspace
+                    .create_folder(&slug, None, "Auth")
+                    .expect("auth")
+                    .id;
+                let login = state
+                    .workspace
+                    .create_request_in_folder(&slug, "Login", Some(auth))
+                    .expect("login")
+                    .id;
+                (auth, login)
+            })
+        });
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.expand_collection(&slug);
+                state.expand_collection(&archive_slug);
+                state.expand_folder(auth);
+                state.open_saved_request(login, cx, &mut widgets);
+            })
+        });
+        let auth_target = folder_move_target(&slug, auth);
+        let login_target = request_move_target(&slug, login);
+        let health_target = request_move_target(&slug, health);
+        let remote_target = request_move_target(&archive_slug, remote);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.click_sidebar_target(
+                    login_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+                state.click_sidebar_target(
+                    auth_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+                state.click_sidebar_target(
+                    health_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+                state.click_sidebar_target(
+                    remote_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+            })
+        });
+        let normalized = cx.update(|app| state.read(app).normalize_sidebar_targets());
+        assert_eq!(normalized.len(), 3);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                let focus = state.request_bulk_delete(
+                    auth_target.clone(),
+                    normalized.clone(),
+                    cx,
+                    &mut widgets,
+                );
+                let _ = focus;
+            })
+        });
+        cx.update(|app| {
+            let state = state.read(app);
+            let Some(DeleteTarget::Selection { anchor, plan }) = &state.workspace.delete_target
+            else {
+                panic!("bulk delete plan is staged");
+            };
+            assert_eq!(anchor, &auth_target);
+            assert_eq!(plan.folder_count, 1);
+            assert_eq!(plan.request_count, 3);
+            assert_eq!(plan.collections, 2);
+            assert_eq!(plan.open_tabs, 1);
+            assert_eq!(plan.request_ids.len(), 3);
+        });
+        let deleted = cx.update(|app| state.update(app, |state, cx| state.confirm_delete(cx)));
+        assert!(deleted);
+        cx.update(|app| {
+            let state = state.read(app);
+            assert!(
+                state
+                    .workspace
+                    .collection(&slug)
+                    .expect("demo")
+                    .folder(auth)
+                    .is_none()
+            );
+            assert!(state.workspace.request_entry(&slug, login).is_none());
+            assert!(state.workspace.request_entry(&slug, health).is_none());
+            assert!(
+                state
+                    .workspace
+                    .request_entry(&archive_slug, remote)
+                    .is_none()
+            );
+            assert!(state.sidebar_selection().is_empty());
+            assert_eq!(state.opened_request(), None);
+        });
+    }
+
+    #[gpui::test]
+    async fn right_click_dispatch_chooses_bulk_or_single_menu(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let slug = collection.id.clone();
+        let one = store.create_request(&slug, "One").expect("one").id;
+        let two = store.create_request(&slug, "Two").expect("two").id;
+        let state = cx.update(|cx| cx.new(|cx| AppState::new_with_store(cx, store)));
+        let mut widgets = cx.test_widgets(&state);
+        cx.update(|app| state.update(app, |state, _| state.expand_collection(&slug)));
+        let one_target = request_move_target(&slug, one);
+        let two_target = request_move_target(&slug, two);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.click_sidebar_target(
+                    one_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+                state.click_sidebar_target(
+                    two_target.clone(),
+                    Modifiers::secondary_key(),
+                    cx,
+                    &mut widgets,
+                );
+            })
+        });
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                let _ = state.right_click_sidebar_target(
+                    RowMenuTarget::Request {
+                        slug: slug.clone(),
+                        id: one,
+                    },
+                    cx,
+                    &mut widgets,
+                );
+            })
+        });
+        cx.update(|app| {
+            {
+                let widgets_ref = &widgets;
+                assert_eq!(
+                    widgets_ref.bulk_row_menu().map(|menu| menu.selected_count),
+                    Some(2)
+                );
+                assert_eq!(
+                    widgets_ref.bulk_row_menu().map(|menu| menu.anchor.clone()),
+                    Some(one_target.clone())
+                );
+            }
+            let state = state.read(app);
+            assert_eq!(state.sidebar_selection().len(), 2);
+        });
+
+        // Right-clicking outside a multi-row set selects only that row and
+        // opens its single-item menu.
+        let third = cx.update(|app| {
+            state.update(app, |state, _| {
+                state
+                    .workspace
+                    .create_request(&slug, "Three")
+                    .expect("three")
+                    .id
+            })
+        });
+        let third_target = request_move_target(&slug, third);
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                let _ = state.right_click_sidebar_target(
+                    RowMenuTarget::Request {
+                        slug: slug.clone(),
+                        id: third,
+                    },
+                    cx,
+                    &mut widgets,
+                );
+            })
+        });
+        cx.update(|app| {
+            assert!(widgets.bulk_row_menu().is_none());
+            assert_eq!(
+                widgets.row_menu(),
+                Some(&RowMenuTarget::Request {
+                    slug: slug.clone(),
+                    id: third
+                })
+            );
+            let state = state.read(app);
+            assert_eq!(state.sidebar_selection().len(), 1);
+            assert!(state.sidebar_selection().contains(&third_target));
         });
     }
 }

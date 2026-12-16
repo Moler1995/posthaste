@@ -42,7 +42,8 @@ use crate::views::ui::{
 #[cfg(not(target_os = "macos"))]
 use crate::views::workspace_menu;
 use crate::workspace::{
-    DeleteTarget, MoveDestination, MoveTarget, RenameTarget, RowMenuTarget, WorkspaceState,
+    BulkDeletePlan, BulkRowMenu, DeleteTarget, MoveDestination, MovePickerState, MoveTarget,
+    RenameTarget, RowMenuTarget, SidebarSelection, WorkspaceState,
 };
 
 #[cfg(test)]
@@ -135,6 +136,17 @@ pub fn render(
 
     // The cached flat index is shared, not copied: a repaint clones one `Rc`.
     let tree_rows = navigation.rows().clone();
+    let bulk_selection_count = app.sidebar_selection().len();
+    let normalized_selection = if bulk_selection_count >= 2 {
+        let visible: Vec<MoveTarget> = tree_rows
+            .items
+            .iter()
+            .filter_map(item_move_target)
+            .collect();
+        app.normalize_selection_in_order(&visible)
+    } else {
+        Vec::new()
+    };
 
     // Nothing rendered under an expanded section still needs a state: the
     // create action when there are no collections, and the search result when
@@ -309,10 +321,12 @@ pub fn render(
         let list_rows = tree_rows.clone();
         let row_state = state.clone();
         let list_shell = shell.clone();
+        let list_normalized = normalized_selection.clone();
         let sticky = StickyCollectionHeader {
             state: row_state.clone(),
             shell: list_shell.clone(),
             rows: list_rows.clone(),
+            normalized: normalized_selection.clone(),
         };
         let list = uniform_list(
             "sidebar-tree-list",
@@ -323,6 +337,7 @@ pub fn render(
                 // the ids its index carries.
                 let app = row_state.read(cx);
                 let workspace = app.workspace();
+                let selection = app.sidebar_selection();
                 let selected_slug = app.shell().selected_collection();
                 let selected_request = app.opened_request();
                 let save_state = app.save_state();
@@ -330,10 +345,13 @@ pub fn render(
                 let widgets = shell_view.as_ref().map(|shell| shell.read(cx).widgets());
                 let rename_input = widgets.and_then(|widgets| widgets.rename_input());
                 let row_menu = widgets.and_then(|widgets| widgets.row_menu());
+                let bulk_menu = widgets.and_then(|widgets| widgets.bulk_row_menu());
                 let move_picker = widgets.and_then(|widgets| widgets.move_picker());
                 let row_menu_focus = widgets.and_then(|widgets| widgets.row_menu_focus.as_ref());
                 let move_picker_focus =
                     widgets.and_then(|widgets| widgets.move_picker_focus.as_ref());
+                let bulk_delete_focus =
+                    widgets.and_then(|widgets| widgets.bulk_delete_focus.as_ref());
                 let delete_tab_note = app.pending_delete_tab_note();
                 // A search narrows the visible tree and may hide the rows a
                 // drag would target, so it disables starting a drag.
@@ -367,13 +385,18 @@ pub fn render(
                             selected_request,
                             save_state,
                             workspace,
+                            selection,
+                            selection_contains(selection, item),
                             rename_input,
                             row_menu,
+                            bulk_menu,
                             move_picker,
                             row_menu_focus,
                             move_picker_focus,
+                            bulk_delete_focus,
                             delete_tab_note.as_deref(),
                             drag_enabled,
+                            &list_normalized,
                             drop_target,
                         );
                         // The 2 px gap below the 30 px row lives inside the
@@ -465,6 +488,21 @@ pub fn render(
                 state.drop_import_paths(paths.paths(), cx);
             });
         })
+        .on_click({
+            let click_shell = shell.clone();
+            move |_, _, cx| {
+                let Some(shell) = click_shell.upgrade() else {
+                    return;
+                };
+                let (no_overlay, state) = {
+                    let shell = shell.read(cx);
+                    (shell.widgets.overlays().is_empty(), shell.state.clone())
+                };
+                if no_overlay {
+                    state.update(cx, |state, cx| state.clear_sidebar_selection(cx));
+                }
+            }
+        })
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
             let Some(shell) = press_shell.upgrade() else {
@@ -532,6 +570,22 @@ pub fn render(
         ))
         .child(collections_body);
 
+    let count_strip = (bulk_selection_count >= 2).then(|| {
+        div()
+            .debug_selector(|| "bulk-selection-count".to_owned())
+            .flex_none()
+            .flex()
+            .items_center()
+            .h(px(24.))
+            .px(space::S8)
+            .text_role(type_role::MICRO)
+            .text_color(theme::text::tertiary())
+            .child(i18n::msg(
+                MessageKey::BulkSelectionCount,
+                &[&bulk_selection_count],
+            ))
+    });
+
     let blank_menu = widgets.blank_menu().map(|menu| {
         let entries = blank_menu_entries(shell.clone(), app);
         blank_menu_panel(
@@ -574,6 +628,7 @@ pub fn render(
                 .child(widgets.sidebar_search.clone()),
         )
         .child(middle)
+        .children(count_strip)
         // History is pinned above the environment footer: collapsed by
         // default, and expanding it takes space from the collections tree
         // instead of pushing the footer down.
@@ -2367,49 +2422,214 @@ fn row_menu_panel(
     gpui::deferred(panel).with_priority(10).into_any_element()
 }
 
+/// The bulk action menu anchored to the right-clicked row. It carries the
+/// snapshot taken when the menu opened, so its labels and targets cannot drift
+/// if the selection changes while the menu is visible.
+fn bulk_row_menu_panel(
+    shell: gpui::WeakEntity<super::AppShell>,
+    menu: &BulkRowMenu,
+    focus: Option<&FocusHandle>,
+) -> AnyElement {
+    let anchor = menu.anchor.clone();
+    let outside_shell = shell.clone();
+    let outside_anchor = anchor.clone();
+    let escape_shell = shell.clone();
+    let escape_anchor = anchor.clone();
+    let move_shell = shell.clone();
+    let move_anchor = menu.anchor.clone();
+    let move_targets = menu.targets.clone();
+    let move_count = menu.selected_count;
+    let delete_shell = shell.clone();
+    let delete_anchor = menu.anchor.clone();
+    let delete_targets = menu.targets.clone();
+    let delete_count = menu.selected_count;
+
+    let items = vec![
+        menu_action(
+            SharedString::from("bulk-move-items".to_owned()),
+            i18n::msg(
+                MessageKey::BulkMoveItems,
+                &[&counted::items(menu.selected_count)],
+            ),
+            false,
+            move |_, window, cx| {
+                cx.stop_propagation();
+                if let Some(shell) = move_shell.upgrade() {
+                    let focus = shell.update(cx, |shell, cx| {
+                        shell.open_bulk_move_picker(
+                            move_anchor.clone(),
+                            move_targets.clone(),
+                            move_count,
+                            cx,
+                        )
+                    });
+                    window.focus(&focus);
+                }
+            },
+        ),
+        menu_action(
+            SharedString::from("bulk-delete-items".to_owned()),
+            i18n::msg(
+                MessageKey::BulkDeleteItems,
+                &[&counted::items(menu.selected_count)],
+            ),
+            true,
+            move |_, window, cx| {
+                cx.stop_propagation();
+                if let Some(shell) = delete_shell.upgrade() {
+                    let focus = shell.update(cx, |shell, cx| {
+                        shell.request_bulk_delete(delete_anchor.clone(), delete_targets.clone(), cx)
+                    });
+                    window.focus(&focus);
+                }
+            },
+        ),
+    ];
+    let _ = delete_count;
+
+    let panel = div()
+        .absolute()
+        .top(layout::ROW)
+        .right(space::S4)
+        .w(px(168.))
+        .id("bulk-row-menu-panel")
+        .debug_selector(|| "bulk-row-menu-panel".to_owned())
+        .key_context("RowMenu")
+        .p(space::S4)
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .rounded(radius::OVERLAY)
+        .bg(theme::surface::overlay())
+        .border_1()
+        .border_color(theme::border::default())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .occlude()
+        .on_mouse_down_out(move |event, _, cx| {
+            if event.button != MouseButton::Right {
+                return;
+            }
+            if let Some(shell) = outside_shell.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    if shell.widgets().bulk_row_menu().map(|menu| &menu.anchor)
+                        == Some(&outside_anchor)
+                    {
+                        shell.close_row_menu(cx);
+                    }
+                });
+            }
+        })
+        .on_key_down(move |event, window, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                if let Some(shell) = escape_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        if shell.widgets().bulk_row_menu().map(|menu| &menu.anchor)
+                            == Some(&escape_anchor)
+                        {
+                            shell.close_row_menu(cx);
+                            let state = shell.state.clone();
+                            state.update(cx, |state, cx| state.focus_active_editor(window, cx));
+                        }
+                    });
+                }
+            }
+        })
+        .children(items);
+
+    let panel = match focus {
+        Some(focus) => panel.track_focus(focus),
+        None => panel,
+    };
+
+    gpui::deferred(panel).with_priority(10).into_any_element()
+}
+
+/// The destination a target currently sits in, for the picker's current-parent
+/// markers. `None` when the target no longer resolves.
+fn move_target_destination(
+    workspace: &WorkspaceState,
+    target: &MoveTarget,
+) -> Option<MoveDestination> {
+    match target {
+        MoveTarget::Request { slug, id } => workspace
+            .request_entry(slug, *id)
+            .map(|request| MoveDestination::new(slug.clone(), request.folder_id())),
+        MoveTarget::Folder { slug, id } => workspace
+            .folder(slug, *id)
+            .map(|folder| MoveDestination::new(slug.clone(), folder.parent_id)),
+    }
+}
+
 /// The destination picker for **Move to…**, floated below its row.
 ///
-/// Every collection is listed with its folders in tree order, so a request or
-/// folder can move between collections as well as inside its own. For a
-/// folder, the source collection's own subtree is omitted so it can never be
-/// moved inside itself. The item's current parent carries a marker while
-/// remaining clickable: choosing it closes the picker without a write.
+/// Every collection is listed with its folders in tree order, with the anchor
+/// row's collection first, so a request or folder can move between collections
+/// as well as inside its own. Selected folders and their subtrees are omitted
+/// so nothing can move inside itself. A destination that is the current parent
+/// of any selected item carries a marker; a bulk destination that is the
+/// current parent of every selected item is disabled because it would change
+/// nothing.
 fn move_picker_panel(
     shell: gpui::WeakEntity<super::AppShell>,
-    target: &MoveTarget,
+    state: &MovePickerState,
     workspace: &WorkspaceState,
     focus: Option<&FocusHandle>,
 ) -> AnyElement {
-    let current_parent = match target {
-        MoveTarget::Request { slug, id } => workspace
-            .request_entry(slug, *id)
-            .map(|request| request.folder_id()),
-        MoveTarget::Folder { slug, id } => {
-            workspace.folder(slug, *id).map(|folder| folder.parent_id)
-        }
-    };
-    let Some(current_parent) = current_parent else {
+    if state.targets.is_empty() {
         return div().into_any_element();
+    }
+    let parents: Vec<Option<MoveDestination>> = state
+        .targets
+        .iter()
+        .map(|target| move_target_destination(workspace, target))
+        .collect();
+    let any_at = |destination: &MoveDestination| {
+        parents
+            .iter()
+            .any(|parent| parent.as_ref() == Some(destination))
     };
-    let omitted: HashSet<FolderId> = match target {
-        MoveTarget::Request { .. } => HashSet::new(),
-        MoveTarget::Folder { slug, id } => workspace
-            .collection(slug)
-            .map(|entry| entry.folder_subtree_ids(*id).into_iter().collect())
-            .unwrap_or_default(),
+    let all_at = |destination: &MoveDestination| {
+        !parents.is_empty()
+            && parents
+                .iter()
+                .all(|parent| parent.as_ref() == Some(destination))
     };
+    let mut omitted: std::collections::HashMap<String, HashSet<FolderId>> =
+        std::collections::HashMap::new();
+    for target in &state.targets {
+        if let MoveTarget::Folder { slug, id } = target
+            && let Some(entry) = workspace.collection(slug)
+        {
+            omitted
+                .entry(slug.clone())
+                .or_default()
+                .extend(entry.folder_subtree_ids(*id));
+        }
+    }
     let empty = HashSet::new();
 
+    let mut order: Vec<&posthaste_core::storage::LoadedCollection> =
+        workspace.collections.iter().collect();
+    if let Some(index) = order
+        .iter()
+        .position(|entry| entry.collection.id.as_str() == state.anchor.slug())
+    {
+        let first = order.remove(index);
+        order.insert(0, first);
+    }
+
     let mut rows: Vec<AnyElement> = Vec::new();
-    for entry in &workspace.collections {
+    for entry in order {
         let slug = entry.collection.id.as_str();
-        let source = target.slug() == slug;
+        let root = MoveDestination::new(slug, None);
         rows.push(move_collection_row(
             shell.clone(),
             slug,
             &entry.collection.name,
-            source,
-            source && current_parent.is_none(),
+            state.anchor.slug() == slug,
+            any_at(&root),
+            state.bulk && all_at(&root),
         ));
         push_move_destinations(
             &mut rows,
@@ -2418,11 +2638,20 @@ fn move_picker_panel(
             entry,
             None,
             1,
-            if source { &omitted } else { &empty },
-            if source { current_parent } else { None },
+            omitted.get(slug).unwrap_or(&empty),
+            &parents,
+            state.bulk,
         );
     }
 
+    let title = if state.bulk {
+        i18n::msg(
+            MessageKey::BulkMoveItems,
+            &[&counted::items(state.selected_count)],
+        )
+    } else {
+        i18n::t(Key::SidebarMoveTo).to_owned()
+    };
     let escape_shell = shell;
     let panel = div()
         .absolute()
@@ -2467,7 +2696,7 @@ fn move_picker_panel(
                 .py(space::S4)
                 .text_role(type_role::MICRO)
                 .text_color(theme::text::tertiary())
-                .child(i18n::t(Key::SidebarMoveTo)),
+                .child(title),
         )
         .children(rows);
 
@@ -2486,6 +2715,7 @@ fn move_collection_row(
     name: &str,
     source: bool,
     current: bool,
+    disabled: bool,
 ) -> AnyElement {
     let selector = if source {
         "move-root".to_owned()
@@ -2497,7 +2727,7 @@ fn move_collection_row(
     let label = name.to_owned();
     let label_id = SharedString::from(format!("{selector}-label"));
 
-    div()
+    let row = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .flex()
@@ -2507,25 +2737,33 @@ fn move_collection_row(
         .px(space::S6)
         .rounded(radius::ROW)
         .text_role(type_role::MICRO)
-        .text_color(theme::text::secondary())
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::interaction::hover_wash()))
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            if let Some(shell) = row_shell.upgrade() {
-                shell.update(cx, |shell, cx| {
-                    shell.confirm_move(destination.clone(), cx);
-                });
-            }
-        })
-        .child(super::ui::clipped_label(
-            div().flex_1().min_w(px(0.)).text_ellipsis(),
-            label_id,
-            label,
-            type_role::MICRO,
-        ))
-        .children(current.then(move_current_marker))
-        .into_any_element()
+        .text_color(if disabled {
+            theme::text::tertiary()
+        } else {
+            theme::text::secondary()
+        });
+    let row = if disabled {
+        row
+    } else {
+        row.cursor_pointer()
+            .hover(|style| style.bg(theme::interaction::hover_wash()))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                if let Some(shell) = row_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.confirm_move(destination.clone(), cx);
+                    });
+                }
+            })
+    };
+    row.child(super::ui::clipped_label(
+        div().flex_1().min_w(px(0.)).text_ellipsis(),
+        label_id,
+        label,
+        type_role::MICRO,
+    ))
+    .children(current.then(move_current_marker))
+    .into_any_element()
 }
 
 /// Appends `parent`'s child folders and their descendants in tree order.
@@ -2538,19 +2776,29 @@ fn push_move_destinations(
     parent: Option<FolderId>,
     depth: usize,
     omitted: &HashSet<FolderId>,
-    current_parent: Option<FolderId>,
+    parents: &[Option<MoveDestination>],
+    bulk: bool,
 ) {
     for folder in entry.folder_children(parent) {
         if omitted.contains(&folder.id) {
             continue;
         }
+        let destination = MoveDestination::new(slug, Some(folder.id));
+        let current = parents
+            .iter()
+            .any(|parent| parent.as_ref() == Some(&destination));
+        let all_here = !parents.is_empty()
+            && parents
+                .iter()
+                .all(|parent| parent.as_ref() == Some(&destination));
         rows.push(move_destination_row(
             shell.clone(),
             slug,
             folder.id,
             &folder.name,
             depth,
-            current_parent == Some(folder.id),
+            current,
+            bulk && all_here,
         ));
         push_move_destinations(
             rows,
@@ -2560,7 +2808,8 @@ fn push_move_destinations(
             Some(folder.id),
             depth + 1,
             omitted,
-            current_parent,
+            parents,
+            bulk,
         );
     }
 }
@@ -2573,6 +2822,7 @@ fn move_destination_row(
     label: &str,
     depth: usize,
     current: bool,
+    disabled: bool,
 ) -> AnyElement {
     let selector = format!("move-{folder}");
     let rails = tree_rails(&selector, depth, theme::border::default());
@@ -2581,7 +2831,7 @@ fn move_destination_row(
     let label = label.to_owned();
     let label_id = SharedString::from(format!("{selector}-label"));
 
-    div()
+    let row = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .relative()
@@ -2593,29 +2843,37 @@ fn move_destination_row(
         .px(space::S6)
         .rounded(radius::ROW)
         .text_role(type_role::BODY)
-        .text_color(theme::text::primary())
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::interaction::hover_wash()))
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            if let Some(shell) = row_shell.upgrade() {
-                shell.update(cx, |shell, cx| {
-                    shell.confirm_move(destination.clone(), cx);
-                });
-            }
-        })
-        .child(super::ui::clipped_label(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .text_ellipsis()
-                .pl(layout::tree_indent(depth + 1)),
-            label_id,
-            label,
-            type_role::BODY,
-        ))
-        .children(current.then(move_current_marker))
-        .into_any_element()
+        .text_color(if disabled {
+            theme::text::tertiary()
+        } else {
+            theme::text::primary()
+        });
+    let row = if disabled {
+        row
+    } else {
+        row.cursor_pointer()
+            .hover(|style| style.bg(theme::interaction::hover_wash()))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                if let Some(shell) = row_shell.upgrade() {
+                    shell.update(cx, |shell, cx| {
+                        shell.confirm_move(destination.clone(), cx);
+                    });
+                }
+            })
+    };
+    row.child(super::ui::clipped_label(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .text_ellipsis()
+            .pl(layout::tree_indent(depth + 1)),
+        label_id,
+        label,
+        type_role::BODY,
+    ))
+    .children(current.then(move_current_marker))
+    .into_any_element()
 }
 
 /// The marker on the picker row that is the item's current parent.
@@ -2925,44 +3183,62 @@ pub(crate) fn tree_drag_edge(
 /// The drag payload a row starts, or `None` when the row is not a drag source.
 /// A search narrows the visible tree and may hide the destination, so a
 /// filtered sidebar starts no drag.
-fn drag_source(item: &SidebarItem, drag_enabled: bool) -> Option<SidebarDragSource> {
+fn drag_source(
+    item: &SidebarItem,
+    drag_enabled: bool,
+    selection: &SidebarSelection,
+    normalized: &[MoveTarget],
+) -> Option<SidebarDragSource> {
     if !drag_enabled {
         return None;
     }
-    match item {
-        SidebarItem::Request { slug, request } => Some(SidebarDragSource {
-            payload: SidebarDrag {
-                collection: slug.clone(),
-                target: MoveTarget::Request {
-                    slug: slug.clone(),
-                    id: request.id,
-                },
+    let target = item_move_target(item)?;
+    let multi = selection.contains(&target) && selection.len() >= 2 && !normalized.is_empty();
+    let (targets, lead, selected_count, replace_selection, count) = if multi {
+        let lead = if normalized.contains(&target) {
+            target.clone()
+        } else {
+            normalized[0].clone()
+        };
+        (
+            normalized.to_vec(),
+            lead,
+            selection.len(),
+            false,
+            Some(selection.len()),
+        )
+    } else {
+        (
+            vec![target.clone()],
+            target.clone(),
+            1,
+            !selection.contains(&target),
+            None,
+        )
+    };
+    let payload = SidebarDrag {
+        targets,
+        lead,
+        selected_count,
+        replace_selection,
+    };
+    let (name, glyph) = match item {
+        SidebarItem::Request { request, .. } => (
+            request.name.clone(),
+            SidebarDragGlyph::Request {
+                protocol: request.protocol,
+                method: request.method,
             },
-            ghost: SidebarDragGhost {
-                name: request.name.clone(),
-                glyph: SidebarDragGlyph::Request {
-                    protocol: request.protocol,
-                    method: request.method,
-                },
-            },
-        }),
-        SidebarItem::Folder { slug, folder } => Some(SidebarDragSource {
-            payload: SidebarDrag {
-                collection: slug.clone(),
-                target: MoveTarget::Folder {
-                    slug: slug.clone(),
-                    id: folder.id,
-                },
-            },
-            ghost: SidebarDragGhost {
-                name: folder.name.clone(),
-                glyph: SidebarDragGlyph::Folder,
-            },
-        }),
+        ),
+        SidebarItem::Folder { folder, .. } => (folder.name.clone(), SidebarDragGlyph::Folder),
         SidebarItem::Collection { .. }
         | SidebarItem::EmptyRequests { .. }
-        | SidebarItem::EmptyFolder { .. } => None,
-    }
+        | SidebarItem::EmptyFolder { .. } => return None,
+    };
+    Some(SidebarDragSource {
+        payload,
+        ghost: SidebarDragGhost { name, glyph, count },
+    })
 }
 
 /// What a row hands its drag listener: the move payload, plus what the ghost
@@ -2978,6 +3254,7 @@ struct SidebarDragSource {
 struct SidebarDragGhost {
     name: String,
     glyph: SidebarDragGlyph,
+    count: Option<usize>,
 }
 
 /// The leading glyph of a drag ghost: a request's method dot or a folder's
@@ -3045,7 +3322,10 @@ impl Render for SidebarDragGhost {
                     .min_w(px(0.))
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .child(name),
+                    .child(match self.count {
+                        Some(count) => i18n::msg(MessageKey::BulkDragGhost, &[&count]),
+                        None => name,
+                    }),
             )
     }
 }
@@ -3199,6 +3479,7 @@ struct StickyCollectionHeader {
     state: Entity<AppState>,
     shell: gpui::WeakEntity<super::AppShell>,
     rows: Rc<SidebarRows>,
+    normalized: Vec<MoveTarget>,
 }
 
 impl UniformListDecoration for StickyCollectionHeader {
@@ -3226,6 +3507,7 @@ impl UniformListDecoration for StickyCollectionHeader {
 
         let app = self.state.read(cx);
         let workspace = app.workspace();
+        let selection = app.sidebar_selection();
         let selected_slug = app.shell().selected_collection();
         let selected_request = app.opened_request();
         let save_state = app.save_state();
@@ -3233,9 +3515,11 @@ impl UniformListDecoration for StickyCollectionHeader {
         let widgets = shell_view.as_ref().map(|shell| shell.read(cx).widgets());
         let rename_input = widgets.and_then(|widgets| widgets.rename_input());
         let row_menu = widgets.and_then(|widgets| widgets.row_menu());
+        let bulk_menu = widgets.and_then(|widgets| widgets.bulk_row_menu());
         let move_picker = widgets.and_then(|widgets| widgets.move_picker());
         let row_menu_focus = widgets.and_then(|widgets| widgets.row_menu_focus.as_ref());
         let move_picker_focus = widgets.and_then(|widgets| widgets.move_picker_focus.as_ref());
+        let bulk_delete_focus = widgets.and_then(|widgets| widgets.bulk_delete_focus.as_ref());
         let delete_tab_note = app.pending_delete_tab_note();
         // The pinned copies are the same rows the list paints, so they carry
         // the same drag source and drop feedback.
@@ -3255,13 +3539,18 @@ impl UniformListDecoration for StickyCollectionHeader {
                 selected_request,
                 save_state,
                 workspace,
+                selection,
+                selection_contains(selection, &items[ix]),
                 rename_input,
                 row_menu,
+                bulk_menu,
                 move_picker,
                 row_menu_focus,
                 move_picker_focus,
+                bulk_delete_focus,
                 delete_tab_note.as_deref(),
                 drag_enabled,
+                &self.normalized,
                 drop_target,
             );
             let mut pinned = div()
@@ -3283,6 +3572,47 @@ impl UniformListDecoration for StickyCollectionHeader {
     }
 }
 
+/// The selection target a sidebar row represents, if the row is selectable.
+fn item_move_target(item: &SidebarItem) -> Option<MoveTarget> {
+    match item {
+        SidebarItem::Folder { slug, folder } => Some(MoveTarget::Folder {
+            slug: slug.clone(),
+            id: folder.id,
+        }),
+        SidebarItem::Request { slug, request } => Some(MoveTarget::Request {
+            slug: slug.clone(),
+            id: request.id,
+        }),
+        SidebarItem::Collection { .. }
+        | SidebarItem::EmptyRequests { .. }
+        | SidebarItem::EmptyFolder { .. } => None,
+    }
+}
+
+fn selection_contains(selection: &SidebarSelection, item: &SidebarItem) -> bool {
+    item_move_target(item).is_some_and(|target| selection.contains(&target))
+}
+
+/// The trailing check shown on a row that belongs to the bulk selection.
+fn bulk_check(selector: String) -> AnyElement {
+    div()
+        .debug_selector(move || selector.clone())
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right(px(1.))
+        .flex()
+        .items_center()
+        .child(
+            svg()
+                .path(assets::CHECK)
+                .w(px(10.))
+                .h(px(10.))
+                .text_color(theme::text::primary()),
+        )
+        .into_any_element()
+}
+
 /// Builds one indexed collection-tree row.
 ///
 /// The index carries every display field; only selection, rename, menu, move,
@@ -3297,13 +3627,18 @@ fn sidebar_tree_row(
     selected_request: Option<RequestId>,
     save_state: &RequestSaveState,
     workspace: &WorkspaceState,
+    selection: &SidebarSelection,
+    bulk_selected: bool,
     rename_input: Option<&Entity<TextInput>>,
     row_menu: Option<&RowMenuTarget>,
-    move_picker: Option<&MoveTarget>,
+    bulk_menu: Option<&BulkRowMenu>,
+    move_picker: Option<&MovePickerState>,
     row_menu_focus: Option<&FocusHandle>,
     move_picker_focus: Option<&FocusHandle>,
+    bulk_delete_focus: Option<&FocusHandle>,
     delete_tab_note: Option<&str>,
     drag_enabled: bool,
+    normalized: &[MoveTarget],
     drop_target: bool,
 ) -> AnyElement {
     match item {
@@ -3332,13 +3667,16 @@ fn sidebar_tree_row(
             slug,
             folder,
             workspace,
+            bulk_selected,
+            bulk_menu,
             rename_input,
             row_menu,
             move_picker,
             row_menu_focus,
             move_picker_focus,
+            bulk_delete_focus,
             delete_tab_note,
-            drag_source(item, drag_enabled),
+            drag_source(item, drag_enabled, selection, normalized),
             drop_target,
         ),
         SidebarItem::Request { slug, request } => request_row(
@@ -3347,15 +3685,18 @@ fn sidebar_tree_row(
             slug,
             request,
             selected_request == Some(request.id),
+            bulk_selected,
             save_state,
             workspace,
+            bulk_menu,
             rename_input,
             row_menu,
             move_picker,
             row_menu_focus,
             move_picker_focus,
+            bulk_delete_focus,
             delete_tab_note,
-            drag_source(item, drag_enabled),
+            drag_source(item, drag_enabled, selection, normalized),
         ),
         SidebarItem::EmptyRequests { slug } => empty_requests_row(shell, slug.clone(), drop_target),
         SidebarItem::EmptyFolder { slug, id, depth } => {
@@ -3585,6 +3926,7 @@ fn collection_row(
                 shell.clone(),
                 i18n::msg(MessageKey::DeleteNamed, &[&name]),
                 delete_tab_note,
+                None,
             )
         })
         .map(|child| anchored_row_overlay("delete-confirm-popover", child));
@@ -3604,8 +3946,12 @@ fn collection_row(
     shell_row
         .id(SharedString::from(id.clone()))
         .debug_selector(move || selector.clone())
-        .on_click(move |_, _, cx| {
+        .on_click(move |event, _, cx| {
+            cx.stop_propagation();
             if !row_toggles {
+                return;
+            }
+            if event.modifiers().modified() {
                 return;
             }
             if let Some(shell) = row_weak.upgrade() {
@@ -3655,11 +4001,14 @@ fn folder_row(
     slug: &str,
     folder: &NavFolder,
     workspace: &WorkspaceState,
+    bulk_selected: bool,
+    bulk_menu: Option<&BulkRowMenu>,
     rename_input: Option<&Entity<TextInput>>,
     row_menu: Option<&RowMenuTarget>,
-    move_picker: Option<&MoveTarget>,
+    move_picker: Option<&MovePickerState>,
     row_menu_focus: Option<&FocusHandle>,
     move_picker_focus: Option<&FocusHandle>,
+    bulk_delete_focus: Option<&FocusHandle>,
     delete_tab_note: Option<&str>,
     drag: Option<SidebarDragSource>,
     drop_target: bool,
@@ -3668,6 +4017,10 @@ fn folder_row(
     let name = folder.name.clone();
     let depth = folder.depth;
     let expanded = folder.expanded;
+    let move_target = MoveTarget::Folder {
+        slug: slug.to_owned(),
+        id,
+    };
     let renaming = workspace.rename_target
         == Some(RenameTarget::Folder {
             slug: slug.to_owned(),
@@ -3678,6 +4031,12 @@ fn folder_row(
             slug: slug.to_owned(),
             id,
         });
+    let bulk_deleting = match &workspace.delete_target {
+        Some(DeleteTarget::Selection { anchor, plan }) if *anchor == move_target => {
+            Some(plan.clone())
+        }
+        _ => None,
+    };
     let rename_error = renaming.then(|| workspace.rename_error.clone()).flatten();
 
     let selector = format!("folder-row-{id}");
@@ -3842,54 +4201,73 @@ fn folder_row(
     let menu = menu_open
         .then(|| row_menu_panel(shell.clone(), menu_target.clone(), row_menu_focus, items));
 
-    let move_target = MoveTarget::Folder {
-        slug: slug.to_owned(),
-        id,
-    };
-    let move_picker = (move_picker == Some(&move_target))
-        .then(|| move_picker_panel(shell.clone(), &move_target, workspace, move_picker_focus));
+    let bulk_menu_panel = bulk_menu
+        .filter(|menu| menu.anchor == move_target)
+        .map(|menu| bulk_row_menu_panel(shell.clone(), menu, row_menu_focus));
+
+    let picker = move_picker
+        .filter(|state| state.anchor == move_target)
+        .map(|state| move_picker_panel(shell.clone(), state, workspace, move_picker_focus));
 
     let hint = (renaming && rename_error.is_none()).then(rename_hint);
-    let confirmation = deleting.then(|| {
-        let message = workspace
-            .collection(slug)
-            .map(|entry| {
-                cascade_delete_message(
-                    &name,
-                    entry.folder_subtree_ids(id).len().saturating_sub(1),
-                    entry.folder_request_count(id),
-                )
-            })
-            .unwrap_or_else(|| i18n::msg(MessageKey::DeleteNamed, &[&name]));
-        anchored_row_overlay(
+    let confirmation = if let Some(plan) = bulk_deleting {
+        let (message, detail) = bulk_delete_copy(&plan, delete_tab_note);
+        Some(anchored_row_overlay(
             "delete-confirm-popover",
-            delete_confirmation(shell.clone(), message, delete_tab_note),
-        )
-    });
+            delete_confirmation(shell.clone(), message, detail.as_deref(), bulk_delete_focus),
+        ))
+    } else {
+        deleting.then(|| {
+            let message = workspace
+                .collection(slug)
+                .map(|entry| {
+                    cascade_delete_message(
+                        &name,
+                        entry.folder_subtree_ids(id).len().saturating_sub(1),
+                        entry.folder_request_count(id),
+                    )
+                })
+                .unwrap_or_else(|| i18n::msg(MessageKey::DeleteNamed, &[&name]));
+            anchored_row_overlay(
+                "delete-confirm-popover",
+                delete_confirmation(shell.clone(), message, delete_tab_note, None),
+            )
+        })
+    };
     let error = rename_error.map(rename_error_panel);
-
-    let row_toggles = !renaming;
 
     let rails = tree_rails(&format!("folder-row-{id}"), depth, theme::border::subtle());
 
-    let shell_row = super::ui::row_shell(false);
+    let shell_row = if bulk_selected {
+        super::ui::bulk_row_shell()
+    } else {
+        super::ui::row_shell(false)
+    };
     let shell_row = if drop_target {
         drop_target_style(shell_row)
     } else {
         shell_row
     };
+    let click_target = MoveTarget::Folder {
+        slug: slug.to_owned(),
+        id,
+    };
+    let check_selector = format!("bulk-check-folder-{id}");
     let mut row = shell_row
         .id(SharedString::from(format!("folder-row-{id}")))
         .debug_selector(move || selector.clone())
         .relative()
         .children(rails)
-        .on_click(move |_, _, cx| {
-            if !row_toggles {
+        .on_click(move |event, _, cx| {
+            cx.stop_propagation();
+            if renaming {
                 return;
             }
             if let Some(shell) = row_weak.upgrade() {
+                let target = click_target.clone();
+                let modifiers = event.modifiers();
                 shell.update(cx, |shell, cx| {
-                    shell.toggle_folder_expanded(id, cx);
+                    shell.click_sidebar_target(target, modifiers, cx);
                 });
             }
         })
@@ -3900,7 +4278,7 @@ fn folder_row(
                 return;
             };
             let focus = shell.update(cx, |shell, cx| {
-                shell.open_row_menu(right_click_target.clone(), cx)
+                shell.right_click_sidebar_target(right_click_target.clone(), cx)
             });
             window.focus(&focus);
         });
@@ -3909,13 +4287,15 @@ fn folder_row(
     // expand/collapse or a drag. The ghost names the folder the user grabbed.
     if let Some(SidebarDragSource { payload, ghost }) = drag {
         let drag_state = state.clone();
+        let begin_payload = payload.clone();
         row = row.on_drag(payload, move |_, _, _, cx| {
-            drag_state.update(cx, |state, cx| state.begin_sidebar_drag(cx));
+            drag_state.update(cx, |state, cx| state.begin_sidebar_drag(&begin_payload, cx));
             cx.new(|_| ghost.clone())
         });
     }
     row.child(
         div()
+            .relative()
             .flex()
             .flex_1()
             .min_w(px(0.))
@@ -3923,12 +4303,15 @@ fn folder_row(
             .gap(space::S6)
             .overflow_hidden()
             .pl(layout::tree_indent(depth))
+            .pr(px(12.))
             .child(chevron)
-            .child(label),
+            .child(label)
+            .children(bulk_selected.then(|| bulk_check(check_selector))),
     )
     .child(menu_button)
     .children(menu)
-    .children(move_picker)
+    .children(bulk_menu_panel)
+    .children(picker)
     .children(confirmation)
     .children(error)
     .children(hint)
@@ -3948,6 +4331,34 @@ pub(crate) fn cascade_delete_message(name: &str, folders: usize, requests: usize
             i18n::msg(MessageKey::DeleteWithTwo, &[&name, &folders, &requests])
         }
     }
+}
+
+/// The bulk confirmation's question and detail lines, composed from the
+/// captured plan.
+fn bulk_delete_copy(plan: &BulkDeletePlan, tab_note: Option<&str>) -> (String, Option<String>) {
+    let mut parts = Vec::new();
+    if plan.folder_count > 0 {
+        parts.push(counted::item(counted::Item::Folder, plan.folder_count));
+    }
+    if plan.request_count > 0 {
+        parts.push(counted::item(counted::Item::Request, plan.request_count));
+    }
+    if parts.is_empty() {
+        parts.push(counted::items(plan.targets.len()));
+    }
+    let message = i18n::msg(MessageKey::BulkDeleteConfirm, &[&counted::list(&parts)]);
+    let mut details = Vec::new();
+    if plan.collections > 1 {
+        details.push(i18n::msg(
+            MessageKey::BulkDeleteCollections,
+            &[&counted::item(counted::Item::Collection, plan.collections)],
+        ));
+    }
+    if let Some(note) = tab_note {
+        details.push(note.to_owned());
+    }
+    let detail = (!details.is_empty()).then(|| details.join(" "));
+    (message, detail)
 }
 
 /// Creates a default-named collection and starts its rename. Shared by the
@@ -4368,19 +4779,26 @@ fn request_row(
     slug: &str,
     request: &NavRequest,
     selected: bool,
+    bulk_selected: bool,
     save_state: &RequestSaveState,
     workspace: &WorkspaceState,
+    bulk_menu: Option<&BulkRowMenu>,
     rename_input: Option<&Entity<TextInput>>,
     row_menu: Option<&RowMenuTarget>,
-    move_picker: Option<&MoveTarget>,
+    move_picker: Option<&MovePickerState>,
     row_menu_focus: Option<&FocusHandle>,
     move_picker_focus: Option<&FocusHandle>,
+    bulk_delete_focus: Option<&FocusHandle>,
     delete_tab_note: Option<&str>,
     drag: Option<SidebarDragSource>,
 ) -> AnyElement {
     let id = request.id;
     let name = request.name.clone();
     let depth = request.depth;
+    let move_target = MoveTarget::Request {
+        slug: slug.to_owned(),
+        id,
+    };
     let renaming = workspace.rename_target
         == Some(RenameTarget::Request {
             slug: slug.to_owned(),
@@ -4391,6 +4809,12 @@ fn request_row(
             slug: slug.to_owned(),
             id,
         });
+    let bulk_deleting = match &workspace.delete_target {
+        Some(DeleteTarget::Selection { anchor, plan }) if *anchor == move_target => {
+            Some(plan.clone())
+        }
+        _ => None,
+    };
     let rename_error = renaming.then(|| workspace.rename_error.clone()).flatten();
 
     let selector = format!("request-row-{id}");
@@ -4398,7 +4822,6 @@ fn request_row(
     let name_selector = format!("request-name-{id}");
     let row_weak = shell.clone();
     let row_slug = slug.to_owned();
-    let row_id = id;
     let menu_target = RowMenuTarget::Request {
         slug: slug.to_owned(),
         id,
@@ -4548,72 +4971,107 @@ fn request_row(
     let menu = menu_open
         .then(|| row_menu_panel(shell.clone(), menu_target.clone(), row_menu_focus, items));
 
-    let move_target = MoveTarget::Request {
-        slug: slug.to_owned(),
-        id,
-    };
-    let move_picker = (move_picker == Some(&move_target))
-        .then(|| move_picker_panel(shell.clone(), &move_target, workspace, move_picker_focus));
+    let bulk_menu_panel = bulk_menu
+        .filter(|menu| menu.anchor == move_target)
+        .map(|menu| bulk_row_menu_panel(shell.clone(), menu, row_menu_focus));
+
+    let picker = move_picker
+        .filter(|state| state.anchor == move_target)
+        .map(|state| move_picker_panel(shell.clone(), state, workspace, move_picker_focus));
 
     let hint = (renaming && rename_error.is_none()).then(rename_hint);
-    let confirmation = deleting
-        .then(|| {
-            delete_confirmation(
-                shell.clone(),
-                i18n::msg(MessageKey::DeleteNamed, &[&name]),
-                delete_tab_note,
-            )
-        })
-        .map(|child| anchored_row_overlay("delete-confirm-popover", child));
+    let confirmation = if let Some(plan) = bulk_deleting {
+        let (message, detail) = bulk_delete_copy(&plan, delete_tab_note);
+        Some(anchored_row_overlay(
+            "delete-confirm-popover",
+            delete_confirmation(shell.clone(), message, detail.as_deref(), bulk_delete_focus),
+        ))
+    } else {
+        deleting
+            .then(|| {
+                delete_confirmation(
+                    shell.clone(),
+                    i18n::msg(MessageKey::DeleteNamed, &[&name]),
+                    delete_tab_note,
+                    None,
+                )
+            })
+            .map(|child| anchored_row_overlay("delete-confirm-popover", child))
+    };
     let error = rename_error.map(rename_error_panel);
 
     let rails = tree_rails(&format!("request-row-{id}"), depth, theme::border::subtle());
 
-    let mut row = super::ui::row_shell_for(
-        selected,
-        theme::protocol_accent(request.protocol, request.method),
-    )
-    .id(SharedString::from(format!("request-row-{id}")))
-    .debug_selector(move || selector.clone())
-    .relative()
-    .children(rails)
-    .on_click(move |_, _, cx| {
-        if let Some(shell) = row_weak.upgrade() {
-            shell.update(cx, |shell, cx| {
-                shell.open_saved_request(row_id, cx);
+    let shell_row = if selected {
+        super::ui::row_shell_for(
+            true,
+            theme::protocol_accent(request.protocol, request.method),
+        )
+    } else if bulk_selected {
+        super::ui::bulk_row_shell()
+    } else {
+        super::ui::row_shell_for(
+            false,
+            theme::protocol_accent(request.protocol, request.method),
+        )
+    };
+    let click_target = MoveTarget::Request {
+        slug: slug.to_owned(),
+        id,
+    };
+    let check_selector = format!("bulk-check-request-{id}");
+    let mut row = shell_row
+        .id(SharedString::from(format!("request-row-{id}")))
+        .debug_selector(move || selector.clone())
+        .relative()
+        .children(rails)
+        .on_click(move |event, _, cx| {
+            cx.stop_propagation();
+            if renaming {
+                return;
+            }
+            if let Some(shell) = row_weak.upgrade() {
+                let target = click_target.clone();
+                let modifiers = event.modifiers();
+                shell.update(cx, |shell, cx| {
+                    shell.click_sidebar_target(target, modifiers, cx);
+                });
+            }
+        })
+        // Right-click opens the same action menu without opening or selecting
+        // the request.
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            cx.stop_propagation();
+            let Some(shell) = right_click_shell.upgrade() else {
+                return;
+            };
+            let focus = shell.update(cx, |shell, cx| {
+                shell.right_click_sidebar_target(right_click_target.clone(), cx)
             });
-        }
-    })
-    // Right-click opens the same action menu without opening or selecting
-    // the request.
-    .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-        cx.stop_propagation();
-        let Some(shell) = right_click_shell.upgrade() else {
-            return;
-        };
-        let focus = shell.update(cx, |shell, cx| {
-            shell.open_row_menu(right_click_target.clone(), cx)
+            window.focus(&focus);
         });
-        window.focus(&focus);
-    });
     // A press that moves beyond gpui's drag threshold starts moving the
     // request instead of opening it, so one gesture is either a click or a
     // drag. The ghost names the request the user grabbed.
     if let Some(SidebarDragSource { payload, ghost }) = drag {
         let drag_state = state.clone();
+        let begin_payload = payload.clone();
         row = row.on_drag(payload, move |_, _, _, cx| {
-            drag_state.update(cx, |state, cx| state.begin_sidebar_drag(cx));
+            drag_state.update(cx, |state, cx| state.begin_sidebar_drag(&begin_payload, cx));
             cx.new(|_| ghost.clone())
         });
     }
     row.child(
         div()
+            .relative()
             .flex()
             .flex_1()
+            .min_w(px(0.))
             .items_center()
             .gap(space::S8)
             .overflow_hidden()
             .pl(layout::tree_indent(depth))
+            .pr(px(12.))
             .children(selected.then(|| selection_marker(format!("request-selected-{id}"))))
             .child(
                 (if selected {
@@ -4625,11 +5083,13 @@ fn request_row(
                 .text_role(type_role::MICRO),
             )
             .child(label)
-            .child(marker),
+            .child(marker)
+            .children(bulk_selected.then(|| bulk_check(check_selector))),
     )
     .child(menu_button)
     .children(menu)
-    .children(move_picker)
+    .children(bulk_menu_panel)
+    .children(picker)
     .children(confirmation)
     .children(error)
     .children(hint)
@@ -4744,6 +5204,7 @@ fn environment_row(
                 shell.clone(),
                 i18n::msg(MessageKey::DeleteNamed, &[&name]),
                 Some(i18n::t(Key::EnvironmentDeletePrivateValues)),
+                None,
             )
         })
         .map(|child| anchored_row_overlay("delete-confirm-popover", child));
@@ -4806,6 +5267,7 @@ fn delete_confirmation(
     shell: gpui::WeakEntity<super::AppShell>,
     message: String,
     detail: Option<&str>,
+    cancel_focus: Option<&FocusHandle>,
 ) -> AnyElement {
     let confirm_shell = shell.clone();
     let cancel_shell = shell;
@@ -4813,6 +5275,7 @@ fn delete_confirmation(
     super::ui::confirm_popover(
         message,
         detail.map(|detail| SharedString::from(detail.to_owned())),
+        cancel_focus,
         move |_, _, cx| {
             if let Some(shell) = cancel_shell.upgrade() {
                 shell.update(cx, |shell, cx| shell.cancel_delete(cx));
@@ -4838,7 +5301,7 @@ mod tests {
     use crate::metrics::layout;
     use crate::views::AppShell;
     use crate::views::navigation::{NavFolder, NavRequest, SidebarItem};
-    use crate::workspace::{MoveDestination, MoveTarget, WorkspaceState};
+    use crate::workspace::{MoveDestination, MoveTarget, SidebarSelection, WorkspaceState};
     use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, point, px};
     use posthaste_core::model::{FolderId, HttpMethod, RequestId, RequestProtocol};
     use posthaste_core::storage::WorkspaceStore;
@@ -4889,6 +5352,10 @@ mod tests {
 
     fn tree_bounds() -> Bounds<Pixels> {
         Bounds::new(point(px(0.), px(0.)), gpui::size(px(300.), px(400.)))
+    }
+
+    fn leaked(selector: String) -> &'static str {
+        Box::leak(selector.into_boxed_str())
     }
 
     /// A shell over `store` with a bare window, enough for the drag timers.
@@ -5071,7 +5538,7 @@ mod tests {
     #[test]
     fn only_request_and_folder_rows_start_a_drag_and_a_search_disables_it() {
         assert!(
-            drag_source(&collection("s"), true).is_none(),
+            drag_source(&collection("s"), true, &SidebarSelection::default(), &[]).is_none(),
             "a collection row never drags"
         );
         let folder_item = folder(1);
@@ -5079,25 +5546,162 @@ mod tests {
             SidebarItem::Folder { folder, .. } => folder.id,
             _ => unreachable!(),
         };
-        let source = drag_source(&folder_item, true).expect("a folder row drags");
+        let source = drag_source(&folder_item, true, &SidebarSelection::default(), &[])
+            .expect("a folder row drags");
         assert_eq!(
-            source.payload.target,
+            source.payload.lead,
             MoveTarget::Folder {
                 slug: "s".to_owned(),
                 id: folder_id
             }
         );
         assert!(
-            drag_source(&request(2), true).is_some(),
+            drag_source(&request(2), true, &SidebarSelection::default(), &[]).is_some(),
             "a request row drags"
         );
         assert!(
-            drag_source(&folder_item, false).is_none(),
+            drag_source(&folder_item, false, &SidebarSelection::default(), &[]).is_none(),
             "a filtered sidebar starts no folder drag"
         );
         assert!(
-            drag_source(&request(2), false).is_none(),
+            drag_source(&request(2), false, &SidebarSelection::default(), &[]).is_none(),
             "a filtered sidebar starts no request drag"
+        );
+    }
+
+    #[test]
+    fn drag_source_carries_the_normalized_selection_for_members() {
+        let item = request(2);
+        let SidebarItem::Request { slug, request: nav } = &item else {
+            unreachable!();
+        };
+        let target = MoveTarget::Request {
+            slug: slug.clone(),
+            id: nav.id,
+        };
+        let folder_item = folder(1);
+        let SidebarItem::Folder {
+            folder: nav_folder, ..
+        } = &folder_item
+        else {
+            unreachable!();
+        };
+        let folder_target = MoveTarget::Folder {
+            slug: "s".to_owned(),
+            id: nav_folder.id,
+        };
+        let mut selection = SidebarSelection::default();
+        selection.toggle(target.clone());
+        selection.toggle(folder_target.clone());
+        let normalized = vec![folder_target.clone(), target.clone()];
+        let source = drag_source(&item, true, &selection, &normalized).expect("selected row drags");
+        assert_eq!(source.payload.targets, normalized);
+        assert_eq!(source.payload.lead, target);
+        assert_eq!(source.payload.selected_count, 2);
+        assert!(!source.payload.replace_selection);
+        assert_eq!(source.ghost.count, Some(2));
+
+        // Dragging a row outside the set carries only that row and asks the
+        // drag start to replace the set.
+        let outside = request(3);
+        let SidebarItem::Request {
+            request: nav_outside,
+            ..
+        } = &outside
+        else {
+            unreachable!();
+        };
+        let outside_target = MoveTarget::Request {
+            slug: "s".to_owned(),
+            id: nav_outside.id,
+        };
+        let source =
+            drag_source(&outside, true, &selection, &normalized).expect("outside row drags");
+        assert_eq!(source.payload.targets, vec![outside_target.clone()]);
+        assert_eq!(source.payload.lead, outside_target);
+        assert!(source.payload.replace_selection);
+        assert_eq!(source.ghost.count, None);
+    }
+
+    #[gpui::test]
+    async fn bulk_selection_renders_count_strip_checks_and_routes_row_clicks(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let slug = collection.id.clone();
+        let first = store.create_request(&slug, "One").expect("one").id;
+        let second = store.create_request(&slug, "Two").expect("two").id;
+        let (view, cx) = shell_for_store(cx, store);
+        cx.simulate_resize(gpui::size(px(1080.), px(600.)));
+        let state = cx.update(|_, app| view.read(app).state.clone());
+        cx.update(|_, app| state.update(app, |state, _| state.expand_collection(&slug)));
+        let redraw = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                window.refresh();
+                window.draw(app).clear();
+            });
+        };
+        redraw(cx);
+        let first_bounds = cx
+            .debug_bounds(leaked(format!("request-row-{first}")))
+            .expect("first row");
+        let second_bounds = cx
+            .debug_bounds(leaked(format!("request-row-{second}")))
+            .expect("second row");
+
+        cx.simulate_click(first_bounds.center(), gpui::Modifiers::secondary_key());
+        cx.run_until_parked();
+        redraw(cx);
+        cx.simulate_click(second_bounds.center(), gpui::Modifiers::secondary_key());
+        cx.run_until_parked();
+        redraw(cx);
+
+        assert!(
+            cx.debug_bounds("bulk-selection-count").is_some(),
+            "the count strip appears at two rows"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("bulk-check-request-{first}")))
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("bulk-check-request-{second}")))
+                .is_some()
+        );
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert_eq!(state.sidebar_selection().len(), 2);
+            assert_eq!(state.opened_request(), None);
+        });
+
+        // Right-clicking a member opens the bulk menu, not the single menu.
+        cx.simulate_mouse_down(
+            second_bounds.center(),
+            gpui::MouseButton::Right,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(cx.debug_bounds("bulk-row-menu-panel").is_some());
+
+        // A plain click opens the request and resets the set to one row. The
+        // indicator and the second row's check disappear with it; gpui's test
+        // frame retains old debug bounds, so the state carries that assertion
+        // and the new frame must paint the open-request marker.
+        cx.simulate_click(first_bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+        cx.update(|_, app| {
+            let state = state.read(app);
+            assert_eq!(state.opened_request(), Some(first));
+            assert_eq!(state.sidebar_selection().len(), 1);
+        });
+        assert!(
+            cx.debug_bounds(leaked(format!("request-selected-{first}")))
+                .is_some()
         );
     }
 
@@ -5146,7 +5750,11 @@ mod tests {
         );
 
         cx.update(|window, app| {
-            state.update(app, |state, cx| state.begin_sidebar_drag(cx));
+            let drag = SidebarDrag::single(MoveTarget::Folder {
+                slug: slug.clone(),
+                id: alpha,
+            });
+            state.update(app, |state, cx| state.begin_sidebar_drag(&drag, cx));
             track_sidebar_drag_dwell(&state, Some(alpha_dwell.clone()), window, app);
         });
         assert!(cx.update(|_, app| state.read(app).sidebar_drag_dwell_pending()));
@@ -5223,16 +5831,13 @@ mod tests {
         assert!(max_offset > px(0.), "the tree overflows its viewport");
         let start = scroll.0.borrow().base_handle.offset().y;
 
-        let drag = SidebarDrag {
-            collection: slug.clone(),
-            target: MoveTarget::Request {
-                slug: slug.clone(),
-                id: first,
-            },
-        };
+        let drag = SidebarDrag::single(MoveTarget::Request {
+            slug: slug.clone(),
+            id: first,
+        });
         let generation = cx.update(|_, app| {
             state.update(app, |state, cx| {
-                state.begin_sidebar_drag(cx);
+                state.begin_sidebar_drag(&drag, cx);
                 state.begin_sidebar_drag_scroll(SidebarDragEdge::Trailing)
             })
         });

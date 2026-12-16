@@ -1155,6 +1155,16 @@ pub(crate) fn row_shell(selected: bool) -> Div {
     row_with_backgrounds(selected, rest, hovered, theme::accent::base())
 }
 
+/// A neutral row that belongs to a multi-selection without being the open
+/// request: the rest wash matches [`row_shell(true)`], and hover deepens it
+/// instead of replacing the membership tint with the plain hover wash. The
+/// row's left bar and the trailing check keep naming the membership.
+pub(crate) fn bulk_row_shell() -> Div {
+    let rest = theme::accent::subtle();
+    let hovered = theme::accent_roles(theme::accent::base()).selection_hover_wash();
+    row_with_backgrounds(true, rest, hovered, theme::accent::base())
+}
+
 /// A list row whose selection bar and washes follow `accent`, such as the
 /// request method hue.
 pub(crate) fn row_shell_for(selected: bool, accent: gpui::Rgba) -> Div {
@@ -1212,9 +1222,17 @@ pub(crate) fn status_badge(label: impl Into<SharedString>, success: bool) -> Div
 pub(crate) fn confirm_popover(
     message: impl Into<SharedString>,
     detail: Option<SharedString>,
+    cancel_focus: Option<&FocusHandle>,
     on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let cancel_button = overlay_button("confirm-popover-cancel", i18n::t(Key::CommonCancel))
+        .debug_selector(|| "confirm-popover-cancel".to_owned())
+        .on_click(move |event, window, cx| on_cancel(event, window, cx));
+    let cancel_button = match cancel_focus {
+        Some(focus) => cancel_button.track_focus(focus),
+        None => cancel_button,
+    };
     div()
         .flex()
         .flex_col()
@@ -1243,11 +1261,7 @@ pub(crate) fn confirm_popover(
                 .flex()
                 .justify_end()
                 .gap(space::S8)
-                .child(
-                    overlay_button("confirm-popover-cancel", i18n::t(Key::CommonCancel))
-                        .debug_selector(|| "confirm-popover-cancel".to_owned())
-                        .on_click(move |event, window, cx| on_cancel(event, window, cx)),
-                )
+                .child(cancel_button)
                 .child(
                     danger_button("confirm-popover-confirm", i18n::t(Key::CommonDelete))
                         .debug_selector(|| "confirm-popover-confirm".to_owned())
