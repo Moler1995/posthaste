@@ -2268,10 +2268,7 @@ impl WorkspaceStore {
                 {
                     issues.push(issue_for(
                         &document.path,
-                        format!(
-                            "request {:?} refers to unknown folder {folder_id}; moved to the collection root",
-                            summary.name
-                        ),
+                        unknown_folder_message(&summary.name, folder_id),
                     ));
                     summary.folder_id = None;
                 }
@@ -2305,10 +2302,7 @@ impl WorkspaceStore {
             {
                 issues.push(issue_for(
                     &document.path,
-                    format!(
-                        "request {:?} refers to unknown folder {folder_id}; moved to the collection root",
-                        request.name
-                    ),
+                    unknown_folder_message(&request.name, folder_id),
                 ));
                 request.folder_id = None;
             }
@@ -2999,6 +2993,9 @@ impl WorkspaceStore {
             })
             .map(|request| request.id())
             .collect();
+        // Every attempted id is skipped by the sweep below, so a failed delete
+        // is reported once and left for the next load to re-root.
+        let attempted: HashSet<Uuid> = doomed.iter().map(|id| id.as_uuid()).collect();
 
         for id in doomed {
             match self.delete_request(&loaded.collection.id, id) {
@@ -3021,7 +3018,76 @@ impl WorkspaceStore {
                 }
             }
         }
+        self.sweep_deleted_folder_documents(
+            &loaded.collection.id,
+            &removed,
+            &attempted,
+            &mut issues,
+        );
         Ok(issues)
+    }
+
+    /// Removes request documents that name a folder in `removed` but were not
+    /// part of the loaded request list, such as documents the typed loader
+    /// rejected.
+    ///
+    /// Only a syntactically valid JSON document whose `folder_id` is a UUID can
+    /// be attributed; malformed documents and documents outside the subtree
+    /// keep their bytes. Ids already attempted by the caller are skipped so a
+    /// failure is not reported twice.
+    fn sweep_deleted_folder_documents(
+        &self,
+        slug: &str,
+        removed: &HashSet<FolderId>,
+        attempted: &HashSet<Uuid>,
+        issues: &mut Vec<StorageIssue>,
+    ) {
+        let dir = match self.requests_dir(slug) {
+            Ok(dir) => dir,
+            Err(error) => {
+                issues.push(issue_for(
+                    error.path().unwrap_or(&self.root),
+                    error.detail().to_owned(),
+                ));
+                return;
+            }
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                issues.push(issue_for(&dir, error.to_string()));
+                return;
+            }
+        };
+        let documents = documents_by_stem(entries, &dir, "request", issues);
+        let candidates: Vec<(String, PathBuf)> = documents
+            .into_iter()
+            .filter(|(stem, _)| parse_request_stem(stem).is_some_and(|id| !attempted.contains(&id)))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+
+        for (stem, path) in candidates {
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(reference) = serde_json::from_slice::<FolderReference>(&bytes) else {
+                continue;
+            };
+            let Some(folder_id) = reference.folder_id else {
+                continue;
+            };
+            if !removed.contains(&folder_id) {
+                continue;
+            }
+            if let Err(error) = remove_document(&path) {
+                issues.push(issue_for(
+                    error.path().unwrap_or(&path),
+                    format!("request {stem} could not be deleted: {}", error.detail()),
+                ));
+            }
+        }
     }
 
     /// Deletes one request file, whichever container extension it uses.
@@ -3284,6 +3350,12 @@ pub fn is_valid_slug(slug: &str) -> bool {
 }
 
 /// Parses a request filename stem into the UUID used as its identity.
+/// The issue message recorded when a request names a folder the collection
+/// no longer has. Startup loading and selection loading share the wording.
+pub fn unknown_folder_message(name: &str, folder_id: FolderId) -> String {
+    format!("request {name:?} refers to unknown folder {folder_id}; moved to the collection root")
+}
+
 pub fn parse_request_stem(stem: &str) -> Option<Uuid> {
     Uuid::parse_str(stem).ok()
 }
@@ -3876,6 +3948,15 @@ pub(crate) fn documents_by_stem(
     let mut documents: Vec<(String, PathBuf)> = documents.into_iter().collect();
     documents.sort_by(|a, b| a.0.cmp(&b.0));
     documents
+}
+
+/// The one field folder deletion needs from a request document, read without
+/// enforcing the request schema so documents the typed loader rejects can
+/// still be attributed to a deleted folder.
+#[derive(serde::Deserialize)]
+struct FolderReference {
+    #[serde(default)]
+    folder_id: Option<FolderId>,
 }
 
 /// One request file found while scanning a collection's requests directory.
@@ -6885,6 +6966,19 @@ mod tests {
         let collection_path = store.collection_file(&seeded.collection.id).unwrap();
         let folders_before = entry.collection.folders.clone();
         let requests_before = entry.requests.clone();
+        let orphan_id = RequestId::new();
+        let orphan_path = store
+            .requests_dir(&seeded.collection.id)
+            .unwrap()
+            .join(format!("{orphan_id}.json"));
+        fs::write(
+            &orphan_path,
+            format!(
+                r#"{{"schema_version":1,"id":"{orphan_id}","name":"Orphan","method":"GET","url":"https://example.test/orphan","folder_id":"{}","auth":{{"type":"retired"}}}}"#,
+                seeded.tokens
+            ),
+        )
+        .unwrap();
 
         // A directory at the document path makes the atomic rename fail.
         fs::remove_file(&collection_path).unwrap();
@@ -6905,6 +6999,72 @@ mod tests {
                     .is_file()
             );
         }
+        assert!(
+            orphan_path.is_file(),
+            "a failed collection write leaves the sweep's candidates intact"
+        );
+    }
+
+    #[test]
+    fn cascade_deletion_sweeps_undecodable_orphans_and_spares_unreadable_documents() {
+        let (_dir, store) = store();
+        store.load().unwrap();
+        let seeded = seed_tree(&store);
+        let requests = store.requests_dir(&seeded.collection.id).unwrap();
+
+        // A document the typed loader rejects (an unknown auth variant) but
+        // whose folder reference is readable names a folder in the subtree.
+        let orphan_id = RequestId::new();
+        let orphan_path = requests.join(format!("{orphan_id}.json"));
+        fs::write(
+            &orphan_path,
+            format!(
+                r#"{{"schema_version":1,"id":"{orphan_id}","name":"Orphan","method":"GET","url":"https://example.test/orphan","folder_id":"{}","auth":{{"type":"retired"}}}}"#,
+                seeded.tokens
+            ),
+        )
+        .unwrap();
+
+        // A malformed document cannot be attributed and keeps its bytes.
+        let broken_path = requests.join("not-a-request.json");
+        fs::write(&broken_path, b"not json").unwrap();
+        let broken_before = fs::read(&broken_path).unwrap();
+
+        // A document outside the subtree keeps its bytes.
+        let ping_path = store
+            .request_file(&seeded.collection.id, seeded.ping.id)
+            .unwrap();
+        let ping_before = fs::read(&ping_path).unwrap();
+
+        let mut loaded = store.load().unwrap();
+        let entry = loaded_entry(&mut loaded, &seeded.collection.id);
+        assert!(
+            entry
+                .requests
+                .iter()
+                .all(|request| request.id() != orphan_id),
+            "the undecodable document has no loaded entry"
+        );
+
+        let issues = store
+            .delete_folder_subtree(entry, &[seeded.auth, seeded.tokens])
+            .unwrap();
+
+        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+        assert!(
+            !orphan_path.exists(),
+            "the undecodable but attributable orphan is deleted"
+        );
+        assert_eq!(
+            fs::read(&broken_path).unwrap(),
+            broken_before,
+            "a malformed document is left untouched"
+        );
+        assert_eq!(
+            fs::read(&ping_path).unwrap(),
+            ping_before,
+            "a document outside the subtree is untouched"
+        );
     }
 
     #[test]
