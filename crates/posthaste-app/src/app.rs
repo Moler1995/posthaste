@@ -10885,8 +10885,19 @@ impl AppState {
         };
         // The requests disappear with the delete, so their ids are read while
         // the workspace still holds them.
-        if let DeleteTarget::Selection { plan, .. } = target {
-            let outcome = self.confirm_bulk_delete(&plan, cx);
+        if let DeleteTarget::Selection { anchor, plan } = &target {
+            let anchor_exists = match anchor {
+                MoveTarget::Request { slug, id } => {
+                    self.workspace.request_entry(slug, *id).is_some()
+                }
+                MoveTarget::Folder { slug, id } => self.workspace.folder(slug, *id).is_some(),
+            };
+            if !anchor_exists {
+                self.workspace.delete_target = None;
+                cx.notify();
+                return false;
+            }
+            let outcome = self.confirm_bulk_delete(plan, cx);
             return outcome.moved > 0;
         }
         let removed_requests = self.pending_delete_request_ids();

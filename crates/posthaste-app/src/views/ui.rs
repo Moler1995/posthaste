@@ -1162,7 +1162,7 @@ pub(crate) fn row_shell(selected: bool) -> Div {
 pub(crate) fn bulk_row_shell() -> Div {
     let rest = theme::accent::subtle();
     let hovered = theme::accent_roles(theme::accent::base()).selection_hover_wash();
-    row_with_backgrounds(false, rest, hovered, theme::accent::base())
+    row_with_backgrounds(true, rest, hovered, theme::accent::base())
 }
 
 /// A list row whose selection bar and washes follow `accent`, such as the
