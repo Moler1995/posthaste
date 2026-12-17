@@ -33,4 +33,4 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
-webpki-roots = "0.26"
+webpki-roots = "1.0"
