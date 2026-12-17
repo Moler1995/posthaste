@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
+### Added
+
+- Collections sidebar multi-selection: Ctrl/Cmd+click toggles saved requests
+  and folders, Shift+click replaces the selection with the visible range,
+  Ctrl+Shift+click adds that range, and the set stays session-only, prunes
+  rows hidden by collapse or search, and clears on blank-space click or
+  Escape when no overlay is open.
+- Bulk row actions: right-clicking a multi-row selection opens a menu with
+  **Move N items…** and **Delete N items…**. The move picker excludes selected
+  folders and their subtrees, marks current parents, and reports moved and
+  failed counts; bulk delete states the normalized folder, request, collection,
+  and open-tab scope before confirming.
+- Multi-item drag with a selected-row count in the drag ghost, neutral
+  bulk-row styling with a trailing check mark, and a 24 px selection count
+  strip above the history band.
+- English and Simplified Chinese labels for the bulk selection and actions.
+
+### Fixed
+
+- Selecting a saved request whose stored folder id names a missing folder
+  re-roots it at the collection root in memory, reports a storage issue, and
+  leaves the request file untouched.
+- Cascade folder deletion sweeps undecodable request documents that reference
+  a removed folder, while leaving malformed files and documents outside the
+  deleted subtree untouched.
+
 ## [0.1.1] - 2026-12-13
 
 ### Changed
