@@ -35,7 +35,7 @@ unicode-width.workspace = true
 # The manifest is required: without it comctl32 v5 is loaded and
 # `TaskDialogIndirect` (imported by gpui) is missing, so the exe fails to start.
 # `windows-manifest` compiles the .rc through MinGW's `windres`, which must be on PATH.
-gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 # Reads the main window's HWND so the shell can own the non-client frame's hit
 # testing and resize cursor. Must match the version gpui implements.
 raw-window-handle = "0.6"
@@ -45,7 +45,7 @@ raw-window-handle = "0.6"
 embed-resource = "3.0"
 
 [target.'cfg(not(windows))'.dependencies]
-gpui = { version = "=0.2.2" }
+gpui = { version = "=0.3.0" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Reads `NSScreen.visibleFrame` so the window opens above the Dock and below
