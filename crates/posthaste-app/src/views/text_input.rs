@@ -3381,6 +3381,48 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn hover_value_line_keeps_the_card_inner_width(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("", "URL", cx));
+        cx.update(|window, app| {
+            let defaults: BTreeMap<String, String> =
+                [("host".to_owned(), "gitea.com".to_owned())].into();
+            input.update(app, |input, cx| {
+                input.set_variable_catalog(VariableCatalog::from_scopes(&defaults, None), cx);
+                input.set_content("{{host}}", window, cx);
+            });
+            window.focus(input.read(app).focus_handle());
+            window.refresh();
+            window.draw(app).clear();
+        });
+
+        let inside = cx.update(|_, app| pointer_at(input.read(app), 3));
+        move_to(&input, inside, cx);
+        settle_hover(cx);
+        cx.update(|window, app| {
+            window.refresh();
+            window.draw(app).clear();
+        });
+        cx.update(|window, app| {
+            window.refresh();
+            window.draw(app).clear();
+        });
+
+        assert!(cx.debug_bounds("variable-hover-card").is_some());
+        let value = cx
+            .debug_bounds("variable-hover-value-text")
+            .expect("the hover card paints its value line");
+        let expected = variable_assist::hover_value_width();
+        assert_eq!(
+            value.size.width, expected,
+            "the value line keeps the card's inner width instead of collapsing to a short prefix"
+        );
+        assert!(
+            value.size.width > px(60.),
+            "a normal value is not squeezed to a three-character width"
+        );
+    }
+
+    #[gpui::test]
     async fn editing_blurring_or_pressing_hides_the_hover_card(cx: &mut gpui::TestAppContext) {
         let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("", "URL", cx));
         cx.update(|window, _| window.activate_window());

@@ -8551,6 +8551,14 @@ mod tests {
             cx.debug_bounds("variable-hover-card").is_some(),
             "the root mounts the hovered field's value card"
         );
+        let value_line = cx
+            .debug_bounds("variable-hover-value-text")
+            .expect("the hover card paints its value line");
+        assert_eq!(
+            value_line.size.width,
+            crate::views::text_input::variable_assist::hover_value_width(),
+            "the hovered value line keeps the card's inner width"
+        );
 
         // Moving onto the empty part of the row leaves ordinary text. The card
         // lingers briefly in case the pointer is on its way to it.

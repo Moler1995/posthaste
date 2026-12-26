@@ -44,6 +44,45 @@ const OVERLAY_GAP: Pixels = px(4.);
 /// The hover card's fixed width, so every name gets the same proportions.
 const HOVER_CARD_WIDTH: Pixels = px(260.);
 
+/// The card's inner content width for the value line: the fixed width minus
+/// horizontal padding and the 1 px border on each side.
+pub(crate) fn hover_value_width() -> Pixels {
+    HOVER_CARD_WIDTH - space::S12 * 2. - px(2.)
+}
+
+/// The single-character suffix the hover card uses when a value is wider than
+/// the card.
+const HOVER_VALUE_ELLIPSIS: &str = "…";
+
+/// The text painted in the hover card's value line. A value that fits returns
+/// unchanged; one that is wider keeps the longest character prefix that fits
+/// beside the ellipsis suffix, so the card shows the complete value when there
+/// is room and a visible ellipsis when there is not.
+pub(crate) fn fit_hover_value(text: &str, max_width: Pixels, window: &Window) -> String {
+    let line = shape_value(text, window);
+    if line.width <= max_width {
+        return text.to_owned();
+    }
+    let suffix_width = shape_value(HOVER_VALUE_ELLIPSIS, window).width;
+    let budget = (max_width - suffix_width).max(px(0.));
+    let mut end = line.closest_index_for_x(budget).min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    loop {
+        let mut fitted = String::with_capacity(end + HOVER_VALUE_ELLIPSIS.len());
+        fitted.push_str(&text[..end]);
+        fitted.push_str(HOVER_VALUE_ELLIPSIS);
+        if shape_value(&fitted, window).width <= max_width || end == 0 {
+            return fitted;
+        }
+        end = text[..end]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+    }
+}
+
 /// How long the hover card outlives the pointer leaving the field, so the
 /// pointer can cross the gap onto the card. The card pins the hover when it
 /// arrives, which cancels the close.
@@ -1066,6 +1105,157 @@ pub(crate) struct HoverCardHandlers {
     pub on_double_click: PointerHandler,
 }
 
+/// Builds the hover card's value row: the shaped value, its selection wash,
+/// pointer selection mapping, and the tooltip for an over-wide value.
+fn hover_value_row(
+    hover: &HoverState,
+    detail: &HoverDetail,
+    roles: theme::AccentRoles,
+    value_color: gpui::Rgba,
+    handlers: HoverCardHandlers,
+    window: &Window,
+) -> AnyElement {
+    // Shape the full value once for the tooltip threshold, then fit what the
+    // card paints. The value line is ellipsized in Rust rather than with
+    // gpui's text_ellipsis: gpui 0.2.2 mutates the shared runs on a zero-width
+    // intrinsic measure pass, which would leave only the 3-byte ellipsis run
+    // for the later real-width shape.
+    let value_width = hover_value_width();
+    let value_line = shape_value(&detail.value, window);
+    let fits = value_line.width <= value_width;
+    let display_value = if fits {
+        detail.value.clone()
+    } else {
+        fit_hover_value(&detail.value, value_width, window)
+    };
+    let display_line = shape_value(&display_value, window);
+    let selectable_len = if fits {
+        detail.value.len()
+    } else {
+        display_value
+            .len()
+            .saturating_sub(HOVER_VALUE_ELLIPSIS.len())
+    };
+
+    // The pointer's x has to become a byte offset inside the value, so the
+    // value row records its own window rectangle while it lays out.
+    let value_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+    let measure_bounds = value_bounds.clone();
+    let measure = canvas(
+        move |bounds, _, _| measure_bounds.set(Some(bounds)),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+
+    let dragging = Rc::new(Cell::new(false));
+    let click = {
+        let text = display_value.clone();
+        let bounds = value_bounds.clone();
+        let dragging = dragging.clone();
+        let on_start = handlers.on_select_start.clone();
+        let on_double = handlers.on_double_click.clone();
+        move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+            // A double-click means the whole value, not the byte under it.
+            if event.click_count >= 2 {
+                dragging.set(false);
+                on_double(window, cx);
+                return;
+            }
+            let Some(bounds) = bounds.get() else {
+                return;
+            };
+            dragging.set(true);
+            let offset = value_index_for_x(&text, event.position.x - bounds.left(), window)
+                .min(selectable_len);
+            on_start(offset, window, cx);
+        }
+    };
+    let drag = {
+        let text = display_value.clone();
+        let bounds = value_bounds.clone();
+        let dragging = dragging.clone();
+        let on_extend = handlers.on_select_extend.clone();
+        move |event: &MouseMoveEvent, window: &mut Window, cx: &mut App| {
+            if !dragging.get() {
+                return;
+            }
+            let Some(bounds) = bounds.get() else {
+                return;
+            };
+            let offset = value_index_for_x(&text, event.position.x - bounds.left(), window)
+                .min(selectable_len);
+            on_extend(offset, window, cx);
+        }
+    };
+    let make_release = || {
+        let dragging = dragging.clone();
+        let on_end = handlers.on_select_end.clone();
+        move |_: &MouseUpEvent, window: &mut Window, cx: &mut App| {
+            if dragging.replace(false) {
+                on_end(window, cx);
+            }
+        }
+    };
+    let release = make_release();
+    // A release outside the row still ends the drag; both take their own
+    // closure because each handler owns one.
+    let release_out = make_release();
+
+    let mut value_row = div()
+        .id("variable-hover-value")
+        .debug_selector(|| "variable-hover-value".to_owned())
+        .relative()
+        .w(value_width)
+        .overflow_hidden()
+        .cursor(CursorStyle::IBeam)
+        .on_mouse_down(MouseButton::Left, click)
+        .on_mouse_move(drag)
+        .on_mouse_up(MouseButton::Left, release)
+        .on_mouse_up_out(MouseButton::Left, release_out)
+        .child(measure);
+    // A value too wide for the card is ellipsized. Hovering it shows the whole
+    // value, so a long URL or token can be read without copying it first.
+    if detail.defined && !fits {
+        let value = detail.value.clone();
+        value_row =
+            value_row.tooltip(move |_, cx| cx.new(|_| ui::TextTooltip::new(value.clone())).into());
+    }
+    let selection = hover
+        .selection
+        .clone()
+        .filter(|range| detail.defined && !range.is_empty());
+    if let Some(range) = selection {
+        let start = range.start.min(selectable_len);
+        let end = range.end.min(selectable_len);
+        let left = display_line.x_for_index(start);
+        let right = display_line.x_for_index(end);
+        value_row = value_row.child(
+            div()
+                .absolute()
+                .top_0()
+                .left(left)
+                .w((right - left).max(px(0.)))
+                .h(resolve_type_role(type_role::CODE_COMPACT).line_height())
+                .bg(roles.selection_wash()),
+        );
+    }
+    let value_row = value_row.child(
+        div()
+            .debug_selector(|| "variable-hover-value-text".to_owned())
+            .w_full()
+            .whitespace_nowrap()
+            // The value is what gets substituted, so it reads in the code face
+            // like every other value in the app.
+            .text_role(type_role::CODE_COMPACT)
+            .text_color(value_color)
+            .child(display_value),
+    );
+    value_row.into_any_element()
+}
+
 /// Renders the hovered placeholder's name, scope, and current value.
 ///
 /// The card stays open while the pointer is over it, so its value can be read
@@ -1093,121 +1283,9 @@ pub(crate) fn hover_card(
         theme::text::tertiary()
     };
 
-    // The pointer's x has to become a byte offset inside the value, so the
-    // value row records its own window rectangle while it lays out.
-    let value_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
-    let measure_bounds = value_bounds.clone();
-    let measure = canvas(
-        move |bounds, _, _| measure_bounds.set(Some(bounds)),
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full();
+    let on_hover = handlers.on_hover.clone();
+    let value_row = hover_value_row(hover, &detail, roles, value_color, handlers, window);
 
-    let dragging = Rc::new(Cell::new(false));
-    let click = {
-        let text = detail.value.clone();
-        let bounds = value_bounds.clone();
-        let dragging = dragging.clone();
-        let on_start = handlers.on_select_start.clone();
-        let on_double = handlers.on_double_click.clone();
-        move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
-            // A double-click means the whole value, not the byte under it.
-            if event.click_count >= 2 {
-                dragging.set(false);
-                on_double(window, cx);
-                return;
-            }
-            let Some(bounds) = bounds.get() else {
-                return;
-            };
-            dragging.set(true);
-            let offset = value_index_for_x(&text, event.position.x - bounds.left(), window);
-            on_start(offset, window, cx);
-        }
-    };
-    let drag = {
-        let text = detail.value.clone();
-        let bounds = value_bounds.clone();
-        let dragging = dragging.clone();
-        let on_extend = handlers.on_select_extend.clone();
-        move |event: &MouseMoveEvent, window: &mut Window, cx: &mut App| {
-            if !dragging.get() {
-                return;
-            }
-            let Some(bounds) = bounds.get() else {
-                return;
-            };
-            let offset = value_index_for_x(&text, event.position.x - bounds.left(), window);
-            on_extend(offset, window, cx);
-        }
-    };
-    let make_release = || {
-        let dragging = dragging.clone();
-        let on_end = handlers.on_select_end.clone();
-        move |_: &MouseUpEvent, window: &mut Window, cx: &mut App| {
-            if dragging.replace(false) {
-                on_end(window, cx);
-            }
-        }
-    };
-    let release = make_release();
-    // A release outside the row still ends the drag; both take their own
-    // closure because each handler owns one.
-    let release_out = make_release();
-
-    let mut value_row = div()
-        .id("variable-hover-value")
-        .relative()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .cursor(CursorStyle::IBeam)
-        .on_mouse_down(MouseButton::Left, click)
-        .on_mouse_move(drag)
-        .on_mouse_up(MouseButton::Left, release)
-        .on_mouse_up_out(MouseButton::Left, release_out)
-        .child(measure);
-    // One shaped line serves both the selection wash and the truncation test.
-    let value_line = shape_value(&detail.value, window);
-    // A value too wide for the card is ellipsized. Hovering it shows the whole
-    // value, so a long URL or token can be read without copying it first.
-    let value_width = HOVER_CARD_WIDTH - space::S12 * 2. - px(2.);
-    if detail.defined && value_line.width > value_width {
-        let value = detail.value.clone();
-        value_row =
-            value_row.tooltip(move |_, cx| cx.new(|_| ui::TextTooltip::new(value.clone())).into());
-    }
-    let selection = hover
-        .selection
-        .clone()
-        .filter(|range| detail.defined && !range.is_empty());
-    if let Some(range) = selection {
-        let left = value_line.x_for_index(range.start.min(detail.value.len()));
-        let right = value_line.x_for_index(range.end.min(detail.value.len()));
-        value_row = value_row.child(
-            div()
-                .absolute()
-                .top_0()
-                .left(left)
-                .w((right - left).max(px(0.)))
-                .h(resolve_type_role(type_role::CODE_COMPACT).line_height())
-                .bg(roles.selection_wash()),
-        );
-    }
-    let value_row = value_row.child(
-        div()
-            .min_w(px(0.))
-            .text_ellipsis()
-            // The value is what gets substituted, so it reads in the code face
-            // like every other value in the app.
-            .text_role(type_role::CODE_COMPACT)
-            .text_color(value_color)
-            .child(detail.value),
-    );
-
-    let on_hover = handlers.on_hover;
     overlay_frame(
         anchor,
         div()
@@ -1376,6 +1454,8 @@ fn scope_message(scope: VariableScope) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     fn catalog() -> VariableCatalog {
@@ -1819,6 +1899,56 @@ mod tests {
                 value: "e".to_owned(),
                 defined: true,
             }
+        );
+    }
+
+    #[test]
+    fn hover_detail_keeps_values_longer_than_three_characters() {
+        let defaults = BTreeMap::new();
+        let environment: BTreeMap<String, String> =
+            [("host".to_owned(), "gitea.com".to_owned())].into();
+        let catalog = VariableCatalog::from_scopes(&defaults, Some(&environment));
+        assert_eq!(
+            hover_detail(&catalog, "host"),
+            HoverDetail {
+                scope: "environment",
+                value: "gitea.com".to_owned(),
+                defined: true,
+            }
+        );
+
+        let defaults: BTreeMap<String, String> =
+            [("host".to_owned(), "example.com".to_owned())].into();
+        let catalog = VariableCatalog::from_scopes(&defaults, None);
+        assert_eq!(
+            hover_detail(&catalog, "host"),
+            HoverDetail {
+                scope: "default",
+                value: "example.com".to_owned(),
+                defined: true,
+            }
+        );
+    }
+
+    #[gpui::test]
+    async fn fit_hover_value_keeps_fitting_values_whole_and_ellipsizes_over_wide_ones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_input, cx) = cx.add_window_view(|_, cx| TextInput::new("", "URL", cx));
+        let (gitea, example, long) = cx.update(|window, _| {
+            let max = hover_value_width();
+            (
+                fit_hover_value("gitea.com", max, window),
+                fit_hover_value("example.com", max, window),
+                fit_hover_value(&"www.".repeat(40), max, window),
+            )
+        });
+        assert_eq!(gitea, "gitea.com");
+        assert_eq!(example, "example.com");
+        assert!(long.ends_with('…'), "an over-wide value keeps an ellipsis");
+        assert!(
+            long.chars().count() < "www.".repeat(40).chars().count(),
+            "the over-wide value is shortened"
         );
     }
 
