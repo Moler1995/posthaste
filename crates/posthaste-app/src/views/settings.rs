@@ -6,13 +6,14 @@
 //! presents the preferences; it owns no settings state of its own.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Entity, IntoElement, div, px};
+use gpui::{AnyElement, Entity, IntoElement, SharedString, div, px};
 use posthaste_core::preferences::{Preferences, ThemeChoice};
 
 use crate::app::{AppState, NumberSetting, SettingsNumbers};
 use crate::i18n::{self, Key, Lang};
 use crate::metrics::{TypeStyle as _, layout, space, type_role};
 use crate::theme;
+use crate::update::UpdateStatus;
 
 use super::scrollbar::{SCROLLBAR_THICKNESS, ScrollSource, Scrollbars, scroll_frame};
 use super::text_input::TextInput;
@@ -85,7 +86,13 @@ pub(crate) fn settings_modal(
                     &numbers,
                     shell.clone(),
                 ))
-                .child(history_section(&numbers, shell.clone())),
+                .child(history_section(&numbers, shell.clone()))
+                .child(updates_section(
+                    section_state.clone(),
+                    app.update_state().status.clone(),
+                    &preferences,
+                    shell.clone(),
+                )),
         )
         .flex()
         .flex_col()
@@ -314,6 +321,205 @@ fn history_section(numbers: &SettingsNumbers, shell: Entity<super::AppShell>) ->
             shell,
         ),
     )
+}
+
+fn updates_section(
+    state: Entity<AppState>,
+    status: UpdateStatus,
+    preferences: &Preferences,
+    shell: Entity<super::AppShell>,
+) -> AnyElement {
+    let auto = preferences.updates.auto_check;
+    let auto_segments = [
+        update_auto_segment(
+            state.clone(),
+            false,
+            "settings-auto-update-off",
+            Key::CommonOff,
+            !auto,
+        ),
+        update_auto_segment(
+            state.clone(),
+            true,
+            "settings-auto-update-on",
+            Key::CommonOn,
+            auto,
+        ),
+    ];
+    let check_state = state.clone();
+    let check_button = ui::ghost_button("settings-check-updates", i18n::t(Key::ActionCheckUpdates))
+        .debug_selector(|| "settings-check-updates".to_owned())
+        .h(px(26.))
+        .px(space::S8)
+        .text_role(type_role::MICRO)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            check_state.update(cx, |state, cx| state.check_for_updates(true, cx));
+        });
+    let _ = shell;
+
+    let version_row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(space::S12)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_role(type_role::BODY)
+                        .text_color(theme::text::primary())
+                        .child(i18n::t(Key::SettingCurrentVersion)),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "settings-current-version".to_owned())
+                        .text_role(type_role::MICRO)
+                        .text_color(theme::text::tertiary())
+                        .child(env!("CARGO_PKG_VERSION")),
+                ),
+        )
+        .child(check_button);
+
+    let status_row = update_status_row(state, status);
+    section(
+        Key::SectionUpdates,
+        div()
+            .flex()
+            .flex_col()
+            .gap(space::S12)
+            .child(setting_row(
+                Key::SettingAutoUpdate,
+                Key::SettingAutoUpdateHint,
+                ui::segmented_control(false, theme::accent::base()).children(auto_segments),
+            ))
+            .child(version_row)
+            .children(status_row),
+    )
+}
+
+fn update_auto_segment(
+    state: Entity<AppState>,
+    enabled: bool,
+    id: &'static str,
+    label: Key,
+    selected: bool,
+) -> AnyElement {
+    ui::segment(id, i18n::t(label), selected)
+        .debug_selector(move || id.to_owned())
+        .on_click(move |_, _, cx| {
+            state.update(cx, |state, cx| {
+                state.update_preferences(cx, |preferences| {
+                    preferences.updates.auto_check = enabled;
+                });
+            });
+        })
+        .into_any_element()
+}
+
+fn update_action_button(
+    state: Entity<AppState>,
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+    action: fn(&mut AppState, &mut gpui::Context<AppState>),
+) -> AnyElement {
+    ui::ghost_button(id, label)
+        .debug_selector(move || id.to_owned())
+        .h(px(26.))
+        .px(space::S8)
+        .text_role(type_role::MICRO)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            state.update(cx, action);
+        })
+        .into_any_element()
+}
+
+fn update_status_row(state: Entity<AppState>, status: UpdateStatus) -> Option<AnyElement> {
+    let (message, actions): (SharedString, Vec<AnyElement>) = match status {
+        UpdateStatus::Idle => return None,
+        UpdateStatus::Checking => (
+            i18n::msg(i18n::MessageKey::UpdateChecking, &[]).into(),
+            vec![],
+        ),
+        UpdateStatus::UpToDate => (
+            i18n::msg(i18n::MessageKey::UpdateUpToDate, &[]).into(),
+            vec![],
+        ),
+        UpdateStatus::Available { version, .. } => (
+            i18n::msg(i18n::MessageKey::UpdateAvailable, &[&version]).into(),
+            vec![
+                update_action_button(
+                    state.clone(),
+                    "settings-update-download",
+                    i18n::t(Key::UpdateDownloadInstall),
+                    AppState::download_update,
+                ),
+                update_action_button(
+                    state.clone(),
+                    "settings-update-notes",
+                    i18n::t(Key::UpdateNotes),
+                    |state, _| state.open_update_notes(),
+                ),
+                update_action_button(
+                    state.clone(),
+                    "settings-update-later",
+                    i18n::t(Key::UpdateLater),
+                    AppState::update_later,
+                ),
+                update_action_button(
+                    state.clone(),
+                    "settings-update-skip",
+                    i18n::t(Key::UpdateSkip),
+                    AppState::update_skip,
+                ),
+            ],
+        ),
+        UpdateStatus::Downloading {
+            downloaded, total, ..
+        } => (
+            i18n::msg(i18n::MessageKey::UpdateDownloading, &[&downloaded, &total]).into(),
+            vec![],
+        ),
+        UpdateStatus::Installing { version } => (
+            i18n::msg(i18n::MessageKey::UpdateInstalling, &[&version]).into(),
+            vec![],
+        ),
+        UpdateStatus::Failed { message } => (
+            i18n::msg(i18n::MessageKey::UpdateFailed, &[&message]).into(),
+            vec![update_action_button(
+                state.clone(),
+                "settings-update-retry",
+                i18n::t(Key::UpdateRetry),
+                AppState::update_retry,
+            )],
+        ),
+    };
+    let mut row = div()
+        .debug_selector(|| "settings-update-status".to_owned())
+        .flex()
+        .flex_col()
+        .gap(space::S8)
+        .child(
+            div()
+                .text_role(type_role::MICRO)
+                .text_color(theme::text::secondary())
+                .child(message),
+        );
+    if !actions.is_empty() {
+        row = row.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(space::S8)
+                .children(actions),
+        );
+    }
+    Some(row.into_any_element())
 }
 
 fn section(title: Key, body: impl IntoElement) -> AnyElement {

@@ -261,6 +261,27 @@ jobs:
           sha256sum posthaste-* > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Generate and sign update manifest
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPDATE_SIGNING_KEY:-}" ]; then
+            echo "UPDATE_SIGNING_KEY secret is required to publish an update manifest." >&2
+            exit 1
+          fi
+          key_file=$(mktemp)
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key_file"
+          chmod 600 "$key_file"
+          python3 scripts/generate-update-manifest.py \
+            --tag "${GITHUB_REF_NAME}" \
+            --assets-dir release-assets \
+            --signing-key "$key_file"
+          test -s release-assets/update-manifest.json
+          test "$(wc -c < release-assets/update-manifest.sig)" -eq 64
+
       - name: Render release notes
         shell: bash
         run: |
@@ -276,11 +297,22 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          assets=(release-assets/posthaste-* release-assets/SHA256SUMS)
-          if [ ${#assets[@]} -lt 2 ]; then
-            echo "Expected the Windows and macOS archives plus the checksum file." >&2
-            exit 1
-          fi
+          assets=(release-assets/posthaste-* release-assets/SHA256SUMS release-assets/update-manifest.json release-assets/update-manifest.sig)
+          for required in posthaste-\*-windows-x86_64.zip posthaste-\*-windows-x86_64-setup.exe posthaste-\*-macos-universal.zip; do
+            shopt -s nullglob
+            matches=(release-assets/$required)
+            shopt -u nullglob
+            if [ ${#matches[@]} -eq 0 ]; then
+              echo "Missing required release asset matching $required" >&2
+              exit 1
+            fi
+          done
+          for required in release-assets/SHA256SUMS release-assets/update-manifest.json release-assets/update-manifest.sig; do
+            if [ ! -s "$required" ]; then
+              echo "Missing required release metadata file $required" >&2
+              exit 1
+            fi
+          done
 
           # A re-run replaces the assets and notes of the existing release
           # instead of failing on the tag or creating a second release.

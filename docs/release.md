@@ -144,6 +144,38 @@ warns after a download; the release notes explain the right-click Open and
 `sh scripts/build-macos-dist.sh --package-only <binary>` packages an existing
 executable without building, which is useful for checking the bundle layout.
 
+## Update manifest and signing
+
+Every release also publishes `update-manifest.json` and a detached 64-byte
+Ed25519 signature `update-manifest.sig`. The manifest lists the release
+version, notes URL, and each platform asset URL, SHA-256, and byte size. The
+app embeds the raw public key (`UPDATE_PUBLIC_KEY_BASE64` in
+`crates/posthaste-core/src/update.rs`) and verifies the signature over the
+exact manifest bytes before trusting the manifest.
+
+The `publish` job requires an `UPDATE_SIGNING_KEY` Actions secret containing
+the PEM private key. Generate a key pair once:
+
+```sh
+openssl genpkey -algorithm ED25519 -out update-key.pem
+openssl pkey -in update-key.pem -pubout -outform DER | tail -c 32 | base64
+```
+
+Put the PEM text in the repository secret `UPDATE_SIGNING_KEY`, and put the
+base64 raw public key in `UPDATE_PUBLIC_KEY_BASE64`. A missing secret fails the
+publish job before any release is created.
+
+To verify a downloaded manifest locally:
+
+```sh
+openssl pkeyutl -verify -rawin -pubin -inkey update-public.pem \
+  -in update-manifest.json -sigfile update-manifest.sig
+```
+
+`update-manifest.sig` is 64 raw bytes; the app checks the signature first, then
+validates the schema, version, release URLs, asset sizes, and SHA-256 digests.
+See `scripts/generate-update-manifest.py` for the exact manifest shape.
+
 ## Shader compilation without the Windows SDK
 
 In release mode gpui precompiles its HLSL shaders during the build. Its build
