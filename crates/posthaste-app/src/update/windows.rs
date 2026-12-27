@@ -202,23 +202,43 @@ fn find_portable_exe(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn portable_extract_script(zip: &Path, destination: &Path) -> String {
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+try {{
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory({zip}, {destination})
+}} catch {{
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}}
+"#,
+        zip = ps_quote(zip),
+        destination = ps_quote(destination),
+    )
+}
+
 fn extract_portable_exe(zip: &Path, base: &Path) -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
         let dir = posthaste_core::update::create_update_temp_dir(base)
             .map_err(|error| error.to_string())?;
         let destination = dir.path().join("portable");
-        let command = format!(
-            "Expand-Archive -LiteralPath {} -DestinationPath {} -Force",
-            ps_quote(zip),
-            ps_quote(&destination)
-        );
-        let status = Command::new("powershell.exe")
+        std::fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
+        let command = portable_extract_script(zip, &destination);
+        let output = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &command])
-            .status()
+            .output()
             .map_err(|error| error.to_string())?;
-        if !status.success() {
-            return Err("could not extract the portable archive".to_owned());
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            let message = message.trim();
+            return Err(if message.is_empty() {
+                "could not extract the portable archive".to_owned()
+            } else {
+                format!("could not extract the portable archive: {message}")
+            });
         }
         let exe = find_portable_exe(&destination)
             .ok_or_else(|| "portable archive does not contain posthaste.exe".to_owned())?;
@@ -334,6 +354,19 @@ mod tests {
         assert!(portable.contains("status='failed'"));
     }
 
+    #[test]
+    fn portable_extract_script_stops_on_errors_and_quotes_paths() {
+        let script = portable_extract_script(
+            Path::new(r"C:\Users\O'Neil\portable.zip"),
+            Path::new(r"C:\Users\O'Neil\updates\portable"),
+        );
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(script.contains("O''Neil"));
+        assert!(script.contains("System.IO.Compression.ZipFile"));
+        assert!(script.contains("ExtractToDirectory"));
+        assert!(script.contains("exit 1"));
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn extracts_portable_exe_from_archive() {
@@ -343,7 +376,7 @@ mod tests {
         std::fs::write(stage.join("posthaste.exe"), b"new exe").expect("exe");
         let zip = dir.path().join("portable.zip");
         let command = format!(
-            "Compress-Archive -Path {} -DestinationPath {} -Force",
+            "$ErrorActionPreference = 'Stop'; Compress-Archive -Path {} -DestinationPath {} -Force",
             ps_quote(&stage.join("posthaste.exe")),
             ps_quote(&zip)
         );
