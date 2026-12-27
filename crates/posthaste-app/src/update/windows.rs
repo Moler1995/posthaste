@@ -182,6 +182,26 @@ fn run_powershell(script: &str) -> Result<(), String> {
     }
 }
 
+fn find_portable_exe(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.file_name().is_some_and(|name| name == "posthaste.exe") {
+            return Some(path);
+        }
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && let Some(found) = find_portable_exe(&path)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn extract_portable_exe(zip: &Path, base: &Path) -> Result<PathBuf, String> {
     #[cfg(target_os = "windows")]
     {
@@ -200,10 +220,8 @@ fn extract_portable_exe(zip: &Path, base: &Path) -> Result<PathBuf, String> {
         if !status.success() {
             return Err("could not extract the portable archive".to_owned());
         }
-        let exe = destination.join("posthaste.exe");
-        if !exe.is_file() {
-            return Err("portable archive does not contain posthaste.exe".to_owned());
-        }
+        let exe = find_portable_exe(&destination)
+            .ok_or_else(|| "portable archive does not contain posthaste.exe".to_owned())?;
         let _ = dir.keep();
         Ok(exe)
     }
