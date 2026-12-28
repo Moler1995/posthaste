@@ -319,6 +319,11 @@ impl TextInput {
         self.chrome
     }
 
+    #[cfg(test)]
+    pub(crate) fn text_role(&self) -> TypeRole {
+        self.text_role
+    }
+
     /// Updates the focus accent, repainting only when it changes.
     pub fn set_accent(&mut self, accent: Rgba, cx: &mut Context<Self>) {
         if self.accent != accent {

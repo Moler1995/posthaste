@@ -10279,7 +10279,7 @@ impl AppState {
             let cancel_shell = shell.clone();
             let blur_shell = shell.clone();
             TextInput::new(current_name, i18n::t(Key::PlaceholderName), cx)
-                .with_text_role(metrics::type_role::FIELD)
+                .with_text_role(metrics::type_role::FIELD_COMPACT)
                 .on_submit(move |text, window, cx| {
                     if let Some(shell) = submit_shell.upgrade() {
                         shell.update(cx, |shell, cx| {
@@ -12760,13 +12760,23 @@ mod tests {
         let path = store
             .request_file(&collection.id, request.id)
             .expect("request path");
-        let modified = |path: &std::path::Path| {
-            std::fs::metadata(path)
-                .and_then(|metadata| metadata.modified())
-                .expect("request mtime")
-        };
-        let before_file = modified(&path);
+        let before_bytes = std::fs::read(&path).expect("request bytes before");
         let before_signature = store.structure_signature().expect("signature before");
+
+        // A structural change that does not depend on filesystem timestamp
+        // granularity: some filesystems (notably Windows CI) can stamp the
+        // rewrite with the same mtime. Adding a request file changes the
+        // request-file set in the signature with certainty.
+        store
+            .create_request(&collection.id, "External")
+            .expect("external request");
+        assert_ne!(
+            before_signature,
+            store
+                .structure_signature()
+                .expect("signature after external change"),
+            "an external request changes the structure signature"
+        );
 
         let mut edited = request.clone();
         edited.name = "Edited in the app".into();
@@ -12777,15 +12787,15 @@ mod tests {
             })
         });
 
+        let after_bytes = std::fs::read(&path).expect("request bytes after");
         assert_ne!(
-            before_file,
-            modified(&path),
+            before_bytes, after_bytes,
             "the save rewrote the request document"
         );
-        assert_ne!(
-            before_signature,
-            store.structure_signature().expect("signature after"),
-            "the atomic rewrite moved the directory stamp"
+        let saved = std::fs::read_to_string(&path).expect("saved request text");
+        assert!(
+            saved.contains("Edited in the app"),
+            "the saved document carries the edited name"
         );
         assert!(
             !cx.update(|app| state.update(app, |state, _| state.workspace.structure_changed())),

@@ -297,7 +297,7 @@ impl ShellWidgets {
         let weak_state = state.downgrade();
         let sidebar_search = cx.new(move |cx| {
             TextInput::new("", crate::i18n::t(crate::i18n::Key::PlaceholderSearch), cx)
-                .with_text_role(type_role::FIELD)
+                .with_text_role(type_role::FIELD_COMPACT)
                 .on_change(move |text, _window, cx| {
                     if let Some(state) = weak_state.upgrade() {
                         state.update(cx, |state, cx| state.set_sidebar_filter(text, cx));

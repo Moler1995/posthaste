@@ -343,6 +343,9 @@ pub mod type_role {
     pub const PANE_TITLE: TypeRole = TypeRole::new(16., 24., FontWeight::SEMIBOLD, false);
     /// `Headers`, `Body`, `History` — sentence-case copy at the call site.
     pub const SECTION: TypeRole = TypeRole::new(13., 20., FontWeight::SEMIBOLD, false);
+    /// Sidebar collection, folder, request, and environment labels. Compact
+    /// enough that navigation does not outgrow the section headers above it.
+    pub const SIDEBAR_ITEM: TypeRole = TypeRole::new(13., 20., FontWeight::NORMAL, false);
     /// Default UI text, with the 1.64 line height wrapped prose needs.
     pub const BODY: TypeRole = TypeRole::new(14., 23., FontWeight::NORMAL, false);
     /// Body copy that must stand out from the prose around it, such as an
@@ -352,6 +355,8 @@ pub mod type_role {
     /// the control's vertical padding keeps the standard 32 px control height,
     /// one pixel below `BODY` so a single-line field never outgrows its shell.
     pub const FIELD: TypeRole = TypeRole::new(14., 22., FontWeight::NORMAL, false);
+    /// Search and inline rename fields inside the compact sidebar surface.
+    pub const FIELD_COMPACT: TypeRole = TypeRole::new(13., 20., FontWeight::NORMAL, false);
     /// Duration, size, timestamps, hints.
     pub const META: TypeRole = TypeRole::new(13., 20., FontWeight::NORMAL, false);
     /// Badges and shortcut hints. The weight is the body weight: the many small
@@ -524,7 +529,7 @@ pub mod layout {
     /// Narrowest sidebar the user can drag to. The sidebar's rows, search field,
     /// and footer keep their layout at this width, so it is the floor rather
     /// than a point where content starts to overflow.
-    pub const SIDEBAR_MIN: Pixels = px(220.);
+    pub const SIDEBAR_MIN: Pixels = px(248.);
     /// Widest sidebar the user can drag to, before the window-aware cap. On a
     /// window narrower than 1232 px the cap is lower, so the request and
     /// response panes keep their minimum widths.
@@ -541,6 +546,15 @@ pub mod layout {
     pub const CARD_PADDING: Pixels = px(16.);
     /// Row padding.
     pub const ROW_PADDING: Pixels = px(8.);
+    /// Sidebar content inset from the left row surface edge: the 2 px row
+    /// border plus the 8 px row padding, shared by headers and tree rows.
+    pub const SIDEBAR_CONTENT_INSET_LEFT: Pixels = px(10.);
+    /// Sidebar content inset from the right row surface edge.
+    pub const SIDEBAR_CONTENT_INSET_RIGHT: Pixels = px(8.);
+    /// Fixed sidebar metadata column for request methods and counts.
+    pub const SIDEBAR_META_COLUMN: Pixels = px(56.);
+    /// Width of a sidebar row's trailing menu button.
+    pub const SIDEBAR_ROW_ACTION: Pixels = px(20.);
     /// Gap between sections.
     pub const SECTION_GAP: Pixels = px(20.);
     /// Gap between a label and its control.
@@ -565,6 +579,10 @@ pub mod layout {
     pub const TREE_INDENT_MAX: Pixels = px(72.);
     /// Fixed disclosure-control column before a folder name.
     pub const TREE_CHEVRON: Pixels = px(20.);
+    /// Fixed leading slot before a tree label: the disclosure column plus the
+    /// 6 px gap. A request reserves the same slot so its name stays on the
+    /// folder-name axis at equal depth.
+    pub const TREE_LEADING_SLOT: Pixels = px(26.);
 
     /// Inset applied inside a tree row at `depth`, where the collection row is
     /// depth 0 and its direct children are depth 1.
@@ -702,6 +720,7 @@ mod tests {
         assert_role(type_role::DISPLAY, 20., 28., FontWeight::SEMIBOLD, false);
         assert_role(type_role::PANE_TITLE, 16., 24., FontWeight::SEMIBOLD, false);
         assert_role(type_role::SECTION, 13., 20., FontWeight::SEMIBOLD, false);
+        assert_role(type_role::SIDEBAR_ITEM, 13., 20., FontWeight::NORMAL, false);
         assert_role(type_role::BODY, 14., 23., FontWeight::NORMAL, false);
         assert_role(
             type_role::BODY_STRONG,
@@ -711,6 +730,13 @@ mod tests {
             false,
         );
         assert_role(type_role::FIELD, 14., 22., FontWeight::NORMAL, false);
+        assert_role(
+            type_role::FIELD_COMPACT,
+            13.,
+            20.,
+            FontWeight::NORMAL,
+            false,
+        );
         assert_role(type_role::META, 13., 20., FontWeight::NORMAL, false);
         assert_role(type_role::MICRO, 12., 18., FontWeight::NORMAL, false);
         assert_role(
@@ -736,6 +762,8 @@ mod tests {
         // "fix" these collisions by accident.
         assert_eq!(type_role::SECTION, type_role::ACTION);
         assert_eq!(type_role::CONTROL, type_role::META);
+        assert_eq!(type_role::SIDEBAR_ITEM, type_role::CONTROL);
+        assert_eq!(type_role::FIELD_COMPACT, type_role::CONTROL);
 
         // The two collisions still read differently: a section label is
         // heavier than the metadata under it.
@@ -766,9 +794,11 @@ mod tests {
                 type_role::DISPLAY,
                 type_role::PANE_TITLE,
                 type_role::SECTION,
+                type_role::SIDEBAR_ITEM,
                 type_role::BODY,
                 type_role::BODY_STRONG,
                 type_role::FIELD,
+                type_role::FIELD_COMPACT,
                 type_role::META,
                 type_role::MICRO,
                 type_role::MICRO_STRONG,
@@ -801,9 +831,11 @@ mod tests {
             type_role::DISPLAY,
             type_role::PANE_TITLE,
             type_role::SECTION,
+            type_role::SIDEBAR_ITEM,
             type_role::BODY,
             type_role::BODY_STRONG,
             type_role::FIELD,
+            type_role::FIELD_COMPACT,
             type_role::META,
             type_role::MICRO,
             type_role::MICRO_STRONG,
@@ -827,6 +859,8 @@ mod tests {
             type_role::BODY,
             type_role::BODY_STRONG,
             type_role::FIELD,
+            type_role::FIELD_COMPACT,
+            type_role::SIDEBAR_ITEM,
             type_role::CODE,
         ] {
             assert!(
@@ -1014,6 +1048,8 @@ mod tests {
         assert_eq!(layout::TREE_INDENT, px(12.));
         assert_eq!(layout::TREE_INDENT_MAX, px(72.));
         assert_eq!(layout::TREE_CHEVRON, px(20.));
+        assert_eq!(layout::TREE_LEADING_SLOT, px(26.));
+        assert_eq!(layout::TREE_CHEVRON + space::S6, layout::TREE_LEADING_SLOT);
         assert_eq!(layout::TREE_INDENT * 6., layout::TREE_INDENT_MAX);
 
         assert_eq!(layout::tree_indent(0), px(0.));
@@ -1034,7 +1070,7 @@ mod tests {
             "a tree item is its row plus the existing gap below it"
         );
         assert_eq!(layout::SIDEBAR, px(272.));
-        assert_eq!(layout::SIDEBAR_MIN, px(220.));
+        assert_eq!(layout::SIDEBAR_MIN, px(248.));
         assert_eq!(layout::SIDEBAR_MAX, px(480.));
         assert!(layout::SIDEBAR_MIN < layout::SIDEBAR);
         assert!(layout::SIDEBAR < layout::SIDEBAR_MAX);
@@ -1044,6 +1080,10 @@ mod tests {
         assert_eq!(layout::PANEL_FOOTER, px(28.));
         assert_eq!(layout::COMMAND_BAR, px(40.));
         assert_eq!(layout::COLUMN_INSET, px(8.));
+        assert_eq!(layout::SIDEBAR_CONTENT_INSET_LEFT, px(10.));
+        assert_eq!(layout::SIDEBAR_CONTENT_INSET_RIGHT, px(8.));
+        assert_eq!(layout::SIDEBAR_META_COLUMN, px(56.));
+        assert_eq!(layout::SIDEBAR_ROW_ACTION, px(20.));
         assert_eq!(layout::METHOD_TRIGGER, px(88.));
         assert_eq!(layout::SEND, px(76.));
         assert_eq!(layout::COPY_BODY, px(84.));
