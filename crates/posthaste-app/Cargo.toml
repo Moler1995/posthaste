@@ -23,8 +23,12 @@ bytes.workspace = true
 # Formats history timestamps in the machine's local time zone; entries keep
 # storing Unix milliseconds, so the zone is applied only when displaying.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util.workspace = true
 posthaste-core = { path = "../posthaste-core" }
+reqwest.workspace = true
+semver.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

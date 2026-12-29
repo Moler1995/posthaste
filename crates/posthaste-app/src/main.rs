@@ -21,6 +21,7 @@ mod test_globals;
 #[cfg(test)]
 mod test_support;
 mod theme;
+mod update;
 mod views;
 mod workspace;
 mod ws_session;

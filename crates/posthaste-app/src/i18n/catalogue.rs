@@ -14,6 +14,7 @@ text_table! {
     HelpGuide => "Guide" / "使用指南",
     HelpReportIssue => "Report an Issue" / "报告问题",
     HelpAbout => "About Posthaste" / "关于 Posthaste",
+    HelpCheckUpdates => "Check for Updates…" / "检查更新…",
     HelpMenu => "Help" / "帮助",
     MenuSettings => "Settings…" / "设置…",
     MenuQuit => "Quit Posthaste" / "退出 Posthaste",
@@ -33,6 +34,7 @@ text_table! {
     SectionRequests => "Requests" / "请求",
     SectionEditing => "Editing" / "编辑",
     SectionHistory => "History" / "历史",
+    SectionUpdates => "Updates" / "更新",
 
     SettingTheme => "Theme" / "主题",
     SettingThemeHint => "Dark, Light, Warm, or the operating system's appearance." / "深色、浅色、暖色，或跟随操作系统的外观。",
@@ -67,6 +69,16 @@ text_table! {
 
     SettingRetainedEntries => "Retained entries" / "保留条数",
     SettingRetainedEntriesHint => "Lowering the count trims the oldest entries and their files." / "调低数量会删除最旧的记录及其文件。",
+
+    SettingAutoUpdate => "Check for updates automatically" / "自动检查更新",
+    SettingAutoUpdateHint => "Check GitHub Releases after startup and at most once a day." / "启动后检查 GitHub Releases，每天最多一次。",
+    SettingCurrentVersion => "Current version" / "当前版本",
+    ActionCheckUpdates => "Check for updates" / "检查更新",
+    UpdateNotes => "Release notes" / "发布说明",
+    UpdateDownloadInstall => "Download & Install" / "下载并安装",
+    UpdateLater => "Later" / "稍后",
+    UpdateSkip => "Skip this version" / "跳过此版本",
+    UpdateRetry => "Retry" / "重试",
 
     // Shared controls and actions.
     CommonClose => "Close" / "关闭",
@@ -651,6 +663,13 @@ message_table! {
     // The delete confirmation.
     DeleteTabsNoteOne => "1 open tab will keep its contents as an unsaved draft." / "有 1 个打开的标签页，其内容将保留为未保存的草稿。",
     DeleteTabsNoteMany => "{} open tabs will keep their contents as unsaved drafts." / "有 {} 个打开的标签页，其内容将保留为未保存的草稿。",
+    UpdateAvailable => "Version {} is available." / "发现新版本 {}。",
+    UpdateChecking => "Checking for updates…" / "正在检查更新…",
+    UpdateUpToDate => "You're up to date." / "已是最新版本。",
+    UpdateDownloading => "Downloading update… {} of {} bytes" / "正在下载更新… {} / {} 字节",
+    UpdateInstalling => "Installing version {}…" / "正在安装版本 {}…",
+    UpdateFailed => "Update failed: {}" / "更新失败：{}",
+    UpdateInstallFailed => "Could not install update: {}" / "安装更新失败：{}",
     DeleteNamed => "Delete \"{}\"?" / "删除“{}”？",
     DeleteWithOne => "Delete \"{}\" and its {}?" / "删除“{}”及其 {}？",
     DeleteWithTwo => "Delete \"{}\" and its {} and {}?" / "删除“{}”及其 {}和{}？",

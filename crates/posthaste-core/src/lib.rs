@@ -15,6 +15,7 @@ pub mod script;
 pub mod secrets;
 pub mod session;
 pub mod storage;
+pub mod update;
 pub mod url_query;
 pub mod variables;
 pub mod ws;

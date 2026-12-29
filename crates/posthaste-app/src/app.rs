@@ -64,6 +64,7 @@ use crate::overlay::OverlayKind;
 use crate::persistence::{Document, DocumentPayload, FlushOutcome, Persistence, WriteReport};
 use crate::shell_widgets::{SavePickerCreateEdit, SavePickerCreateKind, ShellWidgets};
 use crate::theme::{self, Mode};
+use crate::update::{self, DownloadEvent, UpdateState, UpdateStatus};
 use crate::views::AppShell;
 use crate::views::navigation::{NavigationModel, SidebarItem, SidebarRows};
 use crate::views::request_editor::RequestEditor;
@@ -2292,6 +2293,15 @@ fn open_in_file_manager(path: &Path) -> std::io::Result<()> {
     file_manager_command(path).spawn().map(|_child| ())
 }
 
+/// Directory holding update temp staging and the post-exit result marker.
+fn update_home_dir() -> PathBuf {
+    if cfg!(test) {
+        std::env::temp_dir().join("posthaste-test-updates")
+    } else {
+        posthaste_core::paths::home().unwrap_or_else(|| std::env::temp_dir().join("Posthaste"))
+    }
+}
+
 /// The platform command that opens a URL in the default browser.
 ///
 /// `target` is always one of the compile-time help constants; no interface or
@@ -2612,6 +2622,9 @@ pub struct AppState {
     /// The most recent preferences write failure, shown on the settings
     /// control and in the dialog footer.
     prefs_error: Option<String>,
+    /// Session-only update check/download state and the per-user updates home.
+    update_state: UpdateState,
+    update_home: PathBuf,
     /// Preferences writes attempted this session. Test-only, so a debounce
     /// test can prove a burst produced a single write.
     #[cfg(test)]
@@ -3061,6 +3074,8 @@ impl AppState {
             autosave_enabled: preferences.editing.autosave,
             preferences,
             preferences_store,
+            update_state: UpdateState::default(),
+            update_home: update_home_dir(),
             recent_workspaces: recents,
             recents_store,
             workspace_notice: notice,
@@ -3137,10 +3152,41 @@ impl AppState {
             state.ensure_blank_number_unique(index);
         }
         state.refresh_variable_catalog(cx);
+        update::cleanup_stale_update_dirs(&state.update_home.join("updates"));
+        if !cfg!(test)
+            && let Some(marker) = posthaste_core::update::take_result_marker(&state.update_home)
+            && let posthaste_core::update::UpdateResultOutcome::Failed { message } = marker.outcome
+        {
+            state.update_state.status = UpdateStatus::Failed {
+                message: i18n::msg(MessageKey::UpdateInstallFailed, &[&message]),
+            };
+        }
         // Restored inactive tabs build at idle, one per turn, so the first
         // frame never waits on a tab the user has not visited. The active tab
         // was built eagerly above.
         state.schedule_idle_tab_builds(cx);
+        if !cfg!(test) && state.preferences.updates.auto_check {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(update::STARTUP_CHECK_DELAY)
+                    .await;
+                loop {
+                    let alive = this
+                        .update(cx, |state, cx| {
+                            state.check_for_updates(false, cx);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(update::SCHEDULED_CHECK_INTERVAL)
+                        .await;
+                }
+            })
+            .detach();
+        }
         // A skipped remembered workspace is reported at boot and describes the
         // fallback workspace the user is now in, so it waits for the reader
         // instead of counting down. A notice raised by a later workspace action
@@ -12118,6 +12164,232 @@ impl AppState {
         }
     }
 
+    /// The current session-only update status.
+    pub(crate) fn update_state(&self) -> &UpdateState {
+        &self.update_state
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_update_home_for_test(&mut self, path: PathBuf) {
+        self.update_home = path;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_update_available_for_test(&mut self, version: &str) {
+        self.update_state.manifest = Some(posthaste_core::update::UpdateManifest {
+            schema: 1,
+            version: version.to_owned(),
+            published_at: "2026-12-26T12:00:00Z".to_owned(),
+            notes_url: format!("https://github.com/Moler1995/posthaste/releases/tag/v{version}"),
+            assets: vec![],
+        });
+        self.update_state.asset = None;
+        self.update_state.status = UpdateStatus::Available {
+            version: version.to_owned(),
+            notes_url: format!("https://github.com/Moler1995/posthaste/releases/tag/v{version}"),
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_update_failed_for_test(&mut self, message: &str) {
+        self.update_state.status = UpdateStatus::Failed {
+            message: message.to_owned(),
+        };
+    }
+
+    /// Starts an update check. Manual checks bypass both the automatic setting
+    /// and the 24-hour session throttle.
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let auto_check = self.preferences.updates.auto_check;
+        let skipped = self.preferences.updates.skipped_version.clone();
+        let Some(generation) = self
+            .update_state
+            .begin_check(manual, auto_check, Instant::now())
+        else {
+            return;
+        };
+        let (tx, rx) = async_channel::unbounded::<
+            Result<posthaste_core::update::UpdateManifest, update::UpdateCheckFailure>,
+        >();
+        let handle = self.runtime.handle().clone();
+        handle.spawn(async move {
+            let result = match update::http_client() {
+                Ok(client) => {
+                    update::fetch_manifest(
+                        &client,
+                        posthaste_core::update::UPDATE_MANIFEST_URL,
+                        posthaste_core::update::UPDATE_SIGNATURE_URL,
+                        posthaste_core::update::UPDATE_PUBLIC_KEY_BASE64,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |state, cx| {
+                state.update_state.finish_check(
+                    generation,
+                    result,
+                    env!("CARGO_PKG_VERSION"),
+                    skipped.as_deref(),
+                    manual,
+                    update::select_current_asset,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Starts downloading the verified update asset selected by the last check.
+    pub fn download_update(&mut self, cx: &mut Context<Self>) {
+        let Some(generation) = self.update_state.begin_download() else {
+            return;
+        };
+        let Some(asset) = self.update_state.asset.clone() else {
+            return;
+        };
+        let client = match update::http_client() {
+            Ok(client) => client,
+            Err(error) => {
+                self.update_state
+                    .finish_download(generation, Err(error.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        let home = self.update_home.clone();
+        let (events, receiver) = async_channel::unbounded::<DownloadEvent>();
+        let handle = self.runtime.handle().clone();
+        handle.spawn(async move {
+            let progress = events.clone();
+            let result =
+                update::download_asset(&client, &asset, &home.join("updates"), Some(progress))
+                    .await;
+            let _ = events.send(DownloadEvent::Finished(result)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                match receiver.recv().await {
+                    Ok(DownloadEvent::Progress(done, total)) => {
+                        let _ = this.update(cx, |state, cx| {
+                            state
+                                .update_state
+                                .apply_download_progress(generation, done, total);
+                            cx.notify();
+                        });
+                    }
+                    Ok(DownloadEvent::Finished(result)) => {
+                        let _ = this.update(cx, |state, cx| {
+                            state.update_state.finish_download(generation, result);
+                            let installing = matches!(
+                                state.update_state.status,
+                                UpdateStatus::Installing { .. }
+                            );
+                            cx.notify();
+                            if installing {
+                                state.begin_platform_install(cx);
+                            }
+                        });
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Prepares and launches the platform install helper, then quits.
+    fn begin_platform_install(&mut self, cx: &mut Context<Self>) {
+        if !self.update_state.begin_install() {
+            return;
+        }
+        let Some(asset) = self.update_state.asset.clone() else {
+            return;
+        };
+        let Some(manifest) = self.update_state.manifest.clone() else {
+            return;
+        };
+        let Some(downloaded) = self.update_state.download_path.clone() else {
+            return;
+        };
+        let home = self.update_home.clone();
+        let prepared =
+            update::prepare_current_install(&asset, &downloaded, &manifest.version, &home);
+        match prepared {
+            Ok(prepared) => {
+                self.flush_edits(cx);
+                self.schedule_preferences_document();
+                self.flush_pending_documents(update::INSTALL_FLUSH_REASON);
+                if self.session.is_writable() {
+                    self.schedule_session_document();
+                    self.flush_pending_documents(update::INSTALL_FLUSH_REASON);
+                }
+                match prepared.launch(&home) {
+                    Ok(()) => cx.quit(),
+                    Err(message) => {
+                        self.update_state.install_failed(i18n::msg(
+                            MessageKey::UpdateInstallFailed,
+                            &[&message],
+                        ));
+                        cx.notify();
+                    }
+                }
+            }
+            Err(message) => {
+                self.update_state
+                    .install_failed(i18n::msg(MessageKey::UpdateInstallFailed, &[&message]));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn update_later(&mut self, cx: &mut Context<Self>) {
+        self.update_state.later();
+        cx.notify();
+    }
+
+    pub fn update_skip(&mut self, cx: &mut Context<Self>) {
+        let version = self
+            .update_state
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.version.clone());
+        if let Some(version) = version {
+            self.update_preferences(cx, |preferences| {
+                preferences.updates.skipped_version = Some(version);
+            });
+        }
+        self.update_state.skip();
+        cx.notify();
+    }
+
+    pub fn update_retry(&mut self, cx: &mut Context<Self>) {
+        if self.update_state.asset.is_some() && self.update_state.manifest.is_some() {
+            self.download_update(cx);
+        } else {
+            self.check_for_updates(true, cx);
+        }
+    }
+
+    pub fn open_update_notes(&self) {
+        let Some(manifest) = self.update_state.manifest.as_ref() else {
+            return;
+        };
+        let url: &'static str = Box::leak(manifest.notes_url.clone().into_boxed_str());
+        if let Err(error) = (self.open_url)(url) {
+            tracing::warn!(%error, %url, "could not open the update notes");
+        }
+    }
+
     #[cfg(test)]
     fn on_tab_view(mut self) -> Self {
         self.content = ContentView::Tabs;
@@ -12760,13 +13032,23 @@ mod tests {
         let path = store
             .request_file(&collection.id, request.id)
             .expect("request path");
-        let modified = |path: &std::path::Path| {
-            std::fs::metadata(path)
-                .and_then(|metadata| metadata.modified())
-                .expect("request mtime")
-        };
-        let before_file = modified(&path);
+        let before_bytes = std::fs::read(&path).expect("request bytes before");
         let before_signature = store.structure_signature().expect("signature before");
+
+        // A structural change that does not depend on filesystem timestamp
+        // granularity: some filesystems (notably Windows CI) can stamp the
+        // rewrite with the same mtime. Adding a request file changes the
+        // request-file set in the signature with certainty.
+        store
+            .create_request(&collection.id, "External")
+            .expect("external request");
+        assert_ne!(
+            before_signature,
+            store
+                .structure_signature()
+                .expect("signature after external change"),
+            "an external request changes the structure signature"
+        );
 
         let mut edited = request.clone();
         edited.name = "Edited in the app".into();
@@ -12777,15 +13059,15 @@ mod tests {
             })
         });
 
+        let after_bytes = std::fs::read(&path).expect("request bytes after");
         assert_ne!(
-            before_file,
-            modified(&path),
+            before_bytes, after_bytes,
             "the save rewrote the request document"
         );
-        assert_ne!(
-            before_signature,
-            store.structure_signature().expect("signature after"),
-            "the atomic rewrite moved the directory stamp"
+        let saved = std::fs::read_to_string(&path).expect("saved request text");
+        assert!(
+            saved.contains("Edited in the app"),
+            "the saved document carries the edited name"
         );
         assert!(
             !cx.update(|app| state.update(app, |state, _| state.workspace.structure_changed())),
@@ -32171,5 +32453,69 @@ mod tests {
             assert_eq!(state.sidebar_selection().len(), 1);
             assert!(state.sidebar_selection().contains(&third_target));
         });
+    }
+
+    #[gpui::test]
+    async fn update_preferences_toggle_and_skip_persist_outside_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap workspace");
+        let prefs_dir = tempfile::tempdir().expect("temp preferences");
+        let state = cx.update(|cx| {
+            cx.new(|cx| {
+                AppState::new_with_store_and_preferences(
+                    cx,
+                    store.clone(),
+                    PreferencesStore::at(prefs_dir.path()),
+                )
+            })
+        });
+        let update_home = tempfile::tempdir().expect("temp updates");
+        cx.update(|app| {
+            state.update(app, |state, _| {
+                state.set_update_home_for_test(update_home.path().to_path_buf())
+            })
+        });
+        cx.update(|app| {
+            state.update(app, |state, cx| {
+                state.update_preferences(cx, |preferences| {
+                    preferences.updates.auto_check = false;
+                });
+                assert!(
+                    !state
+                        .update_state
+                        .should_scheduled_check(false, Instant::now())
+                );
+                state.update_state.manifest = Some(posthaste_core::update::UpdateManifest {
+                    schema: 1,
+                    version: "0.3.0".to_owned(),
+                    published_at: "2026-12-26T12:00:00Z".to_owned(),
+                    notes_url: "https://github.com/Moler1995/posthaste/releases/tag/v0.3.0"
+                        .to_owned(),
+                    assets: vec![],
+                });
+                state.update_skip(cx);
+            });
+        });
+        cx.executor().advance_clock(PREFERENCES_WRITE_DELAY);
+        cx.run_until_parked();
+        let saved = PreferencesStore::at(prefs_dir.path()).load().preferences;
+        assert!(!saved.updates.auto_check);
+        assert_eq!(saved.updates.skipped_version.as_deref(), Some("0.3.0"));
+        // The workspace on disk is unchanged by update preferences.
+        let workspace_files: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("workspace dir")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(
+            workspace_files
+                .iter()
+                .all(|name| name != "preferences.json")
+        );
     }
 }
