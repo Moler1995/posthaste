@@ -299,11 +299,16 @@ fn tls_config() -> &'static Arc<rustls::ClientConfig> {
         let (added, ignored) = roots.add_parsable_certificates(native.certs);
         tracing::debug!(added, ignored, "loaded native root CA certificates");
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
+        // rustls 0.23.49 deprecates its *ring* provider in favour of a
+        // post-quantum-capable provider, but the rest of the workspace's TLS
+        // stack (reqwest and tokio-tungstenite) still uses *ring*. Keep the
+        // same provider rather than pulling a second crypto backend.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the ring provider supports the default TLS protocol versions");
+        Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
     })
 }
 
