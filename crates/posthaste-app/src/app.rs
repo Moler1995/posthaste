@@ -10325,7 +10325,7 @@ impl AppState {
             let cancel_shell = shell.clone();
             let blur_shell = shell.clone();
             TextInput::new(current_name, i18n::t(Key::PlaceholderName), cx)
-                .with_text_role(metrics::type_role::FIELD)
+                .with_text_role(metrics::type_role::FIELD_COMPACT)
                 .on_submit(move |text, window, cx| {
                     if let Some(shell) = submit_shell.upgrade() {
                         shell.update(cx, |shell, cx| {

@@ -1046,6 +1046,7 @@ pub(crate) fn tab(label: impl Into<SharedString>, active: bool, accent: gpui::Rg
 /// it sits directly after the label instead of at the far right, next to the
 /// section's trailing controls.
 pub(crate) fn section_header(label: &str, count: Option<usize>) -> Div {
+    let label_selector = format!("section-label-{}", label.to_lowercase());
     let row = div()
         .flex()
         .flex_1()
@@ -1054,7 +1055,11 @@ pub(crate) fn section_header(label: &str, count: Option<usize>) -> Div {
         .gap(space::S6)
         .text_role(type_role::SECTION)
         .text_color(theme::text::secondary())
-        .child(label.to_owned());
+        .child(
+            div()
+                .debug_selector(move || label_selector.clone())
+                .child(label.to_owned()),
+        );
 
     match count {
         Some(count) => {
@@ -1067,7 +1072,8 @@ pub(crate) fn section_header(label: &str, count: Option<usize>) -> Div {
     }
 }
 
-/// A quiet count shown beside a section label or a collection name.
+/// A quiet count shown beside a section label or in a row's trailing
+/// metadata slot.
 ///
 /// A tiny dot separates the number from the text it describes, and regular
 /// weight keeps the count below the label or name in the hierarchy instead of

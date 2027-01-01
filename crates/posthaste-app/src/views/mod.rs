@@ -3582,7 +3582,7 @@ mod tests {
             .debug_bounds(leaked(format!("request-name-{}", request.id)))
             .expect("the request row's name");
         assert!(
-            f32::from(name.size.width) < shaped_width(cx, long_name, type_role::BODY),
+            f32::from(name.size.width) < shaped_width(cx, long_name, type_role::SIDEBAR_ITEM),
             "the sidebar row clips its long name"
         );
 
@@ -4356,7 +4356,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn sidebar_methods_left_align_and_names_follow(cx: &mut TestAppContext) {
+    async fn sidebar_methods_use_fixed_trailing_column_and_names_share_axis(
+        cx: &mut TestAppContext,
+    ) {
         use posthaste_core::model::HttpMethod;
 
         bind_editor_keys(cx);
@@ -4382,35 +4384,457 @@ mod tests {
         click_row(cx, leaked(format!("collection-row-{}", collection.id)));
         redraw(cx);
 
-        let get_method = cx
-            .debug_bounds(leaked(format!("request-method-{}", get.id)))
-            .expect("get method");
-        let options_method = cx
-            .debug_bounds(leaked(format!("request-method-{}", options.id)))
-            .expect("options method");
+        let bounds = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing debug selector {selector}"))
+        };
+        let get_slot = bounds(cx, leaked(format!("request-method-slot-{}", get.id)));
+        let options_slot = bounds(cx, leaked(format!("request-method-slot-{}", options.id)));
+        assert_eq!(get_slot.size.width, layout::SIDEBAR_META_COLUMN);
+        assert_eq!(options_slot.size.width, layout::SIDEBAR_META_COLUMN);
         assert_eq!(
-            get_method.origin.x, options_method.origin.x,
-            "method labels share a left edge instead of a fixed column"
-        );
-        assert!(
-            get_method.size.width < options_method.size.width,
-            "each method is only as wide as its label"
+            get_slot.origin.x, options_slot.origin.x,
+            "both methods occupy the same trailing metadata column"
         );
 
-        let get_name = cx
-            .debug_bounds(leaked(format!("request-name-{}", get.id)))
-            .expect("get name");
-        let options_name = cx
-            .debug_bounds(leaked(format!("request-name-{}", options.id)))
-            .expect("options name");
-        assert!(
-            get_name.origin.x > get_method.origin.x + get_method.size.width,
-            "the name follows the method label with a gap"
+        let get_method = bounds(cx, leaked(format!("request-method-{}", get.id)));
+        let options_method = bounds(cx, leaked(format!("request-method-{}", options.id)));
+        assert_eq!(
+            get_method.origin.x, options_method.origin.x,
+            "method labels are left-aligned in the column"
         );
-        assert!(
-            get_name.origin.x < options_name.origin.x,
-            "a wider method pushes its name right"
+        assert!(get_method.size.width < options_method.size.width);
+        assert_eq!(
+            get_method.size.height,
+            type_role::MICRO_STRONG.line_height()
         );
+
+        let get_name = bounds(cx, leaked(format!("request-name-{}", get.id)));
+        let options_name = bounds(cx, leaked(format!("request-name-{}", options.id)));
+        assert_eq!(
+            get_name.origin.x, options_name.origin.x,
+            "a wider method no longer pushes its name right"
+        );
+        assert_eq!(get_name.size.width, options_name.size.width);
+        assert_eq!(get_name.size.height, type_role::SIDEBAR_ITEM.line_height());
+        assert_eq!(
+            get_name.right(),
+            get_slot.origin.x - space::S8,
+            "the name column ends 8 px before the metadata rail"
+        );
+        assert_eq!(get_name.right(), options_slot.origin.x - space::S8);
+
+        let get_menu = bounds(
+            cx,
+            leaked(format!("row-menu-request-{}-{}", collection.id, get.id)),
+        );
+        let options_menu = bounds(
+            cx,
+            leaked(format!("row-menu-request-{}-{}", collection.id, options.id)),
+        );
+        assert_eq!(get_menu.origin.x, options_menu.origin.x);
+        assert_eq!(get_menu.origin.x - get_slot.right(), space::S6);
+        let row = bounds(cx, leaked(format!("request-row-{}", get.id)));
+        assert_eq!(get_menu.right(), row.right() - space::S8);
+        assert_eq!(get_menu.size.width, layout::SIDEBAR_ROW_ACTION);
+    }
+
+    #[gpui::test]
+    async fn sidebar_headers_rows_and_footer_share_content_rails(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let direct = store
+            .create_request(&collection.id, "Direct")
+            .expect("direct request");
+        let auth = add_folder(&store, &collection.id, None, "Auth");
+        let nested = store
+            .create_request_in(&collection.id, "Nested", Some(auth.id))
+            .expect("nested request");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        expand_tree(&state, cx, &slug, &[auth.id]);
+
+        let bounds = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing debug selector {selector}"))
+        };
+
+        let row = bounds(cx, leaked(format!("collection-row-{slug}")));
+        let card = bounds(cx, "sidebar");
+        let collection_toggle = bounds(cx, leaked(format!("collection-toggle-{slug}")));
+        let header_toggle = bounds(cx, "collections-toggle");
+        assert_eq!(
+            collection_toggle.origin.x,
+            row.left() + layout::SIDEBAR_CONTENT_INSET_LEFT
+        );
+        assert_eq!(
+            header_toggle.origin.x, collection_toggle.origin.x,
+            "the section header chevron shares the row chevron slot"
+        );
+
+        let header_label = bounds(cx, "section-label-collections");
+        let collection_name = bounds(cx, leaked(format!("collection-name-{slug}")));
+        assert_eq!(
+            header_label.origin.x, collection_name.origin.x,
+            "the section label shares the collection label axis"
+        );
+        assert_eq!(
+            header_label.origin.x,
+            collection_toggle.origin.x + layout::TREE_CHEVRON + space::S6
+        );
+
+        let folder = bounds(cx, leaked(format!("folder-row-{}", auth.id)));
+        let folder_toggle = bounds(cx, leaked(format!("folder-toggle-{}", auth.id)));
+        let folder_name = bounds(cx, leaked(format!("folder-name-{}", auth.id)));
+        let direct_name = bounds(cx, leaked(format!("request-name-{}", direct.id)));
+        assert_eq!(
+            folder_toggle.origin.x,
+            row.left() + layout::SIDEBAR_CONTENT_INSET_LEFT + layout::tree_indent(1)
+        );
+        assert_eq!(
+            direct_name.origin.x, folder_name.origin.x,
+            "a folder and a request at the same depth share the label axis"
+        );
+        assert_eq!(
+            folder_name.origin.x,
+            row.left()
+                + layout::SIDEBAR_CONTENT_INSET_LEFT
+                + layout::tree_indent(1)
+                + layout::TREE_LEADING_SLOT
+        );
+        let nested_name = bounds(cx, leaked(format!("request-name-{}", nested.id)));
+        assert_eq!(
+            nested_name.origin.x,
+            folder_name.origin.x + layout::TREE_INDENT,
+            "one more depth advances the shared label axis by the tree indent"
+        );
+        assert_eq!(folder.size.height, layout::ROW);
+
+        let action = bounds(cx, "sidebar-new-collection");
+        let collection_menu = bounds(cx, leaked(format!("row-menu-collection-{slug}")));
+        let folder_menu = bounds(cx, leaked(format!("row-menu-folder-{}", auth.id)));
+        let direct_menu = bounds(cx, leaked(format!("row-menu-request-{slug}-{}", direct.id)));
+        let nested_menu = bounds(cx, leaked(format!("row-menu-request-{slug}-{}", nested.id)));
+        let settings = bounds(cx, "sidebar-settings");
+        assert_eq!(action.right(), row.right() - space::S8);
+        assert_eq!(collection_menu.right(), action.right());
+        assert_eq!(folder_menu.origin.x, collection_menu.origin.x);
+        assert_eq!(direct_menu.origin.x, collection_menu.origin.x);
+        assert_eq!(nested_menu.origin.x, collection_menu.origin.x);
+        assert_eq!(
+            settings.right(),
+            action.right(),
+            "the footer settings control ends on the shared right action rail"
+        );
+        assert_eq!(
+            card.right() - settings.right(),
+            space::S12 + layout::SIDEBAR_CONTENT_INSET_RIGHT
+        );
+
+        let chip = bounds(cx, "environment-chip");
+        assert_eq!(
+            chip.left(),
+            row.left() + layout::SIDEBAR_CONTENT_INSET_LEFT,
+            "the footer content starts on the shared content rail"
+        );
+    }
+
+    #[gpui::test]
+    async fn sidebar_folder_count_toggles_without_shifting_label_or_menu(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let long_name = "A deliberately long folder name that clips inside its label column";
+        let folder = add_folder(&store, &collection.id, None, long_name);
+        store
+            .create_request_in(&collection.id, "Nested", Some(folder.id))
+            .expect("nested request");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        let slug = collection.id.clone();
+        expand_tree(&state, cx, &slug, &[]);
+
+        let name_selector = leaked(format!("folder-name-{}", folder.id));
+        let menu_selector = leaked(format!("row-menu-folder-{}", folder.id));
+        let row_selector = leaked(format!("folder-row-{}", folder.id));
+        let snapshot = |cx: &mut VisualTestContext| {
+            (
+                cx.debug_bounds(name_selector).expect("folder name"),
+                cx.debug_bounds(menu_selector).expect("folder menu"),
+                cx.debug_bounds(row_selector).expect("folder row"),
+            )
+        };
+        let (name_before, menu_before, row_before) = snapshot(cx);
+        assert_eq!(row_before.size.height, layout::ROW);
+        assert!(name_before.size.width > px(0.));
+
+        click(cx, leaked(format!("folder-toggle-{}", folder.id)));
+        redraw(cx);
+        let (name_open, menu_open, row_open) = snapshot(cx);
+        assert_eq!(name_open.origin.x, name_before.origin.x);
+        assert_eq!(name_open.size.width, name_before.size.width);
+        assert_eq!(menu_open.origin.x, menu_before.origin.x);
+        assert_eq!(menu_open.size.width, menu_before.size.width);
+        assert_eq!(row_open.size.height, layout::ROW);
+
+        click(cx, leaked(format!("folder-toggle-{}", folder.id)));
+        redraw(cx);
+        let (name_closed, menu_closed, _row_closed) = snapshot(cx);
+        assert_eq!(name_closed.origin.x, name_before.origin.x);
+        assert_eq!(name_closed.size.width, name_before.size.width);
+        assert_eq!(menu_closed.origin.x, menu_before.origin.x);
+    }
+
+    #[gpui::test]
+    async fn sidebar_minimum_width_truncates_inside_the_rails(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let long_name =
+            "A deliberately long request name that must truncate at the minimum sidebar width";
+        let request = store
+            .create_request(&collection.id, long_name)
+            .expect("request");
+        let shell_store = store.clone();
+        let (_view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        redraw(cx);
+
+        let handle = cx
+            .debug_bounds("sidebar-resize-handle")
+            .expect("sidebar resize handle");
+        let y = handle.center().y;
+        cx.simulate_mouse_down(handle.center(), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(
+            point(handle.origin.x - px(20.), y),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(0.), y),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(point(px(0.), y), MouseButton::Left, Modifiers::default());
+        redraw(cx);
+
+        let card = cx.debug_bounds("sidebar").expect("sidebar");
+        assert_eq!(card.size.width, layout::SIDEBAR_MIN);
+        let row = cx
+            .debug_bounds(leaked(format!("request-row-{}", request.id)))
+            .expect("request row");
+        let name = cx
+            .debug_bounds(leaked(format!("request-name-{}", request.id)))
+            .expect("request name");
+        let slot = cx
+            .debug_bounds(leaked(format!("request-method-slot-{}", request.id)))
+            .expect("method slot");
+        let menu = cx
+            .debug_bounds(leaked(format!(
+                "row-menu-request-{}-{}",
+                collection.id, request.id
+            )))
+            .expect("row menu");
+        assert!(name.size.width > px(0.));
+        assert_eq!(
+            slot.origin.x,
+            menu.left() - layout::SIDEBAR_META_COLUMN - space::S6
+        );
+        assert_eq!(slot.size.width, layout::SIDEBAR_META_COLUMN);
+        assert_eq!(name.right(), slot.origin.x - space::S8);
+        assert!(row.right() <= card.right() - space::S12);
+        assert!(menu.right() <= row.right() - space::S8);
+        assert!(menu.right() >= card.left() + layout::SIDEBAR_CONTENT_INSET_LEFT);
+    }
+
+    #[gpui::test]
+    async fn history_rows_keep_fixed_columns_and_trailing_controls_stable(cx: &mut TestAppContext) {
+        use bytes::Bytes;
+        use posthaste_core::history::HistoryEntry;
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        let _guard = crate::test_globals::InterfaceGuard::take();
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        click(cx, "history-toggle");
+        redraw(cx);
+
+        let make_entry = |timestamp: u64, method: HttpMethod, url: &str| {
+            let mut spec = RequestSpec::new("Ping");
+            spec.method = method;
+            spec.url = url.to_owned();
+            HistoryEntry::completed(
+                timestamp,
+                &spec,
+                &ResponseRecord {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Bytes::copy_from_slice(b"{}"),
+                    duration: Duration::from_millis(5),
+                    truncated: false,
+                    cookies: Vec::new(),
+                },
+            )
+        };
+        let get = make_entry(
+            1_700_000_000_000,
+            HttpMethod::Get,
+            "http://example.test/get",
+        );
+        let options = make_entry(
+            1_700_000_001_000,
+            HttpMethod::Options,
+            "http://example.test/options",
+        );
+        let (get_id, options_id) = (get.id, options.id);
+        cx.update(|_, app| {
+            state.update(app, |state, _| {
+                state.record_test_history(get);
+                state.record_test_history(options);
+            });
+        });
+        redraw(cx);
+
+        let bounds = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing debug selector {selector}"))
+        };
+        let get_slot = bounds(cx, leaked(format!("history-method-slot-{get_id}")));
+        let options_slot = bounds(cx, leaked(format!("history-method-slot-{options_id}")));
+        assert_eq!(get_slot.size.width, layout::SIDEBAR_META_COLUMN);
+        assert_eq!(options_slot.size.width, layout::SIDEBAR_META_COLUMN);
+        assert_eq!(get_slot.origin.x, options_slot.origin.x);
+        assert_eq!(
+            get_slot.origin.x,
+            bounds(cx, leaked(format!("history-row-{get_id}"))).left()
+                + layout::SIDEBAR_CONTENT_INSET_LEFT
+        );
+        let get_method = bounds(cx, leaked(format!("history-method-{get_id}")));
+        let options_method = bounds(cx, leaked(format!("history-method-{options_id}")));
+        assert_eq!(get_method.origin.x, options_method.origin.x);
+        assert!(get_method.size.width < options_method.size.width);
+        let get_status = bounds(cx, leaked(format!("history-status-{get_id}")));
+        let options_status = bounds(cx, leaked(format!("history-status-{options_id}")));
+        assert_eq!(get_status.origin.x, options_status.origin.x);
+        assert_eq!(get_status.origin.x, get_slot.right() + space::S8);
+
+        let before = (
+            get_slot,
+            get_status,
+            bounds(cx, leaked(format!("history-duration-{get_id}"))),
+            bounds(cx, leaked(format!("history-delete-{get_id}"))),
+        );
+        assert_eq!(before.3.size.width, layout::SIDEBAR_ROW_ACTION);
+        assert_eq!(
+            before.3.right(),
+            bounds(cx, "history-list").right() - space::S8
+        );
+
+        click(cx, leaked(format!("history-row-{get_id}")));
+        redraw(cx);
+        assert!(
+            cx.debug_bounds(leaked(format!("history-selected-{get_id}")))
+                .is_some()
+        );
+        assert_eq!(
+            bounds(cx, leaked(format!("history-method-slot-{get_id}"))),
+            before.0,
+            "selection does not shift the method column"
+        );
+        assert_eq!(
+            bounds(cx, leaked(format!("history-status-{get_id}"))),
+            before.1,
+            "selection does not shift the status"
+        );
+        assert_eq!(
+            bounds(cx, leaked(format!("history-duration-{get_id}"))),
+            before.2
+        );
+        assert_eq!(
+            bounds(cx, leaked(format!("history-delete-{get_id}"))),
+            before.3
+        );
+
+        let row = bounds(cx, leaked(format!("history-row-{get_id}")));
+        cx.simulate_mouse_move(row.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+        assert_eq!(
+            bounds(cx, leaked(format!("history-duration-{get_id}"))),
+            before.2,
+            "hovering does not move the duration"
+        );
+        assert_eq!(
+            bounds(cx, leaked(format!("history-delete-{get_id}"))),
+            before.3,
+            "hovering reveals delete inside its reserved slot"
+        );
+    }
+
+    #[gpui::test]
+    async fn sidebar_fields_use_compact_roles_and_labels_stay_13px(cx: &mut TestAppContext) {
+        let (_dir, view, cx, _store, collection, request) = seeded_shell(cx, "Demo", "Ping");
+        let _state = shell_state(&view, cx);
+        let search_role = cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .sidebar_search
+                .read(app)
+                .text_role()
+        });
+        assert_eq!(search_role, type_role::FIELD_COMPACT);
+
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        redraw(cx);
+        let request_name = cx
+            .debug_bounds(leaked(format!("request-name-{}", request.id)))
+            .expect("request name");
+        let collection_name = cx
+            .debug_bounds(leaked(format!("collection-name-{}", collection.id)))
+            .expect("collection name");
+        assert_eq!(
+            request_name.size.height,
+            type_role::SIDEBAR_ITEM.line_height()
+        );
+        assert_eq!(
+            collection_name.size.height,
+            type_role::SIDEBAR_ITEM.line_height()
+        );
+        assert_eq!(
+            type_role::SIDEBAR_ITEM.size(),
+            px(13.),
+            "sidebar list labels use the compact 13 px role"
+        );
+        assert_ne!(type_role::SIDEBAR_ITEM, type_role::BODY);
+        assert_ne!(type_role::FIELD_COMPACT, type_role::FIELD);
+
+        open_row_menu(cx, leaked(format!("row-menu-collection-{}", collection.id)));
+        click(cx, leaked(format!("rename-collection-{}", collection.id)));
+        redraw(cx);
+        let rename_role = cx.update(|_, app| {
+            view.read(app)
+                .widgets()
+                .rename_input()
+                .expect("rename opens")
+                .read(app)
+                .text_role()
+        });
+        assert_eq!(rename_role, type_role::FIELD_COMPACT);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
     }
 
     #[gpui::test]
@@ -17901,7 +18325,7 @@ mod tests {
         assert_eq!(effective_sidebar_width(480., 1080.), 328.);
         assert_eq!(effective_sidebar_width(480., 1280.), 480.);
         assert_eq!(effective_sidebar_width(272., 1080.), 272.);
-        assert_eq!(effective_sidebar_width(200., 1080.), 220.);
+        assert_eq!(effective_sidebar_width(200., 1080.), 248.);
         // The 272 default reproduces the pre-resize region width at the
         // minimum window size.
         assert_eq!(split_region_width(1080., 272.), 784.);
@@ -18092,12 +18516,12 @@ mod tests {
         );
         redraw(cx);
 
-        // Dragged past the left edge the sidebar stops at its 220 px floor.
+        // Dragged past the left edge the sidebar stops at its 248 px floor.
         assert_eq!(
             cx.debug_bounds("sidebar").expect("sidebar").size.width,
-            px(220.)
+            px(248.)
         );
-        assert_eq!(cx.update(|_, app| view.read(app).sidebar_width()), 220.);
+        assert_eq!(cx.update(|_, app| view.read(app).sidebar_width()), 248.);
 
         // Dragged past the right edge it stops at the 1920 px window's cap of
         // 480 px, and the split still leaves both panes their minimums.
@@ -18201,7 +18625,7 @@ mod tests {
             .expect("the manager is open");
         assert_eq!(
             popover.left(),
-            px(220. + 4.),
+            px(248. + 4.),
             "the card follows the narrow sidebar"
         );
         assert_eq!(
@@ -18253,7 +18677,7 @@ mod tests {
         redraw(cx);
 
         // Narrow the sidebar to its floor. Both panels keep their right edge
-        // inside the card: the curl panel caps at the content width (220 - 24),
+        // inside the card: the curl panel caps at the content width (248 - 24),
         // and the move picker, anchored inside the request row, loses that
         // row's 2 px selection bar.
         let handle = cx
@@ -18275,7 +18699,7 @@ mod tests {
         redraw(cx);
 
         let card = cx.debug_bounds("sidebar").expect("sidebar");
-        assert_eq!(card.size.width, px(220.));
+        assert_eq!(card.size.width, px(248.));
         let content_width = card.size.width - px(24.);
 
         open_row_menu(
@@ -20389,8 +20813,8 @@ mod tests {
         set_sidebar_search(&view, cx, "nothing");
 
         // Narrow enough that a blank-space press near the body's right edge
-        // pushes the 168 px menu past the viewport: at 400 px the sidebar's
-        // 220 px floor leaves the body right edge at ~216, and 213 + 168 fits.
+        // pushes the 168 px menu past the viewport: at 360 px the sidebar's
+        // 248 px floor leaves the body right edge at ~244.
         cx.simulate_resize(gpui::size(px(360.), px(600.)));
         cx.run_until_parked();
         redraw(cx);

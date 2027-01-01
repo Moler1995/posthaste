@@ -252,11 +252,11 @@ pub fn render(
                                     "environment-chip-none".to_owned()
                                 }
                             })
-                            .text_role(type_role::MICRO)
+                            .text_role(type_role::CONTROL)
                             .text_color(theme::text::primary()),
                         "environment-chip-name",
                         chip_name,
-                        type_role::MICRO,
+                        type_role::CONTROL,
                     )),
             )
             .child(
@@ -676,6 +676,8 @@ pub fn render(
                         .flex()
                         .items_center()
                         .gap(space::S6)
+                        .pl(layout::SIDEBAR_CONTENT_INSET_LEFT)
+                        .pr(layout::SIDEBAR_CONTENT_INSET_RIGHT)
                         // A long environment name truncates rather than pushing
                         // the settings control out of reach.
                         .child(div().flex_1().min_w(px(0.)).child(chip))
@@ -850,7 +852,7 @@ pub(crate) fn variables_popover(
                         .flex_1()
                         .min_w(px(0.))
                         .text_ellipsis()
-                        .text_role(type_role::BODY)
+                        .text_role(type_role::SIDEBAR_ITEM)
                         .text_color(theme::text::primary())
                         .child(i18n::t(Key::SidebarDefaults)),
                 ),
@@ -1183,11 +1185,15 @@ fn collapsible_header(
     );
 
     // The chevron and label share one hit area, so clicking the section name
-    // collapses it just like clicking the chevron.
+    // collapses it just like clicking the chevron. The header uses the row
+    // content box so its chevron, label, and trailing controls share the tree
+    // rows' left and right rails.
     div()
         .flex()
         .items_center()
         .gap_1()
+        .pl(layout::SIDEBAR_CONTENT_INSET_LEFT)
+        .pr(layout::SIDEBAR_CONTENT_INSET_RIGHT)
         .child(
             div()
                 .id(SharedString::from(format!("{toggle_selector}-label")))
@@ -1196,7 +1202,7 @@ fn collapsible_header(
                 .flex_1()
                 .min_w(px(0.))
                 .items_center()
-                .gap_1()
+                .gap(space::S6)
                 .cursor_pointer()
                 .on_click(move |_, _, cx| {
                     label_state.update(cx, toggle);
@@ -1403,6 +1409,9 @@ fn history_row(
 
     let id = format!("history-row-{}", entry.id);
     let selector = id.clone();
+    let method_slot_selector = format!("history-method-slot-{}", entry.id);
+    let method_selector = format!("history-method-{}", entry.id);
+    let status_selector = format!("history-status-{}", entry.id);
     // The row is a hover group so its delete control appears only while the
     // pointer is on the row.
     let group = SharedString::from(id.clone());
@@ -1517,19 +1526,29 @@ fn history_row(
                     selected.then(|| selection_marker(format!("history-selected-{}", entry.id))),
                 )
                 .child(
-                    (if selected {
-                        super::ui::protocol_label_selected(
-                            entry.request.protocol,
-                            entry.request.method,
-                        )
-                    } else {
-                        super::ui::protocol_label(entry.request.protocol, entry.request.method)
-                    })
-                    .text_role(type_role::MICRO),
+                    sidebar_meta_column()
+                        .debug_selector(move || method_slot_selector.clone())
+                        .justify_start()
+                        .child(
+                            (if selected {
+                                super::ui::protocol_label_selected(
+                                    entry.request.protocol,
+                                    entry.request.method,
+                                )
+                            } else {
+                                super::ui::protocol_label(
+                                    entry.request.protocol,
+                                    entry.request.method,
+                                )
+                            })
+                            .debug_selector(move || method_selector.clone())
+                            .text_role(type_role::MICRO_STRONG),
+                        ),
                 )
                 .child(
                     div()
-                        .text_role(type_role::MICRO)
+                        .debug_selector(move || status_selector.clone())
+                        .text_role(type_role::MICRO_STRONG)
                         .text_color(color)
                         .child(label),
                 )
@@ -1598,11 +1617,11 @@ fn history_title(entry_id: HistoryId, linked_name: Option<&str>, timestamp: Stri
                     div()
                         .min_w(px(0.))
                         .text_ellipsis()
-                        .text_role(type_role::MICRO)
-                        .text_color(theme::text::tertiary()),
+                        .text_role(type_role::SIDEBAR_ITEM)
+                        .text_color(theme::text::primary()),
                     SharedString::from(format!("history-linked-text-{entry_id}")),
                     name,
-                    type_role::MICRO,
+                    type_role::SIDEBAR_ITEM,
                 ))
         }))
         .into_any_element()
@@ -1652,8 +1671,8 @@ fn history_delete_button(
         .flex()
         .items_center()
         .justify_center()
-        .w(type_role::MICRO.line_height())
-        .h(type_role::MICRO.line_height())
+        .w(layout::SIDEBAR_ROW_ACTION)
+        .h(layout::SIDEBAR_ROW_ACTION)
         .rounded(radius::ROW)
         .cursor_pointer()
         .text_role(type_role::MICRO)
@@ -1749,12 +1768,12 @@ fn row_menu_button(
         .id(id)
         .debug_selector(move || selector.clone())
         .flex_none()
-        .ml(space::S2)
+        .ml(space::S6)
         .flex()
         .items_center()
         .justify_center()
-        .w(px(20.))
-        .h(px(20.))
+        .w(layout::SIDEBAR_ROW_ACTION)
+        .h(layout::SIDEBAR_ROW_ACTION)
         .rounded(radius::ROW)
         .cursor_pointer()
         .hover(|style| style.bg(theme::interaction::hover_wash()))
@@ -2842,7 +2861,7 @@ fn move_destination_row(
         .h(px(28.))
         .px(space::S6)
         .rounded(radius::ROW)
-        .text_role(type_role::BODY)
+        .text_role(type_role::SIDEBAR_ITEM)
         .text_color(if disabled {
             theme::text::tertiary()
         } else {
@@ -3593,6 +3612,24 @@ fn selection_contains(selection: &SidebarSelection, item: &SidebarItem) -> bool 
     item_move_target(item).is_some_and(|target| selection.contains(&target))
 }
 
+/// The fixed right metadata slot shared by tree rows. Counts right-align and
+/// request methods left-align inside it; it stays reserved when empty so a
+/// state change never moves the label boundary or the row menu.
+fn sidebar_meta_column() -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .w(layout::SIDEBAR_META_COLUMN)
+        .min_w(layout::SIDEBAR_META_COLUMN)
+}
+
+/// The empty leading slot a request row reserves so its name shares the
+/// folder-name axis at the same depth.
+fn tree_leaf_slot() -> Div {
+    div().flex_none().w(layout::TREE_LEADING_SLOT)
+}
+
 /// The trailing check shown on a row that belongs to the bulk selection.
 fn bulk_check(selector: String) -> AnyElement {
     div()
@@ -3600,14 +3637,14 @@ fn bulk_check(selector: String) -> AnyElement {
         .absolute()
         .top_0()
         .bottom_0()
-        .right(px(1.))
+        .right(px(0.))
         .flex()
         .items_center()
         .child(
             svg()
                 .path(assets::CHECK)
-                .w(px(10.))
-                .h(px(10.))
+                .w(px(8.))
+                .h(px(8.))
                 .text_color(theme::text::primary()),
         )
         .into_any_element()
@@ -3732,6 +3769,7 @@ fn collection_row(
 ) -> AnyElement {
     let slug = collection_slug.to_owned();
     let name = collection_name.to_owned();
+    let name_selector = format!("collection-name-{slug}");
     let renaming = workspace.rename_target == Some(RenameTarget::Collection { slug: slug.clone() });
     let deleting = workspace.delete_target == Some(DeleteTarget::Collection { slug: slug.clone() });
     let rename_error = renaming.then(|| workspace.rename_error.clone()).flatten();
@@ -3765,26 +3803,19 @@ fn collection_row(
     let label: AnyElement = if renaming {
         scope_input(rename_input, &name)
     } else {
-        // The count trails the name as quiet metadata; the name truncates
-        // first so a long name never pushes the count out of view.
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .flex()
-            .items_center()
-            .gap(space::S6)
-            .child(super::ui::clipped_label(
-                div()
-                    .min_w(px(0.))
-                    .text_ellipsis()
-                    .text_role(type_role::BODY)
-                    .text_color(theme::text::primary()),
-                SharedString::from(format!("collection-name-{slug}")),
-                name.clone(),
-                type_role::BODY,
-            ))
-            .child(super::ui::meta_count(request_count))
-            .into_any_element()
+        super::ui::clipped_label(
+            div()
+                .debug_selector(move || name_selector.clone())
+                .flex_1()
+                .min_w(px(0.))
+                .text_ellipsis()
+                .text_role(type_role::SIDEBAR_ITEM)
+                .text_color(theme::text::primary()),
+            SharedString::from(format!("collection-name-{slug}")),
+            name.clone(),
+            type_role::SIDEBAR_ITEM,
+        )
+        .into_any_element()
     };
 
     let begin_shell = shell.clone();
@@ -3978,11 +4009,29 @@ fn collection_row(
                 .flex_1()
                 .min_w(px(0.))
                 .items_center()
-                .gap(space::S6)
+                .gap(space::S8)
                 .overflow_hidden()
-                .child(chevron)
-                .children(selected.then(|| selection_marker(format!("collection-selected-{slug}"))))
-                .child(label),
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .items_center()
+                        .gap(space::S6)
+                        .overflow_hidden()
+                        .child(chevron)
+                        .children(
+                            selected
+                                .then(|| selection_marker(format!("collection-selected-{slug}"))),
+                        )
+                        .child(label),
+                )
+                .child(
+                    sidebar_meta_column()
+                        .justify_end()
+                        .child(super::ui::meta_count(request_count)),
+                ),
         )
         .child(menu_button)
         .children(menu)
@@ -4015,6 +4064,7 @@ fn folder_row(
 ) -> AnyElement {
     let id = folder.id;
     let name = folder.name.clone();
+    let name_selector = format!("folder-name-{id}");
     let depth = folder.depth;
     let expanded = folder.expanded;
     let move_target = MoveTarget::Folder {
@@ -4068,24 +4118,19 @@ fn folder_row(
     let label: AnyElement = if renaming {
         scope_input(rename_input, &name)
     } else {
-        div()
-            .flex_1()
-            .min_w(px(0.))
-            .flex()
-            .items_center()
-            .gap(space::S6)
-            .child(super::ui::clipped_label(
-                div()
-                    .min_w(px(0.))
-                    .text_ellipsis()
-                    .text_role(type_role::BODY)
-                    .text_color(theme::text::primary()),
-                SharedString::from(format!("folder-name-{id}")),
-                name.clone(),
-                type_role::BODY,
-            ))
-            .children(folder.request_count.map(super::ui::meta_count))
-            .into_any_element()
+        super::ui::clipped_label(
+            div()
+                .debug_selector(move || name_selector.clone())
+                .flex_1()
+                .min_w(px(0.))
+                .text_ellipsis()
+                .text_role(type_role::SIDEBAR_ITEM)
+                .text_color(theme::text::primary()),
+            SharedString::from(format!("folder-name-{id}")),
+            name.clone(),
+            type_role::SIDEBAR_ITEM,
+        )
+        .into_any_element()
     };
 
     let begin_shell = shell.clone();
@@ -4295,20 +4340,33 @@ fn folder_row(
     }
     row.child(
         div()
-            .relative()
             .flex()
             .flex_1()
             .min_w(px(0.))
             .items_center()
-            .gap(space::S6)
+            .gap(space::S8)
             .overflow_hidden()
-            .pl(layout::tree_indent(depth))
-            .pr(px(12.))
-            .child(chevron)
-            .child(label)
-            .children(bulk_selected.then(|| bulk_check(check_selector))),
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .items_center()
+                    .gap(space::S6)
+                    .overflow_hidden()
+                    .pl(layout::tree_indent(depth))
+                    .child(chevron)
+                    .child(label),
+            )
+            .child(
+                sidebar_meta_column()
+                    .justify_end()
+                    .children(folder.request_count.map(super::ui::meta_count)),
+            ),
     )
     .child(menu_button)
+    .children(bulk_selected.then(|| bulk_check(check_selector)))
     .children(menu)
     .children(bulk_menu_panel)
     .children(picker)
@@ -4819,6 +4877,7 @@ fn request_row(
 
     let selector = format!("request-row-{id}");
     let method_selector = format!("request-method-{id}");
+    let method_slot_selector = format!("request-method-slot-{id}");
     let name_selector = format!("request-name-{id}");
     let row_weak = shell.clone();
     let row_slug = slug.to_owned();
@@ -4839,11 +4898,11 @@ fn request_row(
                 .flex_1()
                 .min_w(px(0.))
                 .text_ellipsis()
-                .text_role(type_role::BODY)
+                .text_role(type_role::SIDEBAR_ITEM)
                 .text_color(theme::text::primary()),
             SharedString::from(format!("request-name-tooltip-{id}")),
             name.clone(),
-            type_role::BODY,
+            type_role::SIDEBAR_ITEM,
         )
         .into_any_element()
     };
@@ -5063,30 +5122,43 @@ fn request_row(
     }
     row.child(
         div()
-            .relative()
             .flex()
             .flex_1()
             .min_w(px(0.))
             .items_center()
-            .gap(space::S8)
             .overflow_hidden()
-            .pl(layout::tree_indent(depth))
-            .pr(px(12.))
-            .children(selected.then(|| selection_marker(format!("request-selected-{id}"))))
             .child(
-                (if selected {
-                    super::ui::protocol_label_selected(request.protocol, request.method)
-                } else {
-                    super::ui::protocol_label(request.protocol, request.method)
-                })
-                .debug_selector(move || method_selector.clone())
-                .text_role(type_role::MICRO),
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .items_center()
+                    .overflow_hidden()
+                    .pl(layout::tree_indent(depth))
+                    .children(selected.then(|| selection_marker(format!("request-selected-{id}"))))
+                    .child(tree_leaf_slot())
+                    .child(label),
             )
-            .child(label)
             .child(marker)
-            .children(bulk_selected.then(|| bulk_check(check_selector))),
+            .child(
+                sidebar_meta_column()
+                    .debug_selector(move || method_slot_selector.clone())
+                    .ml(space::S2)
+                    .justify_start()
+                    .child(
+                        (if selected {
+                            super::ui::protocol_label_selected(request.protocol, request.method)
+                        } else {
+                            super::ui::protocol_label(request.protocol, request.method)
+                        })
+                        .debug_selector(move || method_selector.clone())
+                        .text_role(type_role::MICRO_STRONG),
+                    ),
+            ),
     )
     .child(menu_button)
+    .children(bulk_selected.then(|| bulk_check(check_selector)))
     .children(menu)
     .children(bulk_menu_panel)
     .children(picker)
@@ -5133,11 +5205,11 @@ fn environment_row(
                 .flex_1()
                 .min_w(px(0.))
                 .text_ellipsis()
-                .text_role(type_role::BODY)
+                .text_role(type_role::SIDEBAR_ITEM)
                 .text_color(theme::text::primary()),
             SharedString::from(format!("environment-label-{slug}")),
             name.clone(),
-            type_role::BODY,
+            type_role::SIDEBAR_ITEM,
         )
         .into_any_element()
     };
@@ -5257,7 +5329,7 @@ fn scope_input(rename_input: Option<&Entity<TextInput>>, name: &str) -> AnyEleme
         Some(input) => div().flex_1().child(input.clone()).into_any_element(),
         None => div()
             .flex_1()
-            .text_role(type_role::BODY)
+            .text_role(type_role::SIDEBAR_ITEM)
             .child(name.to_owned())
             .into_any_element(),
     }
@@ -5670,6 +5742,23 @@ mod tests {
         assert!(
             cx.debug_bounds(leaked(format!("bulk-check-request-{second}")))
                 .is_some()
+        );
+        let check = cx
+            .debug_bounds(leaked(format!("bulk-check-request-{first}")))
+            .expect("first check");
+        let menu = cx
+            .debug_bounds(leaked(format!("row-menu-request-{slug}-{first}")))
+            .expect("first row menu");
+        let row = cx
+            .debug_bounds(leaked(format!("request-row-{first}")))
+            .expect("first row");
+        assert!(
+            check.left() >= menu.right(),
+            "the bulk check sits in the trailing gutter without covering the row menu"
+        );
+        assert!(
+            check.right() <= row.right(),
+            "the bulk check stays inside the row surface"
         );
         cx.update(|_, app| {
             let state = state.read(app);
