@@ -96,7 +96,8 @@ actions!(
         AboutPosthaste,
         OpenGuide,
         ReportIssue,
-        CheckForUpdates
+        CheckForUpdates,
+        RevealActiveRequest
     ]
 );
 
@@ -110,6 +111,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-w", CloseTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new(
+            shortcuts::REVEAL_ACTIVE.keystroke,
+            RevealActiveRequest,
+            None,
+        ),
         KeyBinding::new("secondary-,", OpenSettings, None),
     ];
     bindings.extend(sidebar::key_bindings());
@@ -217,9 +223,13 @@ pub struct AppShell {
     /// frame, so overlapping presses settle into the last one instead of
     /// pulling the strip in opposite directions.
     tab_strip_glide: Rc<Cell<u64>>,
-    /// The active tab whose chip the strip last scrolled into view. Scrolling
-    /// only when this pair changes leaves manual scrolling alone.
+    /// The active tab whose chip the strip last scrolled into view. Changing
+    /// this pair scrolls only when the active tab or its position changes.
     tab_strip_active: Option<(TabId, usize)>,
+    /// The last active-request reveal generation the strip consumed. A fresh
+    /// generation scrolls the active chip again even when its position did not
+    /// change; unrelated repaints keep the generation and the manual scroll.
+    tab_reveal_generation: u64,
     /// The request editor the status bar follows so a cookie edit made in its
     /// dialog repaints the jar's count. The jar is not observable, and a cookie
     /// edit notifies only the editor.
@@ -410,6 +420,7 @@ impl AppShell {
             tab_strip_scroll: ScrollHandle::new(),
             tab_strip_glide: Rc::new(Cell::new(0)),
             tab_strip_active: None,
+            tab_reveal_generation: 0,
             observed_editor: None,
             editor_observation: None,
             _appearance_observation: appearance_observation,
@@ -1503,8 +1514,12 @@ impl Render for AppShell {
         let show_tabs = app.content() == ContentView::Tabs;
         if show_tabs {
             let active_position = app.active_tab_position();
-            if self.tab_strip_active != Some(active_position) {
+            let reveal_generation = app.tab_reveal_generation();
+            if self.tab_strip_active != Some(active_position)
+                || self.tab_reveal_generation != reveal_generation
+            {
                 self.tab_strip_active = Some(active_position);
+                self.tab_reveal_generation = reveal_generation;
                 self.tab_strip_scroll.scroll_to_item(active_position.1);
             }
         }
@@ -1550,6 +1565,16 @@ impl Render for AppShell {
             .on_action(
                 cx.listener(|shell: &mut AppShell, _: &CheckForUpdates, _, cx| {
                     shell.check_for_updates(cx);
+                }),
+            )
+            // Visual reveal only: the handler never moves keyboard focus, so
+            // it works from inside an editor or text field without interrupting
+            // typing.
+            .on_action(
+                cx.listener(|shell: &mut AppShell, _: &RevealActiveRequest, _, cx| {
+                    shell
+                        .state
+                        .update(cx, |state, cx| state.reveal_active_request(cx));
                 }),
             )
             // Ctrl+S fires from any focused field, so the shell handles it.
@@ -25238,6 +25263,741 @@ mod tests {
             cx.update(|_, app| state.read(app).navigation_tree_offset()),
             offset,
             "the reveal scrolls the tree once, not on every repaint"
+        );
+    }
+
+    #[gpui::test]
+    async fn activating_a_deep_saved_request_expands_and_reveals_its_sidebar_row(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let auth = add_folder(&store, &collection.id, None, "Auth");
+        let tokens = add_folder(&store, &collection.id, Some(auth.id), "Tokens");
+        let login = store
+            .create_request_in(&collection.id, "Login", Some(tokens.id))
+            .expect("login");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        assert!(!cx.update(|_, app| state.read(app).collection_expanded(&collection.id)));
+        assert!(!cx.update(|_, app| state.read(app).folder_expanded(auth.id)));
+        assert!(!cx.update(|_, app| state.read(app).folder_expanded(tokens.id)));
+
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.open_saved_request(login.id, cx, widgets);
+                });
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+
+        assert!(cx.update(|_, app| state.read(app).collection_expanded(&collection.id)));
+        assert!(cx.update(|_, app| state.read(app).folder_expanded(auth.id)));
+        assert!(cx.update(|_, app| state.read(app).folder_expanded(tokens.id)));
+        assert!(
+            cx.debug_bounds(leaked(format!("request-row-{}", login.id)))
+                .is_some(),
+            "the deep active request row is visible"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).reveal().cloned()),
+            None,
+            "opening a request does not look like an explicit action reveal"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).sidebar_reveal()),
+            Some(crate::views::tree::Reveal::request(
+                collection.id.clone(),
+                login.id
+            ))
+        );
+    }
+
+    #[gpui::test]
+    async fn revealing_the_active_request_under_search_preserves_the_query(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let auth = add_folder(&store, &collection.id, None, "Auth");
+        let login = store
+            .create_request_in(&collection.id, "Login", Some(auth.id))
+            .expect("login");
+        let other = store
+            .create_request(&collection.id, "Other")
+            .expect("other");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        set_sidebar_search(&view, cx, "zzz");
+        assert_eq!(
+            cx.update(|_, app| view
+                .read(app)
+                .widgets()
+                .sidebar_search
+                .read(app)
+                .content()
+                .to_owned()),
+            "zzz"
+        );
+
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.open_saved_request(login.id, cx, widgets);
+                });
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+
+        assert_eq!(
+            cx.update(|_, app| view
+                .read(app)
+                .widgets()
+                .sidebar_search
+                .read(app)
+                .content()
+                .to_owned()),
+            "zzz",
+            "revealing the active request leaves the search query unchanged"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("request-row-{}", login.id)))
+                .is_some(),
+            "the revealed active request is visible under the filter"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("request-row-{}", other.id)))
+                .is_none(),
+            "other non-matching requests stay hidden"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("collection-row-{}", collection.id)))
+                .is_some(),
+            "the revealed request's ancestor collection is visible"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("folder-row-{}", auth.id)))
+                .is_some(),
+            "the revealed request's ancestor folder is visible"
+        );
+
+        set_sidebar_search(&view, cx, "");
+        assert!(
+            cx.debug_bounds(leaked(format!("request-row-{}", other.id)))
+                .is_some(),
+            "clearing the search restores normal tree visibility"
+        );
+    }
+
+    #[gpui::test]
+    async fn rename_reveal_stays_visible_over_an_active_request_reveal(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let demo = store.create_collection("Demo", 0).expect("demo");
+        let ping = store.create_request(&demo.id, "Ping").expect("ping");
+        let other = store.create_collection("Other", 1).expect("other");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        set_sidebar_search(&view, cx, "zzz");
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.open_saved_request(ping.id, cx, widgets);
+                });
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+        assert!(
+            cx.debug_bounds(leaked(format!("request-row-{}", ping.id)))
+                .is_some()
+        );
+
+        cx.update(|window, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.begin_rename(
+                        crate::workspace::RenameTarget::Collection {
+                            slug: other.id.clone(),
+                        },
+                        window,
+                        cx,
+                        widgets,
+                    );
+                });
+            });
+        });
+        redraw(cx);
+
+        assert!(
+            cx.debug_bounds(leaked(format!("collection-row-{}", other.id)))
+                .is_some(),
+            "the rename target remains visible under the active request's filter"
+        );
+        assert_eq!(
+            cx.update(|_, app| view
+                .read(app)
+                .widgets()
+                .sidebar_search
+                .read(app)
+                .content()
+                .to_owned()),
+            "zzz"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        redraw(cx);
+    }
+
+    #[gpui::test]
+    async fn click_the_active_sidebar_request_reveals_its_overflowing_tab_chip(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let mut requests = Vec::new();
+        for index in 0..10 {
+            requests.push(
+                store
+                    .create_request(&collection.id, &format!("Request {index}"))
+                    .expect("request"),
+            );
+        }
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        cx.simulate_resize(gpui::size(px(1080.), px(600.)));
+        cx.run_until_parked();
+        redraw(cx);
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    for request in &requests {
+                        state.open_saved_request(request.id, cx, widgets);
+                    }
+                });
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+
+        let last = requests.last().expect("last request");
+        assert_eq!(
+            cx.update(|_, app| state.read(app).opened_request()),
+            Some(last.id)
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).tab_summaries().len()),
+            10
+        );
+        let scroll = cx.update(|_, app| view.read(app).tab_strip_scroll.clone());
+        scroll.set_offset(point(px(0.), px(0.)));
+        redraw(cx);
+        let strip = cx.debug_bounds("request-tab-strip-scroll").expect("strip");
+        let (active_id, _) = cx.update(|_, app| state.read(app).active_tab_position());
+        let active_chip = cx
+            .debug_bounds(leaked(format!("request-tab-chip-{active_id}")))
+            .expect("active chip");
+        assert!(
+            active_chip.origin.x + active_chip.size.width > strip.origin.x + strip.size.width,
+            "the test starts with the active chip scrolled out of view"
+        );
+
+        click_row(cx, leaked(format!("request-row-{}", last.id)));
+        redraw(cx);
+        redraw(cx);
+
+        assert_eq!(
+            cx.update(|_, app| state.read(app).tab_summaries().len()),
+            10,
+            "re-clicking the active sidebar request opens no duplicate tab"
+        );
+        let active_chip = cx
+            .debug_bounds(leaked(format!("request-tab-chip-{active_id}")))
+            .expect("active chip after reveal");
+        assert!(
+            active_chip.origin.x >= strip.origin.x
+                && active_chip.origin.x + active_chip.size.width
+                    <= strip.origin.x + strip.size.width,
+            "clicking the active sidebar request brings its chip into view"
+        );
+
+        // Switching to a different open request whose chip is offscreen also
+        // reveals its chip and does not duplicate the tab.
+        let second_last = &requests[requests.len() - 2];
+        scroll.set_offset(point(px(0.), px(0.)));
+        redraw(cx);
+        click_row(cx, leaked(format!("request-row-{}", second_last.id)));
+        redraw(cx);
+        redraw(cx);
+        let (active_id, _) = cx.update(|_, app| state.read(app).active_tab_position());
+        let active_chip = cx
+            .debug_bounds(leaked(format!("request-tab-chip-{active_id}")))
+            .expect("newly active chip");
+        assert!(
+            active_chip.origin.x >= strip.origin.x
+                && active_chip.origin.x + active_chip.size.width
+                    <= strip.origin.x + strip.size.width,
+            "activating an offscreen tab from the sidebar reveals its chip"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).tab_summaries().len()),
+            10
+        );
+    }
+
+    #[gpui::test]
+    async fn reveal_command_scrolls_both_navigation_views_and_preserves_editor_focus(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let mut requests = Vec::new();
+        for index in 0..15 {
+            requests.push(
+                store
+                    .create_request(&collection.id, &format!("Request {index}"))
+                    .expect("request"),
+            );
+        }
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        cx.simulate_resize(gpui::size(px(1080.), px(600.)));
+        cx.run_until_parked();
+        redraw(cx);
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    for request in &requests {
+                        state.open_saved_request(request.id, cx, widgets);
+                    }
+                });
+            });
+        });
+        for _ in 0..3 {
+            redraw(cx);
+        }
+        let last = requests.last().expect("last request");
+        let tree_scroll = cx.update(|_, app| state.read(app).navigation(true, false).tree_scroll());
+        let strip_scroll = cx.update(|_, app| view.read(app).tab_strip_scroll.clone());
+        let (active_id, _) = cx.update(|_, app| state.read(app).active_tab_position());
+
+        // Move both views away from the active request by hand.
+        tree_scroll.scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+        strip_scroll.set_offset(point(px(0.), px(0.)));
+        for _ in 0..2 {
+            redraw(cx);
+        }
+        assert_eq!(
+            cx.update(|_, app| state.read(app).navigation_tree_offset()),
+            px(0.)
+        );
+        let strip = cx.debug_bounds("request-tab-strip-scroll").expect("strip");
+        let chip = cx
+            .debug_bounds(leaked(format!("request-tab-chip-{active_id}")))
+            .expect("active chip");
+        assert!(
+            chip.origin.x + chip.size.width > strip.origin.x + strip.size.width,
+            "the active chip starts outside the strip"
+        );
+
+        // Focus the URL field and type into it before running the command.
+        let editor = cx.update(|_, app| state.read(app).request_editor().clone());
+        let url = cx.update(|_, app| editor.read(app).url_input().clone());
+        let url_focus = cx.update(|_, app| url.read(app).focus_handle().clone());
+        cx.update(|window, _| window.focus(&url_focus));
+        cx.simulate_keystrokes("abc");
+        let typed = cx.update(|_, app| url.read(app).content().to_owned());
+
+        cx.simulate_keystrokes("secondary-shift-r");
+        cx.run_until_parked();
+        for _ in 0..3 {
+            redraw(cx);
+        }
+
+        assert!(
+            cx.update(|window, _| url_focus.is_focused(window)),
+            "the reveal command does not move keyboard focus"
+        );
+        assert_eq!(
+            cx.update(|_, app| url.read(app).content().to_owned()),
+            typed,
+            "the reveal command leaves typed text untouched"
+        );
+        let tree = cx.debug_bounds("sidebar-tree-list").expect("tree viewport");
+        let row = cx
+            .debug_bounds(leaked(format!("request-row-{}", last.id)))
+            .expect("revealed request row");
+        assert!(
+            row.origin.y >= tree.origin.y
+                && row.origin.y + row.size.height <= tree.origin.y + tree.size.height,
+            "the command scrolls the active request row into the tree viewport"
+        );
+        let chip = cx
+            .debug_bounds(leaked(format!("request-tab-chip-{active_id}")))
+            .expect("revealed chip");
+        assert!(
+            chip.origin.x >= strip.origin.x
+                && chip.origin.x + chip.size.width <= strip.origin.x + strip.size.width,
+            "the command scrolls the active chip into the strip"
+        );
+        let sidebar_offset = cx.update(|_, app| state.read(app).navigation_tree_offset());
+        let strip_offset = strip_scroll.offset().x;
+
+        // Ordinary repaints do not scroll again.
+        for _ in 0..2 {
+            redraw(cx);
+        }
+        assert_eq!(
+            cx.update(|_, app| state.read(app).navigation_tree_offset()),
+            sidebar_offset
+        );
+        assert_eq!(strip_scroll.offset().x, strip_offset);
+
+        // Revealing an already-visible target leaves both offsets untouched.
+        cx.simulate_keystrokes("secondary-shift-r");
+        cx.run_until_parked();
+        for _ in 0..2 {
+            redraw(cx);
+        }
+        assert_eq!(
+            cx.update(|_, app| state.read(app).navigation_tree_offset()),
+            sidebar_offset
+        );
+        assert_eq!(strip_scroll.offset().x, strip_offset);
+
+        // Manually scroll away again; the same request can be revealed again.
+        tree_scroll.scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+        strip_scroll.set_offset(point(px(0.), px(0.)));
+        for _ in 0..2 {
+            redraw(cx);
+        }
+        cx.simulate_keystrokes("secondary-shift-r");
+        cx.run_until_parked();
+        for _ in 0..3 {
+            redraw(cx);
+        }
+        let row = cx
+            .debug_bounds(leaked(format!("request-row-{}", last.id)))
+            .expect("re-revealed request row");
+        assert!(
+            row.origin.y >= tree.origin.y
+                && row.origin.y + row.size.height <= tree.origin.y + tree.size.height,
+            "a repeated command reveals the same row again"
+        );
+        let chip = cx
+            .debug_bounds(leaked(format!("request-tab-chip-{active_id}")))
+            .expect("re-revealed chip");
+        assert!(
+            chip.origin.x >= strip.origin.x
+                && chip.origin.x + chip.size.width <= strip.origin.x + strip.size.width,
+            "a repeated command reveals the same chip again"
+        );
+    }
+
+    #[gpui::test]
+    async fn reveal_command_is_a_no_op_on_welcome_and_blank_tabs(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).content()),
+            ContentView::Tabs
+        );
+        let before_reveal = cx.update(|_, app| state.read(app).reveal_generation());
+        let before_tab = cx.update(|_, app| state.read(app).tab_reveal_generation());
+        cx.update(|window, app| {
+            window.dispatch_action(Box::new(RevealActiveRequest), app);
+        });
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).tab_reveal_generation()),
+            before_tab + 1,
+            "a blank tab still reveals its active chip"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).reveal_generation()),
+            before_reveal,
+            "a blank tab does not touch the sidebar reveal"
+        );
+        assert_eq!(cx.update(|_, app| state.read(app).reveal().cloned()), None);
+
+        cx.update(|window, app| {
+            window.dispatch_action(Box::new(CloseTab), app);
+        });
+        cx.run_until_parked();
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).content()),
+            ContentView::Welcome
+        );
+        let before_reveal = cx.update(|_, app| state.read(app).reveal_generation());
+        let before_tab = cx.update(|_, app| state.read(app).tab_reveal_generation());
+        cx.update(|window, app| {
+            window.dispatch_action(Box::new(RevealActiveRequest), app);
+        });
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).reveal_generation()),
+            before_reveal
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).tab_reveal_generation()),
+            before_tab,
+            "the welcome screen ignores the reveal command"
+        );
+    }
+
+    #[gpui::test]
+    async fn reveal_command_on_a_history_snapshot_only_reveals_the_tab_chip(
+        cx: &mut TestAppContext,
+    ) {
+        use bytes::Bytes;
+        use posthaste_core::history::HistoryEntry;
+        use posthaste_core::model::{HttpMethod, RequestSpec, ResponseRecord};
+
+        bind_editor_keys(cx);
+        let (_dir, view, cx) = shell_window(cx);
+        let state = shell_state(&view, cx);
+        let mut spec = RequestSpec::new("Snapshot");
+        spec.method = HttpMethod::Get;
+        spec.url = "http://example.test/snapshot".to_owned();
+        let entry = HistoryEntry::completed(
+            1_700_000_000_000,
+            &spec,
+            &ResponseRecord {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::copy_from_slice(b"{}"),
+                duration: Duration::from_millis(5),
+                truncated: false,
+                cookies: Vec::new(),
+            },
+        );
+        let id = entry.id;
+        cx.update(|_, app| {
+            state.update(app, |state, _| state.record_test_history(entry));
+        });
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.select_history(id, cx, widgets);
+                });
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).opened_request()),
+            None,
+            "the history snapshot has no saved request"
+        );
+        let before_reveal = cx.update(|_, app| state.read(app).reveal_generation());
+        let before_tab = cx.update(|_, app| state.read(app).tab_reveal_generation());
+        cx.update(|window, app| {
+            window.dispatch_action(Box::new(RevealActiveRequest), app);
+        });
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).tab_reveal_generation()),
+            before_tab + 1,
+            "the snapshot still reveals its active tab chip"
+        );
+        assert_eq!(
+            cx.update(|_, app| state.read(app).reveal_generation()),
+            before_reveal,
+            "the snapshot does not force a sidebar request reveal"
+        );
+    }
+
+    #[gpui::test]
+    async fn closing_the_active_tab_reveals_the_neighbour_request_in_the_sidebar(
+        cx: &mut TestAppContext,
+    ) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let one = store.create_collection("One", 0).expect("one");
+        let two = store.create_collection("Two", 1).expect("two");
+        let ping = store.create_request(&one.id, "Ping").expect("ping");
+        let pong = store.create_request(&two.id, "Pong").expect("pong");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.open_saved_request(ping.id, cx, widgets);
+                    state.open_saved_request(pong.id, cx, widgets);
+                });
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).opened_request()),
+            Some(pong.id)
+        );
+        assert!(cx.update(|_, app| state.read(app).collection_expanded(&one.id)));
+        assert!(cx.update(|_, app| state.read(app).collection_expanded(&two.id)));
+
+        // Collapse the first collection again; closing the active second tab
+        // activates Ping's tab and must expand/reveal its collection again.
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.toggle_collection_expanded(one.id.clone(), cx, widgets);
+                });
+            });
+        });
+        redraw(cx);
+        assert!(!cx.update(|_, app| state.read(app).collection_expanded(&one.id)));
+
+        cx.update(|window, app| {
+            window.dispatch_action(Box::new(CloseTab), app);
+        });
+        cx.run_until_parked();
+        redraw(cx);
+        redraw(cx);
+
+        assert_eq!(
+            cx.update(|_, app| state.read(app).opened_request()),
+            Some(ping.id)
+        );
+        assert!(
+            cx.update(|_, app| state.read(app).collection_expanded(&one.id)),
+            "closing the active tab activates and reveals the neighbour's collection"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("request-row-{}", ping.id)))
+                .is_some(),
+            "the newly active request row is visible in the sidebar"
+        );
+    }
+
+    #[gpui::test]
+    async fn a_single_sidebar_selection_member_is_not_painted_as_bulk(cx: &mut TestAppContext) {
+        bind_editor_keys(cx);
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let store = WorkspaceStore::at(dir.path());
+        store.load().expect("bootstrap");
+        let collection = store.create_collection("Demo", 0).expect("collection");
+        let first = store
+            .create_request(&collection.id, "First")
+            .expect("first");
+        let second = store
+            .create_request(&collection.id, "Second")
+            .expect("second");
+        let shell_store = store.clone();
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| AppShell::new_with_store(window, cx, shell_store));
+        let state = shell_state(&view, cx);
+        click_row(cx, leaked(format!("collection-row-{}", collection.id)));
+        redraw(cx);
+
+        click_row(cx, leaked(format!("request-row-{}", first.id)));
+        redraw(cx);
+        click_row(cx, leaked(format!("request-row-{}", second.id)));
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).sidebar_selection().len()),
+            1,
+            "a plain click leaves a single-item anchor in the selection set"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("bulk-check-request-{}", second.id)))
+                .is_none(),
+            "a single-item selection shows no bulk check"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("bulk-check-request-{}", first.id)))
+                .is_none()
+        );
+
+        // Switch to the other open tab without touching the sidebar: the old
+        // single-item selection survives as an anchor but must not highlight
+        // alongside the newly active request row.
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.activate_tab(0, cx, widgets);
+                });
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).opened_request()),
+            Some(first.id)
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("request-selected-{}", first.id)))
+                .is_some(),
+            "the active request keeps its method-accent selection"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("bulk-check-request-{}", second.id)))
+                .is_none(),
+            "the stale single-item anchor is not highlighted as a bulk selection"
+        );
+
+        // Two members are a real multi-item selection and still show checks.
+        cx.update(|_, app| {
+            view.update(app, |shell, cx| {
+                shell.with_state(cx, |state, cx, widgets| {
+                    state.click_sidebar_target(
+                        MoveTarget::Request {
+                            slug: collection.id.clone(),
+                            id: first.id,
+                        },
+                        Modifiers::secondary_key(),
+                        cx,
+                        widgets,
+                    );
+                });
+            });
+        });
+        cx.run_until_parked();
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| state.read(app).sidebar_selection().len()),
+            2
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("bulk-check-request-{}", first.id)))
+                .is_some(),
+            "the active request in a multi-item selection shows its check"
+        );
+        assert!(
+            cx.debug_bounds(leaked(format!("bulk-check-request-{}", second.id)))
+                .is_some(),
+            "a bulk-only row shows its check"
         );
     }
 

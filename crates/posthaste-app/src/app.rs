@@ -2653,9 +2653,20 @@ pub struct AppState {
     /// Bumped on every expansion mutation, so the navigation key compares one
     /// integer instead of walking and hashing both sets.
     expansion_epoch: u64,
-    /// A row a move just revealed. Kept visible while a search is active until
-    /// the filter changes.
+    /// A row a move or creation just revealed. Kept visible while a search is
+    /// active until the filter changes. `reveal()` exposes this field so
+    /// existing action tests keep observing their explicit reveal.
     reveal: Option<Reveal>,
+    /// A reveal requested for the currently active request (opening, tab
+    /// activation, or Reveal Active Request). Separate from `reveal` so opening
+    /// a request does not look like an explicit move/duplicate reveal.
+    active_reveal: Option<Reveal>,
+    /// Monotonic trigger for sidebar reveals so the same target can be
+    /// revealed again after a manual scroll.
+    reveal_generation: u64,
+    /// Monotonic trigger for tab strip reveals, including activations of blank
+    /// or history tabs that have no sidebar target.
+    tab_reveal_generation: u64,
     /// Whether the History list is collapsed.
     history_collapsed: bool,
     /// The sidebar's owned navigation rows, cached under the inputs that can
@@ -3102,6 +3113,9 @@ impl AppState {
             sidebar_selection: SidebarSelection::default(),
             expansion_epoch: 0,
             reveal: None,
+            active_reveal: None,
+            reveal_generation: 0,
+            tab_reveal_generation: 0,
             // History lives at the bottom of the sidebar and starts collapsed
             // so the collections tree gets the space until it is opened.
             history_collapsed: true,
@@ -5086,7 +5100,8 @@ impl AppState {
         let changed = self.sidebar_filter_lower != text.trim().to_lowercase();
         self.sidebar_filter_lower = text.trim().to_lowercase();
         self.sidebar_filter = text;
-        self.reveal = None;
+        self.set_reveal(None);
+        self.active_reveal = None;
         if changed {
             self.sidebar_selection.clear();
         }
@@ -5535,25 +5550,88 @@ impl AppState {
         cx.notify();
     }
 
-    /// The row a move just revealed, if any.
+    /// The row an explicit action just revealed, if any.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn reveal(&self) -> Option<&Reveal> {
         self.reveal.as_ref()
     }
 
-    /// The row the sidebar tree must keep visible: the last revealed item, or
-    /// the row being renamed, so an open rename survives an active search.
+    /// Trigger counter for sidebar reveals. Tests and the navigation cache use
+    /// it to distinguish a fresh reveal of the same row from a repaint.
+    pub(crate) fn reveal_generation(&self) -> u64 {
+        self.reveal_generation
+    }
+
+    /// Trigger counter for active tab strip reveals.
+    pub(crate) fn tab_reveal_generation(&self) -> u64 {
+        self.tab_reveal_generation
+    }
+
+    /// Records an explicit action reveal (create, move, duplicate, ...) and
+    /// advances the sidebar reveal generation.
+    fn set_reveal(&mut self, reveal: Option<Reveal>) {
+        self.reveal = reveal;
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
+    }
+
+    /// The row the sidebar tree must keep visible: an open rename wins so it
+    /// survives an active search, then the last explicit action reveal, then
+    /// the active-request reveal.
     pub(crate) fn sidebar_reveal(&self) -> Option<Reveal> {
-        self.reveal
-            .clone()
-            .or_else(|| match self.workspace.rename_target.as_ref() {
-                Some(RenameTarget::Collection { slug }) => Some(Reveal::collection(slug.clone())),
-                Some(RenameTarget::Folder { slug, id }) => Some(Reveal::folder(slug.clone(), *id)),
-                Some(RenameTarget::Request { slug, id }) => {
-                    Some(Reveal::request(slug.clone(), *id))
-                }
-                Some(RenameTarget::Environment { .. }) | None => None,
-            })
+        let rename = match self.workspace.rename_target.as_ref() {
+            Some(RenameTarget::Collection { slug }) => Some(Reveal::collection(slug.clone())),
+            Some(RenameTarget::Folder { slug, id }) => Some(Reveal::folder(slug.clone(), *id)),
+            Some(RenameTarget::Request { slug, id }) => Some(Reveal::request(slug.clone(), *id)),
+            Some(RenameTarget::Environment { .. }) | None => None,
+        };
+        rename
+            .or_else(|| self.reveal.clone())
+            .or_else(|| self.active_reveal.clone())
+    }
+
+    /// Publishes the reveal for the request that just became active and the
+    /// active tab chip. The tab strip always gets a new generation; the
+    /// sidebar is expanded and targeted only when the request exists.
+    fn publish_request_reveal(&mut self, id: Option<RequestId>) {
+        self.tab_reveal_generation = self.tab_reveal_generation.wrapping_add(1);
+        let Some((slug, folder, id)) = id.and_then(|id| {
+            self.workspace
+                .find_request(id)
+                .map(|(slug, entry)| (slug.to_owned(), entry.folder_id(), id))
+        }) else {
+            return;
+        };
+        self.collections_collapsed = false;
+        self.expand_collection(&slug);
+        if let Some(folder) = folder {
+            self.expand_folder_chain(&slug, folder);
+        }
+        let target = Reveal::request(slug, id);
+        // A stale explicit reveal from an earlier move/duplicate must not hide
+        // the active request under a filter. Keep it when it names the same
+        // request so action-oriented tests still see their reveal.
+        if self.reveal.as_ref() != Some(&target) {
+            self.reveal = None;
+        }
+        self.active_reveal = Some(target);
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
+    }
+
+    /// Publishes the reveal for whichever tab is active now.
+    fn publish_active_request_reveal(&mut self) {
+        let target = self.active_tab().opened_request();
+        self.publish_request_reveal(target);
+    }
+
+    /// Shell command: bring the active request back into view in the sidebar
+    /// and tab strip without changing keyboard focus. Opening the welcome
+    /// screen is a no-op; a tab without a saved request still reveals its chip.
+    pub(crate) fn reveal_active_request(&mut self, cx: &mut Context<Self>) {
+        if self.content == ContentView::Welcome {
+            return;
+        }
+        self.publish_active_request_reveal();
+        cx.notify();
     }
 
     /// Opens the destination picker for a request or folder and returns the
@@ -5860,10 +5938,10 @@ impl AppState {
             self.expand_folder_chain(&slug, folder);
         }
         self.move_open_tabs(target, &slug);
-        self.reveal = Some(match target {
+        self.set_reveal(Some(match target {
             MoveTarget::Request { id, .. } => Reveal::request(slug.clone(), *id),
             MoveTarget::Folder { id, .. } => Reveal::folder(slug.clone(), *id),
-        });
+        }));
         self.schedule_session_write(cx);
         cx.notify();
         true
@@ -6816,6 +6894,7 @@ impl AppState {
         // Activation took the tab out of the idle queue; the rest keep
         // building one per turn under a fresh generation.
         self.schedule_idle_tab_builds(cx);
+        self.publish_active_request_reveal();
         cx.notify();
     }
 
@@ -7099,6 +7178,7 @@ impl AppState {
         // Closing is the last moment the tab's position exists; keep it for the
         // next open of the same request.
         self.record_tab_position(index);
+        let closing_active = index == self.active;
         let tab = self.remove_tab(index, widgets);
         self.close_save_picker_for_tab(tab.id, widgets);
         if widgets.overlays.close_confirmation() == Some(&PendingClose::Tab(tab.id)) {
@@ -7136,6 +7216,9 @@ impl AppState {
         // Removing the active tab activates a neighbour; the cached revert
         // answer belongs to whichever tab is now shown.
         self.refresh_revert_available();
+        if closing_active && self.content == ContentView::Tabs {
+            self.publish_active_request_reveal();
+        }
         self.schedule_session_write(cx);
         cx.notify();
     }
@@ -8152,7 +8235,11 @@ impl AppState {
             .position(|tab| tab.opened_request() == Some(id))
         {
             self.content = ContentView::Tabs;
+            let already_active = index == self.active;
             self.activate_tab(index, cx, widgets);
+            if already_active {
+                self.publish_active_request_reveal();
+            }
             return;
         }
         let reusable = {
@@ -8167,6 +8254,7 @@ impl AppState {
         // A fresh open takes the saved position; a tab that was already
         // showing the request keeps its live one.
         self.apply_request_position(id, cx);
+        self.publish_active_request_reveal();
     }
 
     /// Opens a new tab holding a blank unsaved draft with a fresh identifier.
@@ -9562,7 +9650,7 @@ impl AppState {
             self.expand_folder_chain(slug, folder_id);
         }
         self.load_saved_draft_into_tab(index, slug, draft.clone(), cx, widgets);
-        self.reveal = Some(Reveal::request(slug.to_owned(), draft.id));
+        self.set_reveal(Some(Reveal::request(slug.to_owned(), draft.id)));
         cx.notify();
         true
     }
@@ -10160,7 +10248,7 @@ impl AppState {
             if let Some(folder_id) = copy.folder_id {
                 self.expand_folder_chain(slug, folder_id);
             }
-            self.reveal = Some(Reveal::request(slug.to_owned(), copy.id));
+            self.set_reveal(Some(Reveal::request(slug.to_owned(), copy.id)));
             self.open_saved_request(copy.id, cx, widgets);
         }
         cx.notify();
@@ -10211,7 +10299,7 @@ impl AppState {
             // The copy's parent is the source's parent, so expanding the
             // copy also opens the source's ancestor chain.
             self.expand_folder_chain(slug, copy.id);
-            self.reveal = Some(Reveal::folder(slug.to_owned(), copy.id));
+            self.set_reveal(Some(Reveal::folder(slug.to_owned(), copy.id)));
         }
         cx.notify();
         copy
@@ -10442,6 +10530,11 @@ impl AppState {
             destination.slug = new.to_owned();
         }
         if let Some(reveal) = self.reveal.as_mut()
+            && reveal.slug == old
+        {
+            reveal.slug = new.to_owned();
+        }
+        if let Some(reveal) = self.active_reveal.as_mut()
             && reveal.slug == old
         {
             reveal.slug = new.to_owned();

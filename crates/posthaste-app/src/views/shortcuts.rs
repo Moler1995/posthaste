@@ -41,6 +41,13 @@ pub(crate) const WS_SEND: Shortcut = Shortcut {
     action: Key::WsSendMessage,
 };
 
+/// Bring the active request back into view in the sidebar and tab strip.
+pub(crate) const REVEAL_ACTIVE: Shortcut = Shortcut {
+    keystroke: "secondary-shift-r",
+    keys: "Ctrl+Shift+R",
+    action: Key::ActionRevealActiveRequest,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,11 +77,18 @@ mod tests {
                 .partial_eq(&crate::views::websocket_panel::SendWsMessage)),
             "the composed-message binding must exist"
         );
+
+        assert!(
+            shell.iter().any(|binding| binding
+                .action()
+                .partial_eq(&crate::views::RevealActiveRequest)),
+            "the reveal-active-request binding must exist"
+        );
     }
 
     #[test]
     fn every_shortcut_has_a_parseable_keystroke_and_a_hint() {
-        for shortcut in [&NEW_TAB, &SEND, &WS_SEND] {
+        for shortcut in [&NEW_TAB, &SEND, &WS_SEND, &REVEAL_ACTIVE] {
             assert!(
                 gpui::Keystroke::parse(shortcut.keystroke).is_ok(),
                 "{} must be a valid keystroke",
