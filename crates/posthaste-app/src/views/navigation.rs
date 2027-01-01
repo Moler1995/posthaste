@@ -732,6 +732,7 @@ struct NavigationKey {
     /// Epoch of the stored collection and folder disclosure.
     expansion_epoch: u64,
     reveal: Option<Reveal>,
+    reveal_generation: u64,
     show_collections: bool,
     show_history: bool,
 }
@@ -758,9 +759,10 @@ pub(crate) struct NavigationModel {
     /// Entries the history section holds for the current filter, whether or
     /// not the section is open.
     history_count: usize,
-    /// The reveal value the tree last scrolled to, so a repaint does not move
-    /// the list again.
-    revealed_tree: Cell<Option<Reveal>>,
+    /// The reveal value and generation the tree last scrolled to, so a
+    /// repaint does not move the list again while a fresh reveal of the same
+    /// row still scrolls.
+    revealed_tree: Cell<Option<(Reveal, u64)>>,
     /// The selected history entry the list last scrolled to.
     revealed_history: Cell<Option<HistoryId>>,
     /// Rows the sidebar's list builders constructed. Test-only readers compare
@@ -845,17 +847,23 @@ impl NavigationModel {
         Rc::clone(&self.rows_built)
     }
 
-    /// The tree index to reveal, returned once per reveal value.
+    /// The tree index to reveal, returned once per reveal target and
+    /// generation.
     ///
-    /// The handles and the last revealed value live here, so a later repaint
-    /// with the same reveal does not move the list. Resetting or revealing a
-    /// different item makes the next call scroll again.
-    pub(crate) fn take_tree_reveal(&self, reveal: Option<&Reveal>) -> Option<usize> {
-        let previous = self.revealed_tree.replace(reveal.cloned());
-        if previous.as_ref() == reveal {
+    /// A later repaint with the same target and generation does not move the
+    /// list; the same target with a fresh generation (for example the reveal
+    /// command after a manual scroll) does.
+    pub(crate) fn take_tree_reveal(
+        &self,
+        reveal: Option<&Reveal>,
+        generation: u64,
+    ) -> Option<usize> {
+        let next = reveal.map(|reveal| (reveal.clone(), generation));
+        let previous = self.revealed_tree.replace(next.clone());
+        if previous == next {
             return None;
         }
-        reveal.and_then(|reveal| self.rows.index_of(reveal))
+        next.and_then(|(reveal, _)| self.rows.index_of(&reveal))
     }
 
     /// The history index to reveal, returned once per selected entry.
@@ -939,6 +947,7 @@ impl NavigationModel {
     ) {
         let filter = app.sidebar_filter_lower();
         let reveal = app.sidebar_reveal();
+        let reveal_generation = app.reveal_generation();
         let generation = app.workspace().navigation_generation();
         let active_environment = app.active_environment();
         let unchanged = self.key.as_ref().is_some_and(|key| {
@@ -947,6 +956,7 @@ impl NavigationModel {
                 && key.filter.as_str() == filter
                 && key.expansion_epoch == expansion_epoch
                 && key.reveal.as_ref() == reveal.as_ref()
+                && key.reveal_generation == reveal_generation
                 && key.show_collections == show_collections
                 && key.show_history == show_history
         });
@@ -1074,6 +1084,7 @@ impl NavigationModel {
             filter: filter.to_owned(),
             expansion_epoch,
             reveal,
+            reveal_generation,
             show_collections,
             show_history,
         });

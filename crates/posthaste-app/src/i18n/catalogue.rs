@@ -93,6 +93,7 @@ text_table! {
     ActionPaste => "Paste" / "粘贴",
     ActionSelectAll => "Select all" / "全选",
     ActionNewRequest => "New request" / "新建请求",
+    ActionRevealActiveRequest => "Reveal active request" / "定位当前请求",
     ActionSend => "Send" / "发送",
     ActionConnect => "Connect" / "连接",
     ActionDisconnect => "Disconnect" / "断开",

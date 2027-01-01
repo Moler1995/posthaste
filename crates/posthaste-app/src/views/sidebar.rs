@@ -124,7 +124,7 @@ pub fn render(
     // consume the scroll request.
     if show_collections {
         let reveal = app.sidebar_reveal();
-        if let Some(index) = navigation.take_tree_reveal(reveal.as_ref()) {
+        if let Some(index) = navigation.take_tree_reveal(reveal.as_ref(), app.reveal_generation()) {
             navigation
                 .tree_scroll()
                 .scroll_to_item(index, ScrollStrategy::Bottom);
@@ -386,7 +386,7 @@ pub fn render(
                             save_state,
                             workspace,
                             selection,
-                            selection_contains(selection, item),
+                            selection.len() >= 2 && selection_contains(selection, item),
                             rename_input,
                             row_menu,
                             bulk_menu,
