@@ -51,6 +51,7 @@ pub(crate) fn popover(shell: gpui::WeakEntity<AppShell>, widgets: &ShellWidgets)
         let id = match entry {
             HelpEntry::Guide => "help-guide",
             HelpEntry::ReportIssue => "help-report-issue",
+            HelpEntry::CheckForUpdates => "help-check-updates",
             HelpEntry::About => "help-about",
         };
         let entry_shell = shell.clone();
@@ -68,6 +69,10 @@ pub(crate) fn popover(shell: gpui::WeakEntity<AppShell>, widgets: &ShellWidgets)
                         HelpEntry::ReportIssue => {
                             shell.close_help_menu(window, cx);
                             shell.open_help_link(help::ISSUES, cx);
+                        }
+                        HelpEntry::CheckForUpdates => {
+                            shell.close_help_menu(window, cx);
+                            shell.check_for_updates(cx);
                         }
                         HelpEntry::About => shell.open_about(window, cx),
                     });

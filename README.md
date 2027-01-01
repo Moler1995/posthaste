@@ -67,6 +67,9 @@ Request parameters on the left, the pretty-printed JSON response on the right.
 - **Help and About** — a Help popover at the status bar's bottom-left corner,
   an About dialog with the running version and project links, and a native
   Posthaste/Help menu on macOS.
+- **In-app updates** — signed update-manifest checks, verified downloads, and
+  in-place updates for Windows installed/portable copies and the macOS app
+  bundle; see [docs/release.md](docs/release.md#update-manifest-and-signing).
 
 ## Performance
 
@@ -154,8 +157,11 @@ Linux builds and runs from source; the project publishes no prebuilt Linux
 artifact yet.
 
 The release also publishes a release-level `SHA256SUMS` listing all three
-downloads; verify them with `sha256sum -c SHA256SUMS` in Git Bash or macOS, or
-by comparing `Get-FileHash` output on PowerShell. The Windows executable and
+downloads plus `update-manifest.json` and `update-manifest.sig` for the in-app
+updater; verify the downloads with `sha256sum -c SHA256SUMS` in Git Bash or
+macOS, or by comparing `Get-FileHash` output on PowerShell. The update manifest
+and its Ed25519 signature are documented in
+[docs/release.md](docs/release.md#update-manifest-and-signing). The Windows executable and
 installer are unsigned and the macOS app is not notarized, so SmartScreen and
 Gatekeeper may warn on first use; see
 [Signing status](CONTRIBUTING.md#signing-status) and

@@ -8,6 +8,7 @@ code-signed or notarized**.
 - `posthaste-<version>-macos-universal.zip` — macOS app for Apple Silicon and
   Intel, macOS 11 or newer
 - `SHA256SUMS` — checksums for every downloadable asset
+- `update-manifest.json` and `update-manifest.sig` — signed update metadata used by the in-app updater
 
 ## macOS first launch
 

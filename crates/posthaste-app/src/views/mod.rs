@@ -95,7 +95,8 @@ actions!(
         OpenSettings,
         AboutPosthaste,
         OpenGuide,
-        ReportIssue
+        ReportIssue,
+        CheckForUpdates
     ]
 );
 
@@ -567,6 +568,12 @@ impl AppShell {
         }
         let focus = self.with_state(cx, |state, cx, widgets| widgets.open_help_menu(state, cx));
         window.focus(&focus);
+        cx.notify();
+    }
+
+    /// Starts a manual update check, closing the Help popover first.
+    pub(crate) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.with_state(cx, |state, cx, _| state.check_for_updates(true, cx));
         cx.notify();
     }
 
@@ -1540,6 +1547,11 @@ impl Render for AppShell {
             .on_action(cx.listener(|shell: &mut AppShell, _: &ReportIssue, _, cx| {
                 shell.open_help_link(help::ISSUES, cx);
             }))
+            .on_action(
+                cx.listener(|shell: &mut AppShell, _: &CheckForUpdates, _, cx| {
+                    shell.check_for_updates(cx);
+                }),
+            )
             // Ctrl+S fires from any focused field, so the shell handles it.
             .on_action(
                 cx.listener(|shell: &mut AppShell, _: &SaveRequest, window, cx| {
@@ -2254,11 +2266,13 @@ fn floating_notices(
     let history = history_alert(state.clone(), app, window);
     let workspace = workspace_notice(state.clone(), app);
     let transfer = transfer_notice(state.clone(), app);
+    let update = update_notice(state.clone(), app);
     let variable = variable_error_notice(state, app);
     if storage.is_none()
         && history.is_none()
         && workspace.is_none()
         && transfer.is_none()
+        && update.is_none()
         && variable.is_none()
     {
         return None;
@@ -2282,6 +2296,7 @@ fn floating_notices(
             .children(history)
             .children(workspace)
             .children(transfer)
+            .children(update)
             .children(variable)
             .into_any_element(),
     )
@@ -2695,6 +2710,149 @@ fn storage_issue_lines(workspace: &WorkspaceState) -> Vec<String> {
 ///
 /// It clears itself after [`crate::app::TRANSFER_NOTICE_DURATION`] or when
 /// dismissed. Every other interaction stays available while it is shown.
+fn update_notice(state: Entity<AppState>, app: &AppState) -> Option<gpui::AnyElement> {
+    let status = app.update_state().status.clone();
+    let (message, failed) = match status {
+        crate::update::UpdateStatus::Idle | crate::update::UpdateStatus::Checking => return None,
+        crate::update::UpdateStatus::UpToDate => {
+            (i18n::msg(i18n::MessageKey::UpdateUpToDate, &[]), false)
+        }
+        crate::update::UpdateStatus::Available { version, .. } => (
+            i18n::msg(i18n::MessageKey::UpdateAvailable, &[&version]),
+            false,
+        ),
+        crate::update::UpdateStatus::Downloading {
+            downloaded, total, ..
+        } => (
+            i18n::msg(i18n::MessageKey::UpdateDownloading, &[&downloaded, &total]),
+            false,
+        ),
+        crate::update::UpdateStatus::Installing { version } => (
+            i18n::msg(i18n::MessageKey::UpdateInstalling, &[&version]),
+            false,
+        ),
+        crate::update::UpdateStatus::Failed { message } => {
+            (i18n::msg(i18n::MessageKey::UpdateFailed, &[&message]), true)
+        }
+    };
+    let action =
+        |id: &'static str, label: String, run: fn(&mut AppState, &mut gpui::Context<AppState>)| {
+            let action_state = state.clone();
+            ui::ghost_button(id, label)
+                .debug_selector(move || id.to_owned())
+                .h(px(22.))
+                .px(space::S6)
+                .text_role(type_role::MICRO)
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    action_state.update(cx, run);
+                })
+                .into_any_element()
+        };
+    let mut actions: Vec<gpui::AnyElement> = Vec::new();
+    match &app.update_state().status {
+        crate::update::UpdateStatus::Available { .. } => {
+            let install_state = state.clone();
+            actions.push(
+                ui::accent_button(
+                    "update-notice-install",
+                    i18n::t(Key::UpdateDownloadInstall),
+                    theme::accent::base(),
+                )
+                .debug_selector(|| "update-notice-install".to_owned())
+                .h(px(22.))
+                .px(space::S6)
+                .text_role(type_role::MICRO)
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    install_state.update(cx, |state, cx| state.download_update(cx));
+                })
+                .into_any_element(),
+            );
+            actions.push(action(
+                "update-notice-notes",
+                i18n::t(Key::UpdateNotes).to_owned(),
+                |state, _| state.open_update_notes(),
+            ));
+            actions.push(action(
+                "update-notice-later",
+                i18n::t(Key::UpdateLater).to_owned(),
+                AppState::update_later,
+            ));
+            actions.push(action(
+                "update-notice-skip",
+                i18n::t(Key::UpdateSkip).to_owned(),
+                AppState::update_skip,
+            ));
+        }
+        crate::update::UpdateStatus::Failed { .. } => {
+            actions.push(action(
+                "update-notice-retry",
+                i18n::t(Key::UpdateRetry).to_owned(),
+                AppState::update_retry,
+            ));
+            actions.push(action(
+                "update-notice-dismiss",
+                i18n::t(Key::SidebarDismiss).to_owned(),
+                AppState::update_later,
+            ));
+        }
+        crate::update::UpdateStatus::UpToDate => {
+            actions.push(action(
+                "update-notice-dismiss",
+                i18n::t(Key::SidebarDismiss).to_owned(),
+                AppState::update_later,
+            ));
+        }
+        _ => {}
+    }
+    Some(
+        div()
+            .debug_selector(|| "update-notice".to_owned())
+            .id("update-notice")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(space::S8)
+            .px(space::S12)
+            .py(space::S8)
+            .rounded(radius::CONTROL)
+            .border_1()
+            .border_color(if failed {
+                theme::status::danger()
+            } else {
+                theme::border::subtle()
+            })
+            .bg(theme::surface::overlay())
+            .shadow(vec![gpui::BoxShadow {
+                color: theme::surface::floating_shadow().into(),
+                offset: gpui::point(px(0.), px(6.)),
+                blur_radius: px(16.),
+                spread_radius: px(0.),
+            }])
+            .child(
+                div()
+                    .debug_selector(|| "update-notice-status".to_owned())
+                    .text_role(type_role::MICRO)
+                    .text_color(if failed {
+                        theme::status::danger()
+                    } else {
+                        theme::text::secondary()
+                    })
+                    .child(message),
+            )
+            .children((!actions.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(space::S6)
+                    .children(actions)
+            }))
+            .into_any_element(),
+    )
+}
+
 fn transfer_notice(state: Entity<AppState>, app: &AppState) -> Option<gpui::AnyElement> {
     let notice = app.transfer_notice()?;
     let tint = if notice.failed {
@@ -24040,7 +24198,7 @@ mod tests {
         let _state = shell_state(&view, cx);
 
         // A tall window gives every section room; the dialog needs no bar.
-        cx.simulate_resize(gpui::size(px(1080.), px(1200.)));
+        cx.simulate_resize(gpui::size(px(1080.), px(1600.)));
         cx.run_until_parked();
         open_settings(&view, cx);
         redraw(cx);
@@ -24063,6 +24221,100 @@ mod tests {
             cx.debug_bounds("settings-scrollbar-thumb").is_some(),
             "the bar has a thumb"
         );
+    }
+
+    #[gpui::test]
+    async fn settings_and_update_notice_expose_update_controls(cx: &mut TestAppContext) {
+        let _guard = crate::test_globals::InterfaceGuard::take();
+        let preferences_dir = tempfile::tempdir().expect("temp preferences");
+        let (_workspace, view, cx) = settings_window(
+            cx,
+            posthaste_core::preferences::PreferencesStore::at(preferences_dir.path()),
+        );
+        let state = shell_state(&view, cx);
+        cx.simulate_resize(gpui::size(px(1920.), px(1600.)));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        open_settings(&view, cx);
+        redraw(cx);
+
+        assert!(cx.debug_bounds("settings-check-updates").is_some());
+        assert!(cx.debug_bounds("settings-current-version").is_some());
+        assert!(cx.debug_bounds("settings-auto-update-off").is_some());
+        click(cx, "settings-auto-update-off");
+        cx.update(|_, app| {
+            assert!(!state.read(app).preferences().updates.auto_check);
+        });
+
+        let draft_before = cx.update(|_, app| state.read(app).shell().draft().url.clone());
+        cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.set_update_available_for_test("0.3.0");
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(cx.debug_bounds("update-notice").is_some());
+        assert!(cx.debug_bounds("update-notice-skip").is_some());
+        assert!(cx.debug_bounds("settings-update-download").is_some());
+        assert_eq!(
+            cx.update(|_, app| state.read(app).shell().draft().url.clone()),
+            draft_before,
+            "the available update does not disturb the open draft"
+        );
+
+        click(cx, "settings-close");
+        cx.run_until_parked();
+        redraw(cx);
+        click(cx, "status-help");
+        redraw(cx);
+        assert!(cx.debug_bounds("help-check-updates").is_some());
+        click(cx, "status-help");
+        redraw(cx);
+        click(cx, "update-notice-later");
+        cx.update(|_, app| {
+            assert_eq!(
+                state.read(app).update_state().status,
+                crate::update::UpdateStatus::Idle
+            );
+        });
+
+        cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.set_update_available_for_test("0.3.0");
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        redraw(cx);
+        click(cx, "update-notice-skip");
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            assert_eq!(
+                state
+                    .read(app)
+                    .preferences()
+                    .updates
+                    .skipped_version
+                    .as_deref(),
+                Some("0.3.0")
+            );
+            assert_eq!(
+                state.read(app).update_state().status,
+                crate::update::UpdateStatus::Idle
+            );
+        });
+
+        cx.update(|_, app| {
+            state.update(app, |state, cx| {
+                state.set_update_failed_for_test("offline");
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(cx.debug_bounds("update-notice-retry").is_some());
     }
 
     /// The Language control stores the choice and switches the process-wide

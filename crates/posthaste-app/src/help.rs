@@ -8,7 +8,7 @@ use gpui::{Menu, MenuItem};
 
 use crate::Quit;
 use crate::i18n::{self, Key};
-use crate::views::{AboutPosthaste, OpenGuide, OpenSettings, ReportIssue};
+use crate::views::{AboutPosthaste, CheckForUpdates, OpenGuide, OpenSettings, ReportIssue};
 
 /// The project home.
 pub(crate) const REPOSITORY: &str = "https://github.com/Moler1995/posthaste";
@@ -25,12 +25,17 @@ pub(crate) const PRODUCT: &str = "Posthaste";
 pub(crate) enum HelpEntry {
     Guide,
     ReportIssue,
+    CheckForUpdates,
     About,
 }
 
 /// The entries in reading order.
-pub(crate) const HELP_ENTRIES: [HelpEntry; 3] =
-    [HelpEntry::Guide, HelpEntry::ReportIssue, HelpEntry::About];
+pub(crate) const HELP_ENTRIES: [HelpEntry; 4] = [
+    HelpEntry::Guide,
+    HelpEntry::ReportIssue,
+    HelpEntry::CheckForUpdates,
+    HelpEntry::About,
+];
 
 impl HelpEntry {
     /// The localized label.
@@ -38,6 +43,7 @@ impl HelpEntry {
         match self {
             Self::Guide => i18n::t(Key::HelpGuide),
             Self::ReportIssue => i18n::t(Key::HelpReportIssue),
+            Self::CheckForUpdates => i18n::t(Key::HelpCheckUpdates),
             Self::About => i18n::t(Key::HelpAbout),
         }
     }
@@ -53,6 +59,7 @@ pub(crate) fn menus() -> Vec<Menu> {
             name: PRODUCT.into(),
             items: vec![
                 MenuItem::action(i18n::t(Key::HelpAbout), AboutPosthaste),
+                MenuItem::action(i18n::t(Key::HelpCheckUpdates), CheckForUpdates),
                 MenuItem::action(i18n::t(Key::MenuSettings), OpenSettings),
                 MenuItem::separator(),
                 MenuItem::action(i18n::t(Key::MenuQuit), Quit),
@@ -63,6 +70,7 @@ pub(crate) fn menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action(i18n::t(Key::HelpGuide), OpenGuide),
                 MenuItem::action(i18n::t(Key::HelpReportIssue), ReportIssue),
+                MenuItem::action(i18n::t(Key::HelpCheckUpdates), CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action(i18n::t(Key::HelpAbout), AboutPosthaste),
             ],
@@ -108,13 +116,14 @@ mod tests {
             vec![
                 i18n::t(Key::HelpGuide),
                 i18n::t(Key::HelpReportIssue),
+                i18n::t(Key::HelpCheckUpdates),
                 i18n::t(Key::HelpAbout),
             ]
         );
     }
 
     #[test]
-    fn the_posthaste_menu_offers_about_settings_and_quit() {
+    fn the_posthaste_menu_offers_about_updates_settings_and_quit() {
         let items = names(&menus()[0]);
         let labels: Vec<&str> = items
             .iter()
@@ -125,6 +134,7 @@ mod tests {
             labels,
             vec![
                 i18n::t(Key::HelpAbout),
+                i18n::t(Key::HelpCheckUpdates),
                 i18n::t(Key::MenuSettings),
                 i18n::t(Key::MenuQuit),
             ]
@@ -133,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn the_help_menu_offers_guide_issue_and_about() {
+    fn the_help_menu_offers_guide_issue_updates_and_about() {
         let items = names(&menus()[1]);
         let labels: Vec<&str> = items
             .iter()
@@ -145,6 +155,7 @@ mod tests {
             vec![
                 i18n::t(Key::HelpGuide),
                 i18n::t(Key::HelpReportIssue),
+                i18n::t(Key::HelpCheckUpdates),
                 i18n::t(Key::HelpAbout),
             ]
         );

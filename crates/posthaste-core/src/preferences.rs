@@ -216,6 +216,30 @@ impl HistoryPreferences {
     }
 }
 
+/// Update settings. Both fields persist outside any workspace document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePreferences {
+    /// Whether the app checks for updates automatically after startup.
+    #[serde(default = "default_auto_check")]
+    pub auto_check: bool,
+    /// A version the user chose not to be prompted for again.
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+}
+
+const fn default_auto_check() -> bool {
+    true
+}
+
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            auto_check: default_auto_check(),
+            skipped_version: None,
+        }
+    }
+}
+
 /// A window frame recorded at close, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowFrame {
@@ -288,6 +312,8 @@ pub struct Preferences {
     pub history: HistoryPreferences,
     #[serde(default)]
     pub layout: LayoutPreferences,
+    #[serde(default)]
+    pub updates: UpdatePreferences,
 }
 
 impl Default for Preferences {
@@ -300,6 +326,7 @@ impl Default for Preferences {
             editing: EditingPreferences::default(),
             history: HistoryPreferences::default(),
             layout: LayoutPreferences::default(),
+            updates: UpdatePreferences::default(),
         }
     }
 }
@@ -494,6 +521,34 @@ impl PreferencesStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_preferences_default_and_round_trip() {
+        let defaults = Preferences::default();
+        assert!(defaults.updates.auto_check);
+        assert_eq!(defaults.updates.skipped_version, None);
+
+        let json = serde_json::to_string(&defaults).expect("serialize");
+        let parsed: Preferences = serde_json::from_str(&json).expect("parse");
+        assert_eq!(parsed.updates, defaults.updates);
+
+        // Older documents without an updates field keep the defaults.
+        let legacy = r#"{"schema_version":1}"#;
+        let legacy: Preferences = serde_json::from_str(legacy).expect("legacy parse");
+        assert!(legacy.updates.auto_check);
+        assert_eq!(legacy.updates.skipped_version, None);
+
+        let custom = Preferences {
+            updates: UpdatePreferences {
+                auto_check: false,
+                skipped_version: Some("0.3.0".to_owned()),
+            },
+            ..Preferences::default()
+        };
+        let json = serde_json::to_string(&custom).expect("serialize custom");
+        let parsed: Preferences = serde_json::from_str(&json).expect("parse custom");
+        assert_eq!(parsed.updates, custom.updates);
+    }
     use std::fs;
 
     fn store_in(dir: &tempfile::TempDir) -> PreferencesStore {
