@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+### Added
+
+- Verified in-app updates for Windows and macOS: a signed update manifest,
+  scheduled and manual checks, an **Updates** settings section, and a Help menu
+  **Check for Updates…** action. Updates download with size and digest checks,
+  verify the manifest signature, and stage the new build for restart; portable
+  and installed Windows copies plus macOS app bundles are handled separately.
+- Reveal Active Request navigation: opening or switching to a saved request
+  expands its collection and ancestor folders, scrolls its sidebar row into
+  view, and keeps its tab chip visible even when the already-active request is
+  clicked again. **Ctrl/Cmd+Shift+R** re-reveals the active request in both
+  surfaces without changing keyboard focus, including under an active search.
+- Sidebar hierarchy refinement: compact list and field type roles, shared
+  content and action rails, fixed trailing method/count columns, stable history
+  rows, and a 248 px minimum sidebar width.
+
+### Changed
+
+- Upgraded non-GPUI dependencies, including `base64` 0.23, `dirs` 7, and
+  `webpki-roots` 1.0, and refreshed compatible transitive packages while
+  keeping `gpui` pinned at 0.2.2.
+
+### Fixed
+
+- Variable hover cards no longer clip long values to a short prefix.
+- A single-item sidebar selection anchor no longer paints as a bulk-selection
+  highlight alongside the active request row.
+- Portable Windows update archives are extracted into a created staging
+  directory with explicit error reporting.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
